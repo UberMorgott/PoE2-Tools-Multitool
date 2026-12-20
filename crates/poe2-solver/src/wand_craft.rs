@@ -5,7 +5,8 @@ use std::time::Instant;
 
 use poe2_core::{
     AffixDef, AffixId, AffixSlot, AffixSpecial, AugmentSocketState, BoneTier, CurrencyId, GoalSpec,
-    ItemFlags, ItemKey, LichTarget, Provenance, Rarity, RuleProfile,
+    ItemFlags, ItemKey, LichTarget, Provenance, Rarity, RuleProfile, catalysing_target_qualities,
+    catalyst_extra_units, catalyst_weight_multiplier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,100 +40,7 @@ const MOD_GROUP_PENDING_FORGEMARK: u16 = u16::MAX - 2;
 const MOD_GROUP_PENDING_DESECRATE: u16 = u16::MAX - 1;
 const MOD_GROUP_MARK_OF_ABYSSAL_LORD: u16 = u16::MAX;
 
-/// Breach Catalyst quality types used by `Omen of Catalysing Exaltation` on Rings & Amulets.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug, Serialize, Deserialize)]
-#[repr(u8)]
-pub enum CatalystKind {
-    Attack = 0,
-    Attribute = 1,
-    Caster = 2,
-    Chaos = 3,
-    Cold = 4,
-    Defences = 5,
-    Fire = 6,
-    Life = 7,
-    Lightning = 8,
-    Mana = 9,
-    Minion = 10,
-    Physical = 11,
-    Speed = 12,
-}
-
-impl CatalystKind {
-    pub const ALL: [Self; 13] = [
-        Self::Attack,
-        Self::Attribute,
-        Self::Caster,
-        Self::Chaos,
-        Self::Cold,
-        Self::Defences,
-        Self::Fire,
-        Self::Life,
-        Self::Lightning,
-        Self::Mana,
-        Self::Minion,
-        Self::Physical,
-        Self::Speed,
-    ];
-
-    /// Corresponding bit in `tags_to_mask` (`poe2-app::catalog_bridge::tags_to_mask`).
-    #[must_use]
-    pub const fn tag_bit(self) -> u64 {
-        match self {
-            Self::Caster => 1 << 0,
-            Self::Lightning => 1 << 3,
-            Self::Cold => 1 << 4,
-            Self::Fire => 1 << 5,
-            Self::Chaos => 1 << 6,
-            Self::Speed => 1 << 7,
-            Self::Mana => 1 << 9,
-            Self::Attribute => 1 << 10,
-            Self::Physical => 1 << 12,
-            Self::Minion => 1 << 13,
-            Self::Life => 1 << 14,
-            Self::Defences => 1 << 15,
-            Self::Attack => 1 << 16,
-        }
-    }
-
-    #[must_use]
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::Attack => "reaver-catalyst",
-            Self::Attribute => "adaptive-catalyst",
-            Self::Caster => "sibilant-catalyst",
-            Self::Chaos => "chayulas-catalyst",
-            Self::Cold => "tuls-catalyst",
-            Self::Defences => "carapace-catalyst",
-            Self::Fire => "xophs-catalyst",
-            Self::Life => "flesh-catalyst",
-            Self::Lightning => "eshs-catalyst",
-            Self::Mana => "neural-catalyst",
-            Self::Minion => "necrotic-catalyst",
-            Self::Physical => "uul-netols-catalyst",
-            Self::Speed => "skittering-catalyst",
-        }
-    }
-
-    #[must_use]
-    pub const fn names(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Attack => ("Reaver Catalyst", "Разбойничий катализатор"),
-            Self::Attribute => ("Adaptive Catalyst", "Адаптивный катализатор"),
-            Self::Caster => ("Sibilant Catalyst", "Свистящий катализатор"),
-            Self::Chaos => ("Chayula's Catalyst", "Катализатор Чаюлы"),
-            Self::Cold => ("Tul's Catalyst", "Катализатор Тул"),
-            Self::Defences => ("Carapace Catalyst", "Панцирный катализатор"),
-            Self::Fire => ("Xoph's Catalyst", "Катализатор Ксофа"),
-            Self::Life => ("Flesh Catalyst", "Плотский катализатор"),
-            Self::Lightning => ("Esh's Catalyst", "Катализатор Иш"),
-            Self::Mana => ("Neural Catalyst", "Невральный катализатор"),
-            Self::Minion => ("Necrotic Catalyst", "Некротический катализатор"),
-            Self::Physical => ("Uul-Netol's Catalyst", "Катализатор Уул-Нетол"),
-            Self::Speed => ("Skittering Catalyst", "Шуршащий катализатор"),
-        }
-    }
-}
+pub use poe2_core::CatalystKind;
 
 /// Logical base crafting currency or purchase item used in breakdown decomposition.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug, Serialize, Deserialize)]
@@ -309,7 +217,7 @@ impl CraftCurrency {
             ),
             Self::OmenCatalysingExalt => (
                 "Omen of Catalysing Exaltation",
-                "Предзнаменование катализируемого возвышения",
+                "Предзнаменование катализованного возвышения",
             ),
             Self::OmenSinistralAnnul => (
                 "Omen of Sinistral Annulment",
@@ -775,6 +683,10 @@ pub struct ModFamilySpec {
     pub name_ru: String,
     pub slot: AffixSlot,
     pub tag_mask: u64,
+    /// Bonus maximum Catalyst quality granted while this modifier is present (e.g. `20` for
+    /// `Essence of the Breach`).
+    #[serde(default)]
+    pub max_quality_bonus: u8,
     pub tiers: Vec<ModTierSpec>,
 }
 
@@ -822,6 +734,10 @@ pub struct EssenceSpec {
     /// deterministically replaced by an Abyssal Bone without risking other mods).
     #[serde(default)]
     pub is_abyss_mark: bool,
+    /// Bonus maximum Catalyst quality granted by this essence's modifier (e.g. `20` for
+    /// `Essence of the Breach`).
+    #[serde(default)]
+    pub max_quality_bonus: u8,
     pub price: f64,
 }
 
@@ -1033,12 +949,21 @@ pub struct CraftPool {
     /// Enables `Hinekora's Lock` preview transitions on high-value Rare states.
     #[serde(default)]
     pub allow_hinekora_lock: bool,
-    /// Enables `Omen of Catalysing Exaltation` + 20% Breach Catalysts (Rings & Amulets only).
+    /// Enables `Omen of Catalysing Exaltation` + Breach Catalysts (Rings & Amulets only).
     #[serde(default)]
     pub allow_catalysing: bool,
     /// Calibrated weight multiplier for matching-tag mods under `Omen of Catalysing Exaltation`.
     #[serde(default = "default_catalyst_weight_mult")]
     pub catalyst_weight_mult: f64,
+    /// Base maximum Catalyst quality for this base (`20` standard, `40` Breach Ring, `45` Refined).
+    #[serde(default = "default_base_max_quality")]
+    pub base_max_quality: u8,
+    /// Existing Catalyst quality percentage already present on `current_item` (`0..=255`).
+    #[serde(default)]
+    pub starting_quality: u8,
+    /// Existing Catalyst quality kind already present on `current_item`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_catalyst: Option<CatalystKind>,
     /// Enables opt-in legacy Omens (`Omen of Greater Annulment`, `Omen of Sinistral/Dextral Alchemy`,
     /// `Omen of Sinistral/Dextral Coronation` removed in Patch 0.3.0).
     #[serde(default)]
@@ -1097,6 +1022,10 @@ impl CraftPool {
 
 const fn default_catalyst_weight_mult() -> f64 {
     5.0
+}
+
+const fn default_base_max_quality() -> u8 {
+    20
 }
 
 const fn default_greater_magic_ilvl() -> u8 {
@@ -1771,6 +1700,9 @@ pub struct BuiltWandGraph {
     preview_state_meta: HashMap<u32, (u32, String, String)>,
     /// Real item states `canonical ItemKey -> state_id` (excludes START/HUB/GOAL & synthetics).
     key_to_state: HashMap<ItemKey, u32>,
+    /// Initial-quality layer item states `canonical ItemKey -> state_id` (empty when the graph
+    /// has no active starting catalyst quality layer).
+    pub init_quality_key_to_state: HashMap<ItemKey, u32>,
     /// Read-only canonical key mapper matching `CanonicalCatalog::convert_item_key`.
     key_mapper: CanonicalKeyMapper,
     /// Per-state expansion bitmap (`true` iff genuinely expanded; `false` for unexpanded truncated
@@ -2104,18 +2036,63 @@ impl BuiltWandGraph {
         )
     }
 
+    /// Exports the initial-quality layer state map as `(raw_item_key, state_id)` pairs
+    /// (empty when the graph has no active initial-catalyst layer).
+    #[must_use]
+    pub fn init_quality_key_to_state_pairs(&self) -> Vec<(u128, u32)> {
+        self.init_quality_key_to_state
+            .iter()
+            .map(|(&k, &sid)| (k.raw(), sid))
+            .collect()
+    }
+
+    /// Returns `true` iff `state_id` belongs to the initial-catalyst quality layer.
+    #[must_use]
+    pub fn is_init_quality_state(&self, state_id: u32) -> bool {
+        self.graph
+            .states
+            .get(state_id as usize)
+            .is_some_and(|k| self.init_quality_key_to_state.get(k).copied() == Some(state_id))
+    }
+
     /// Reconstructs and strictly validates a [`BuiltWandGraph`] from persisted binary parts.
     ///
     /// # Errors
     /// Returns [`SolverError::InvalidGraph`] if any CSR offset, state/action index, `ItemKey`,
     /// `AffixId`, or metadata table fails bounds or structural invariants.
-    #[allow(clippy::too_many_lines)]
     pub fn from_persisted_parts(
         graph: CraftGraph,
         affix_defs: Vec<AffixDef>,
         expanded_states: Vec<bool>,
         action_meta_indices: &[u32],
         key_to_state_pairs: &[(u128, u32)],
+        meta: BuiltWandGraphMeta,
+    ) -> Result<Self, SolverError> {
+        Self::from_persisted_parts_with_init_quality(
+            graph,
+            affix_defs,
+            expanded_states,
+            action_meta_indices,
+            key_to_state_pairs,
+            &[],
+            meta,
+        )
+    }
+
+    /// Reconstructs and strictly validates a [`BuiltWandGraph`] from persisted binary parts,
+    /// including an optional initial-catalyst quality layer state map.
+    ///
+    /// # Errors
+    /// Returns [`SolverError::InvalidGraph`] if any CSR offset, state/action index, `ItemKey`,
+    /// `AffixId`, or metadata table fails bounds or structural invariants.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_persisted_parts_with_init_quality(
+        graph: CraftGraph,
+        affix_defs: Vec<AffixDef>,
+        expanded_states: Vec<bool>,
+        action_meta_indices: &[u32],
+        key_to_state_pairs: &[(u128, u32)],
+        init_quality_key_to_state_pairs: &[(u128, u32)],
         meta: BuiltWandGraphMeta,
     ) -> Result<Self, SolverError> {
         graph.validate()?;
@@ -2247,40 +2224,46 @@ impl BuiltWandGraph {
             preview_state_meta.insert(sid, (src, en, ru));
         }
 
-        let mut key_to_state = HashMap::with_capacity(key_to_state_pairs.len());
-        for &(raw_key, sid) in key_to_state_pairs {
-            if (sid as usize) >= n {
-                return Err(SolverError::InvalidGraph(
-                    "key_to_state state_id out of bounds",
-                ));
-            }
-            let raw_k = ItemKey::new(
-                [
-                    AffixId::new((raw_key & 0xF_FFFF) as u32)
-                        .ok_or(SolverError::InvalidGraph("invalid prefix0"))?,
-                    AffixId::new(((raw_key >> 20) & 0xF_FFFF) as u32)
-                        .ok_or(SolverError::InvalidGraph("invalid prefix1"))?,
-                    AffixId::new(((raw_key >> 40) & 0xF_FFFF) as u32)
-                        .ok_or(SolverError::InvalidGraph("invalid prefix2"))?,
-                ],
-                [
-                    AffixId::new(((raw_key >> 60) & 0xF_FFFF) as u32)
-                        .ok_or(SolverError::InvalidGraph("invalid suffix0"))?,
-                    AffixId::new(((raw_key >> 80) & 0xF_FFFF) as u32)
-                        .ok_or(SolverError::InvalidGraph("invalid suffix1"))?,
-                    AffixId::new(((raw_key >> 100) & 0xF_FFFF) as u32)
-                        .ok_or(SolverError::InvalidGraph("invalid suffix2"))?,
-                ],
-                ItemFlags::from_raw((raw_key >> 120) as u8),
-            );
-            if raw_k.raw() != raw_key {
-                return Err(SolverError::InvalidGraph(
-                    "non-canonical key in key_to_state",
-                ));
-            }
-            check_item_key(raw_k)?;
-            key_to_state.insert(raw_k, sid);
-        }
+        let parse_state_map =
+            |pairs: &[(u128, u32)]| -> Result<HashMap<ItemKey, u32>, SolverError> {
+                let mut map = HashMap::with_capacity(pairs.len());
+                for &(raw_key, sid) in pairs {
+                    if (sid as usize) >= n {
+                        return Err(SolverError::InvalidGraph(
+                            "key_to_state state_id out of bounds",
+                        ));
+                    }
+                    let raw_k = ItemKey::new(
+                        [
+                            AffixId::new((raw_key & 0xF_FFFF) as u32)
+                                .ok_or(SolverError::InvalidGraph("invalid prefix0"))?,
+                            AffixId::new(((raw_key >> 20) & 0xF_FFFF) as u32)
+                                .ok_or(SolverError::InvalidGraph("invalid prefix1"))?,
+                            AffixId::new(((raw_key >> 40) & 0xF_FFFF) as u32)
+                                .ok_or(SolverError::InvalidGraph("invalid prefix2"))?,
+                        ],
+                        [
+                            AffixId::new(((raw_key >> 60) & 0xF_FFFF) as u32)
+                                .ok_or(SolverError::InvalidGraph("invalid suffix0"))?,
+                            AffixId::new(((raw_key >> 80) & 0xF_FFFF) as u32)
+                                .ok_or(SolverError::InvalidGraph("invalid suffix1"))?,
+                            AffixId::new(((raw_key >> 100) & 0xF_FFFF) as u32)
+                                .ok_or(SolverError::InvalidGraph("invalid suffix2"))?,
+                        ],
+                        ItemFlags::from_raw((raw_key >> 120) as u8),
+                    );
+                    if raw_k.raw() != raw_key {
+                        return Err(SolverError::InvalidGraph(
+                            "non-canonical key in key_to_state",
+                        ));
+                    }
+                    check_item_key(raw_k)?;
+                    map.insert(raw_k, sid);
+                }
+                Ok(map)
+            };
+        let key_to_state = parse_state_map(key_to_state_pairs)?;
+        let init_quality_key_to_state = parse_state_map(init_quality_key_to_state_pairs)?;
 
         let parse_affix_id = |raw: u32| -> Result<AffixId, SolverError> {
             let id = AffixId::new(raw)
@@ -2387,6 +2370,7 @@ impl BuiltWandGraph {
             symmetry_class_of,
             preview_state_meta,
             key_to_state,
+            init_quality_key_to_state,
             key_mapper,
             expanded_states,
             desecration_goal_outcomes,
@@ -2485,8 +2469,20 @@ impl BuiltWandGraph {
     /// `MarkOfAbyssalLord`). Excludes `START_STATE`, `HUB_MARKET_STATE`, `GOAL_STATE`, Hinekora
     /// preview gadgets, and synthetic `resolve_desecration_roll` helper states.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn lookup_canonical_state(&self, raw_key: ItemKey, raw_defs: &[AffixDef]) -> Option<u32> {
+        self.lookup_canonical_state_with_quality(raw_key, raw_defs, false)
+    }
+
+    /// Same as [`Self::lookup_canonical_state`], selecting either the initial-catalyst quality
+    /// layer (`initial_quality_available == true`) or the normal/consumed layer (`false`).
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn lookup_canonical_state_with_quality(
+        &self,
+        raw_key: ItemKey,
+        raw_defs: &[AffixDef],
+        initial_quality_available: bool,
+    ) -> Option<u32> {
         let mut p = [AffixId::EMPTY; 3];
         let mut s = [AffixId::EMPTY; 3];
         let mut pi = 0usize;
@@ -2614,7 +2610,11 @@ impl BuiltWandGraph {
             synced
         };
 
-        let &sid = self.key_to_state.get(&final_key)?;
+        let &sid = if initial_quality_available {
+            self.init_quality_key_to_state.get(&final_key)?
+        } else {
+            self.key_to_state.get(&final_key)?
+        };
         if sid < FIRST_ITEM_STATE
             || sid == HUB_MARKET_STATE
             || (!self.is_state_expanded(sid) && !self.has_finalized_recovery_action(sid))
@@ -2714,6 +2714,8 @@ struct CanonicalCatalog {
     relevant_tag_mask: u64,
     /// Active Breach Catalysts matching `>= 1` tracked family on this Ring/Amulet.
     active_catalysts: Vec<CatalystKind>,
+    /// Per-`mod_group` bonus to maximum Catalyst quality (e.g. `Essence of the Breach` `+20%`).
+    max_quality_bonus_by_group: HashMap<u16, u8>,
     /// Per-essence active mask after exact dominance pruning (`pool.essences.len()`).
     active_essences: Vec<bool>,
 }
@@ -3193,6 +3195,41 @@ impl CanonicalCatalog {
             }
         }
 
+        // Preserve `max_quality_bonus > 0` families (e.g. `Essence of the Breach` `+20% max quality`)
+        // in `tracked_groups` when `allow_catalysing` is enabled so they are NEVER collapsed into
+        // generic junk or deduped into cheaper non-bonus essences.
+        let mut max_quality_bonus_by_group: HashMap<u16, u8> = HashMap::new();
+        let mut only_quality_bonus_groups: std::collections::HashSet<u16> =
+            std::collections::HashSet::new();
+        if pool.allow_catalysing {
+            for fam in &pool.families {
+                if fam.max_quality_bonus > 0 {
+                    max_quality_bonus_by_group
+                        .entry(fam.mod_group)
+                        .and_modify(|v| *v = (*v).max(fam.max_quality_bonus))
+                        .or_insert(fam.max_quality_bonus);
+                }
+            }
+            for ess in &pool.essences {
+                if ess.max_quality_bonus > 0 {
+                    for &mg in std::iter::once(&ess.target_mod_group)
+                        .chain(ess.alt_targets.iter().map(|(mg, _)| mg))
+                    {
+                        max_quality_bonus_by_group
+                            .entry(mg)
+                            .and_modify(|v| *v = (*v).max(ess.max_quality_bonus))
+                            .or_insert(ess.max_quality_bonus);
+                    }
+                }
+            }
+            for &mg in max_quality_bonus_by_group.keys() {
+                tracked_groups.entry(mg).or_insert_with(|| {
+                    only_quality_bonus_groups.insert(mg);
+                    false
+                });
+            }
+        }
+
         let mut active_essences = vec![true; pool.essences.len()];
         {
             let mut best_non_goal: HashMap<(u16, u8, u8, bool), (usize, f64)> = HashMap::new();
@@ -3322,6 +3359,7 @@ impl CanonicalCatalog {
             for fam in &pool.families {
                 if tracked_groups.contains_key(&fam.mod_group)
                     && !desec_blocker_groups.contains(&fam.mod_group)
+                    && !only_quality_bonus_groups.contains(&fam.mod_group)
                     && fam
                         .tiers
                         .iter()
@@ -3736,6 +3774,7 @@ impl CanonicalCatalog {
             canonical_tier_map,
             relevant_tag_mask,
             active_catalysts,
+            max_quality_bonus_by_group,
             active_essences,
         };
 
@@ -4105,6 +4144,26 @@ impl CanonicalCatalog {
         }
 
         Ok(cat)
+    }
+
+    /// Computes effective maximum Catalyst quality on `key`: `pool.base_max_quality` plus the
+    /// saturating sum of `max_quality_bonus` across affixes currently present on `key`.
+    fn effective_max_quality(&self, key: ItemKey, pool: &CraftPool) -> u8 {
+        if self.max_quality_bonus_by_group.is_empty() {
+            return pool.base_max_quality;
+        }
+        let mut max_q = pool.base_max_quality;
+        let p = key.prefixes();
+        let s = key.suffixes();
+        for id in [p[0], p[1], p[2], s[0], s[1], s[2]] {
+            if !id.is_empty()
+                && let Some(def) = self.affix_defs.get(id.as_usize())
+                && let Some(&bonus) = self.max_quality_bonus_by_group.get(&def.mod_group)
+            {
+                max_q = max_q.saturating_add(bonus);
+            }
+        }
+        max_q
     }
 
     fn intern_tracked(
@@ -8227,27 +8286,67 @@ impl SideRelaxation {
                 .min(p_prices.omen_sinistral_alchemy + p_prices.alchemy)
                 .min(p_prices.omen_dextral_alchemy + p_prices.alchemy);
         }
+        let has_initial_catalyst_layer =
+            pool.allow_catalysing && pool.starting_quality > 0 && pool.starting_catalyst.is_some();
         let cat_exalt_tiers: Vec<(f64, f64)> = if pool.allow_catalysing
             && pool.catalyst_weight_mult > 1.0
             && !cat.active_catalysts.is_empty()
+            && p_prices.omen_catalysing_exalt.is_finite()
+            && p_prices.omen_catalysing_exalt > 0.0
         {
-            let c_cat_min = cat
-                .active_catalysts
-                .iter()
-                .map(|&ck| p_prices.unit_price(CraftCurrency::Catalyst(ck), pool))
-                .fold(f64::INFINITY, f64::min);
-            let overhead = p_prices.omen_catalysing_exalt + 20.0 * c_cat_min;
-            [
-                (p_prices.exalted, 0u8),
-                (p_prices.greater_exalted, pool.greater_exalt_min_ilvl),
-                (p_prices.perfect_exalted, pool.perfect_exalt_min_ilvl),
-            ]
-            .into_iter()
-            .filter_map(|(orb_c, min_ilvl)| {
-                let (pc, ok) = std_hit_upper(min_ilvl, max_rare_present, pool.catalyst_weight_mult);
-                (ok && pc > 0.0).then_some((overhead + orb_c, pc))
-            })
-            .collect()
+            let max_bonus_q = cat
+                .max_quality_bonus_by_group
+                .values()
+                .copied()
+                .fold(0u8, u8::saturating_add);
+            let max_possible_q = pool.base_max_quality.saturating_add(max_bonus_q).max(
+                if has_initial_catalyst_layer {
+                    pool.starting_quality
+                } else {
+                    0
+                },
+            );
+            let max_cat_mult =
+                catalyst_weight_multiplier(pool.catalyst_weight_mult, max_possible_q);
+            if max_possible_q > 0 && max_cat_mult > 1.0 {
+                let c_cat_min = cat
+                    .active_catalysts
+                    .iter()
+                    .map(|&ck| p_prices.unit_price(CraftCurrency::Catalyst(ck), pool))
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .fold(f64::INFINITY, f64::min);
+                let min_possible_q = if pool.base_max_quality > 0 {
+                    20u8.min(pool.base_max_quality)
+                } else {
+                    20u8.min(max_possible_q)
+                };
+                let cat_cost_lb = if has_initial_catalyst_layer {
+                    0.0
+                } else if c_cat_min.is_finite() {
+                    f64::from(min_possible_q) * c_cat_min
+                } else {
+                    f64::INFINITY
+                };
+                let overhead = p_prices.omen_catalysing_exalt + cat_cost_lb;
+                if overhead.is_finite() {
+                    [
+                        (p_prices.exalted, 0u8),
+                        (p_prices.greater_exalted, pool.greater_exalt_min_ilvl),
+                        (p_prices.perfect_exalted, pool.perfect_exalt_min_ilvl),
+                    ]
+                    .into_iter()
+                    .filter_map(|(orb_c, min_ilvl)| {
+                        let (pc, ok) = std_hit_upper(min_ilvl, max_rare_present, max_cat_mult);
+                        (orb_c.is_finite() && orb_c > 0.0 && ok && pc > 0.0)
+                            .then_some((overhead + orb_c, pc))
+                    })
+                    .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
@@ -15181,6 +15280,77 @@ fn build_wand_craft_graph_internal(
     )
 }
 
+struct LayeredStateMaps {
+    consumed: HashMap<ItemKey, u32>,
+    init_quality: HashMap<ItemKey, u32>,
+    has_init_quality: Vec<bool>,
+}
+
+impl LayeredStateMaps {
+    fn new(initial_len: usize) -> Self {
+        Self {
+            consumed: HashMap::new(),
+            init_quality: HashMap::new(),
+            has_init_quality: vec![false; initial_len],
+        }
+    }
+
+    fn map(&self, has_init_q: bool) -> &HashMap<ItemKey, u32> {
+        if has_init_q {
+            &self.init_quality
+        } else {
+            &self.consumed
+        }
+    }
+
+    fn map_mut(&mut self, has_init_q: bool) -> &mut HashMap<ItemKey, u32> {
+        if has_init_q {
+            &mut self.init_quality
+        } else {
+            &mut self.consumed
+        }
+    }
+
+    fn state_has_init_quality(&self, sid: u32) -> bool {
+        self.has_init_quality
+            .get(sid as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+}
+
+fn catalysing_action_id(base: String, target_q: u8) -> String {
+    if target_q == 20 {
+        base
+    } else {
+        format!("{base}_q{target_q}")
+    }
+}
+
+fn catalysing_quality_parts(
+    c_en: &str,
+    c_ru: &str,
+    target_q: u8,
+    extra_units: u8,
+) -> (String, String) {
+    if extra_units == 0 {
+        (
+            format!("{target_q}% {c_en} (existing)"),
+            format!("{target_q}% {c_ru} (уже на предмете)"),
+        )
+    } else if extra_units < target_q {
+        (
+            format!("{target_q}% {c_en} (+{extra_units})"),
+            format!("{target_q}% {c_ru} (+{extra_units}×)"),
+        )
+    } else {
+        (
+            format!("{target_q}x {c_en} ({target_q}%)"),
+            format!("{target_q}× {c_ru} ({target_q}%)"),
+        )
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn build_wand_craft_graph_core(
     pool: &CraftPool,
@@ -15238,6 +15408,8 @@ fn build_wand_craft_graph_core(
     });
 
     // State 0 = START, State 1 = HUB_MARKET, State 2 = GOAL, States 3.. = item keys.
+    let has_initial_catalyst_layer =
+        pool.allow_catalysing && pool.starting_quality > 0 && pool.starting_catalyst.is_some();
     let mut states = vec![ItemKey::default(); FIRST_ITEM_STATE as usize];
     let mut state_expanded = vec![true; FIRST_ITEM_STATE as usize];
     let mut state_is_synthetic = vec![false; FIRST_ITEM_STATE as usize];
@@ -15246,7 +15418,7 @@ fn build_wand_craft_graph_core(
     let mut state_pending_broad = vec![false; FIRST_ITEM_STATE as usize];
     let mut state_pending_lock = vec![false; FIRST_ITEM_STATE as usize];
     let mut state_emitted_family_mask = vec![0u32; FIRST_ITEM_STATE as usize];
-    let mut key_to_state: HashMap<ItemKey, u32> = HashMap::new();
+    let mut state_maps = LayeredStateMaps::new(FIRST_ITEM_STATE as usize);
     // One goal-guided min-heap per distinct entry root so WhiteBase and fractured/partial
     // offers share expansion budget fairly (crucial for both White-only and Break-Even solves).
     let mut heaps: Vec<RootFrontier> = Vec::new();
@@ -15298,17 +15470,19 @@ fn build_wand_craft_graph_core(
     let register_item_state = |key: ItemKey,
                                root_idx: usize,
                                states: &mut Vec<ItemKey>,
-                               key_to_state: &mut HashMap<ItemKey, u32>,
+                               state_maps: &mut LayeredStateMaps,
+                               target_has_init_q: bool,
                                heaps: &mut Vec<RootFrontier>,
                                truncated: &mut bool,
                                affix_defs: &[AffixDef],
                                pass1_neural: Option<Pass1NeuralCtx<'_>>,
                                state_limit: usize|
      -> Option<u32> {
+        let eff_init_q = has_initial_catalyst_layer && target_has_init_q;
         if pool.goal.is_satisfied(key, affix_defs) {
             return Some(GOAL_STATE);
         }
-        if let Some(&sid) = key_to_state.get(&key) {
+        if let Some(&sid) = state_maps.map(eff_init_q).get(&key) {
             return Some(sid);
         }
         let added_light = fringe_light_annul_slots(key, affix_defs, light_price_ok);
@@ -15331,7 +15505,8 @@ fn build_wand_craft_graph_core(
         }
         let sid = states.len() as u32;
         states.push(key);
-        key_to_state.insert(key, sid);
+        state_maps.has_init_quality.push(eff_init_q);
+        state_maps.map_mut(eff_init_q).insert(key, sid);
         unexpanded_items_cell.set(unexpanded_items_cell.get().saturating_add(1));
         unexpanded_light_cell.set(unexpanded_light_cell.get().saturating_add(added_light));
         let (missing, junk) = goal_progress_priority(&pool.goal, key, affix_defs);
@@ -15347,15 +15522,17 @@ fn build_wand_craft_graph_core(
 
     let register_root_state = |key: ItemKey,
                                states: &mut Vec<ItemKey>,
-                               key_to_state: &mut HashMap<ItemKey, u32>,
+                               state_maps: &mut LayeredStateMaps,
+                               target_has_init_q: bool,
                                heaps: &mut Vec<RootFrontier>,
                                truncated: &mut bool,
                                affix_defs: &[AffixDef]|
      -> Option<u32> {
+        let eff_init_q = has_initial_catalyst_layer && target_has_init_q;
         if pool.goal.is_satisfied(key, affix_defs) {
             return Some(GOAL_STATE);
         }
-        if let Some(&sid) = key_to_state.get(&key) {
+        if let Some(&sid) = state_maps.map(eff_init_q).get(&key) {
             return Some(sid);
         }
         let root_idx = heaps.len();
@@ -15363,7 +15540,8 @@ fn build_wand_craft_graph_core(
             key,
             root_idx,
             states,
-            key_to_state,
+            state_maps,
+            eff_init_q,
             heaps,
             truncated,
             affix_defs,
@@ -15385,7 +15563,8 @@ fn build_wand_craft_graph_core(
         if let Some(sid) = register_root_state(
             curr_key,
             &mut states,
-            &mut key_to_state,
+            &mut state_maps,
+            has_initial_catalyst_layer,
             &mut heaps,
             &mut truncated,
             &cat.affix_defs,
@@ -15576,7 +15755,8 @@ fn build_wand_craft_graph_core(
                     if let Some(next_sid) = register_root_state(
                         next_key,
                         &mut states,
-                        &mut key_to_state,
+                        &mut state_maps,
+                        has_initial_catalyst_layer,
                         &mut heaps,
                         &mut truncated,
                         &cat.affix_defs,
@@ -15619,7 +15799,10 @@ fn build_wand_craft_graph_core(
             continue;
         }
         let effective_repeatable = !pool.keep_base && offer.repeatable;
-        let (target_sid, offer_key_opt) = match offer.kind {
+        let scratch_init_white = has_initial_catalyst_layer
+            && pool.current_item.is_none()
+            && matches!(offer.kind, EntryBaseKind::WhiteBase);
+        let (target_sid, init_white_sid, offer_key_opt) = match offer.kind {
             EntryBaseKind::WhiteBase => {
                 let eff_socket = if offer.augment_socket_state == AugmentSocketState::AstridSocketed
                     || pool.allow_astrids_creativity
@@ -15633,17 +15816,49 @@ fn build_wand_craft_graph_core(
                     [AffixId::EMPTY; 3],
                     ItemFlags::with_rarity(Rarity::Normal).with_augment_socket_state(eff_socket),
                 );
-                (
-                    register_root_state(
+                if scratch_init_white && !effective_repeatable {
+                    (
+                        register_root_state(
+                            white_key,
+                            &mut states,
+                            &mut state_maps,
+                            true,
+                            &mut heaps,
+                            &mut truncated,
+                            &cat.affix_defs,
+                        ),
+                        None,
+                        Some(white_key),
+                    )
+                } else {
+                    let consumed_sid = register_root_state(
                         white_key,
                         &mut states,
-                        &mut key_to_state,
+                        &mut state_maps,
+                        false,
                         &mut heaps,
                         &mut truncated,
                         &cat.affix_defs,
-                    ),
-                    Some(white_key),
-                )
+                    );
+                    let init_sid = if scratch_init_white {
+                        let s = register_root_state(
+                            white_key,
+                            &mut states,
+                            &mut state_maps,
+                            true,
+                            &mut heaps,
+                            &mut truncated,
+                            &cat.affix_defs,
+                        );
+                        if s.is_none() {
+                            root_truncated = true;
+                        }
+                        s
+                    } else {
+                        None
+                    };
+                    (consumed_sid, init_sid, Some(white_key))
+                }
             }
             EntryBaseKind::PartialBase => {
                 let key = cat.build_key_from_specs(
@@ -15656,15 +15871,17 @@ fn build_wand_craft_graph_core(
                     register_root_state(
                         key,
                         &mut states,
-                        &mut key_to_state,
+                        &mut state_maps,
+                        false,
                         &mut heaps,
                         &mut truncated,
                         &cat.affix_defs,
                     ),
+                    None,
                     Some(key),
                 )
             }
-            EntryBaseKind::FinishedItem => (Some(GOAL_STATE), None),
+            EntryBaseKind::FinishedItem => (Some(GOAL_STATE), None, None),
         };
         let Some(sid) = target_sid else {
             root_truncated = true;
@@ -15720,6 +15937,13 @@ fn build_wand_craft_graph_core(
             risk: StepRiskSummary::default(),
         };
         let (owner_state, local_action_idx) = if effective_repeatable {
+            if let Some(init_sid) = init_white_sid {
+                // One-shot Scratch entry into the pre-catalyzed white base; restarts via HUB
+                // always buy fresh 0%-quality bases in the consumed layer.
+                let mut init_action = action.clone();
+                init_action.outcomes[0].next_state = init_sid;
+                start_actions.push(init_action);
+            }
             let i = hub_actions.len();
             hub_actions.push(action);
             (HUB_MARKET_STATE, i)
@@ -16140,7 +16364,8 @@ fn build_wand_craft_graph_core(
                         bk,
                         0,
                         &mut states,
-                        &mut key_to_state,
+                        &mut state_maps,
+                        false,
                         &mut heaps,
                         &mut truncated,
                         &cat.affix_defs,
@@ -16281,6 +16506,8 @@ fn build_wand_craft_graph_core(
                 item_actions.resize_with(local_idx + 1, Vec::new);
             }
             let key = states[sid as usize];
+            let cur_has_init_q =
+                has_initial_catalyst_layer && state_maps.state_has_init_quality(sid);
             let mut acts: Vec<PendingAction> = Vec::new();
             let state_outcomes_cell = std::cell::Cell::new(0usize);
             let mut local_opt_trunc: Vec<(f64, u32)> = Vec::new();
@@ -16392,7 +16619,8 @@ fn build_wand_craft_graph_core(
                  name_en: String,
                  name_ru: String,
                  states: &mut Vec<ItemKey>,
-                 key_to_state: &mut HashMap<ItemKey, u32>,
+                 state_maps: &mut LayeredStateMaps,
+                 target_has_init_q: bool,
                  heaps: &mut Vec<RootFrontier>,
                  truncated: &mut bool,
                  affix_defs: &[AffixDef]| {
@@ -16474,6 +16702,7 @@ fn build_wand_craft_graph_core(
                         && config.budget <= 0.0
                         && config.trade_time_penalty == 0.0
                         && u_hub_upper.is_finite();
+                    let eff_target_init_q = has_initial_catalyst_layer && target_has_init_q;
                     for (_, (nk, w)) in merged {
                         if pool.goal.is_satisfied(nk, affix_defs) {
                             // Coalesce GOAL mass into one entry (as `OutcomeRowBuilder` does) so row budgets match.
@@ -16482,7 +16711,9 @@ fn build_wand_craft_graph_core(
                             } else {
                                 known_or_goal.push((GOAL_STATE, w));
                             }
-                        } else if let Some(&existing_sid) = key_to_state.get(&nk) {
+                        } else if let Some(&existing_sid) =
+                            state_maps.map(eff_target_init_q).get(&nk)
+                        {
                             known_or_goal.push((existing_sid, w));
                         } else if has_hub
                             && heuristic.bounds_valid
@@ -16615,7 +16846,8 @@ fn build_wand_craft_graph_core(
                             nk,
                             root_idx,
                             states,
-                            key_to_state,
+                            state_maps,
+                            eff_target_init_q,
                             heaps,
                             truncated,
                             affix_defs,
@@ -16774,7 +17006,8 @@ fn build_wand_craft_graph_core(
                             en.to_owned(),
                             ru.to_owned(),
                             &mut states,
-                            &mut key_to_state,
+                            &mut state_maps,
+                            cur_has_init_q,
                             &mut heaps,
                             &mut truncated,
                             &cat.affix_defs,
@@ -16805,7 +17038,8 @@ fn build_wand_craft_graph_core(
                             "Orb of Annulment".to_owned(),
                             "Сфера отмены".to_owned(),
                             &mut states,
-                            &mut key_to_state,
+                            &mut state_maps,
+                            cur_has_init_q,
                             &mut heaps,
                             &mut truncated,
                             &cat.affix_defs,
@@ -16836,7 +17070,8 @@ fn build_wand_craft_graph_core(
                                 "Socket Astrid's Creativity (+1 Crafted Mod)".to_owned(),
                                 "Вставить Изобретательность Астрид (+1 крафтовый мод)".to_owned(),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
+                                cur_has_init_q,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -16854,7 +17089,7 @@ fn build_wand_craft_graph_core(
                                 "Вставить Изобретательность Астрид (+ Сфера ремесленника, +1 крафтовый мод)"
                                     .to_owned(),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps, cur_has_init_q,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -16908,7 +17143,8 @@ fn build_wand_craft_graph_core(
                                 ess.name_en.clone(),
                                 ess.name_ru.clone(),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
+                                cur_has_init_q,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -16950,7 +17186,7 @@ fn build_wand_craft_graph_core(
                                 None,
                                 1,
                                 rem_cap,
-                                &key_to_state,
+                                state_maps.map(cur_has_init_q),
                                 &pool.goal,
                             ) {
                                 push_stochastic(
@@ -16960,7 +17196,8 @@ fn build_wand_craft_graph_core(
                                     en.to_owned(),
                                     ru.to_owned(),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -17007,7 +17244,7 @@ fn build_wand_craft_graph_core(
                                 Some(active_tags),
                                 3,
                                 rem_cap,
-                                &key_to_state,
+                                state_maps.map(cur_has_init_q),
                                 &pool.goal,
                             ) {
                                 push_stochastic(
@@ -17017,7 +17254,8 @@ fn build_wand_craft_graph_core(
                                     format!("Omen of Homogenising Coronation + {en}"),
                                     format!("Предзн. однородной коронации + {ru}"),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -17039,7 +17277,7 @@ fn build_wand_craft_graph_core(
                                 None,
                                 3,
                                 rem_cap,
-                                &key_to_state,
+                                state_maps.map(cur_has_init_q),
                                 &pool.goal,
                             ) {
                                 push_stochastic(
@@ -17049,7 +17287,8 @@ fn build_wand_craft_graph_core(
                                     format!("Omen of Sinistral Coronation + {en}"),
                                     format!("Предзн. левой коронации + {ru}"),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -17067,7 +17306,7 @@ fn build_wand_craft_graph_core(
                                 None,
                                 3,
                                 rem_cap,
-                                &key_to_state,
+                                state_maps.map(cur_has_init_q),
                                 &pool.goal,
                             ) {
                                 push_stochastic(
@@ -17077,7 +17316,8 @@ fn build_wand_craft_graph_core(
                                     format!("Omen of Dextral Coronation + {en}"),
                                     format!("Предзн. правой коронации + {ru}"),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -17096,7 +17336,7 @@ fn build_wand_craft_graph_core(
                             None,
                             3,
                             rem_cap,
-                            &key_to_state,
+                            state_maps.map(cur_has_init_q),
                             &pool.goal,
                         ) {
                             push_stochastic(
@@ -17106,7 +17346,8 @@ fn build_wand_craft_graph_core(
                                 en.to_owned(),
                                 ru.to_owned(),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
+                                cur_has_init_q,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -17192,7 +17433,7 @@ fn build_wand_craft_graph_core(
                                     for (variants, _, _, _, _) in &opts {
                                         for &(nk, _, _) in variants {
                                             if !pool.goal.is_satisfied(nk, &cat.affix_defs)
-                                                && !key_to_state.contains_key(&nk)
+                                                && !state_maps.map(cur_has_init_q).contains_key(&nk)
                                             {
                                                 unseen_keys.insert(nk);
                                             }
@@ -17305,14 +17546,16 @@ fn build_wand_craft_graph_core(
                                             let (target_sid, opt_target_sid, reaches_goal) =
                                                 if pool.goal.is_satisfied(nk, &cat.affix_defs) {
                                                     (GOAL_STATE, GOAL_STATE, true)
-                                                } else if let Some(&ex_sid) = key_to_state.get(&nk)
+                                                } else if let Some(&ex_sid) =
+                                                    state_maps.map(cur_has_init_q).get(&nk)
                                                 {
                                                     (ex_sid, ex_sid, false)
                                                 } else if let Some(ns) = register_item_state(
                                                     nk,
                                                     root_idx,
                                                     &mut states,
-                                                    &mut key_to_state,
+                                                    &mut state_maps,
+                                                    cur_has_init_q,
                                                     &mut heaps,
                                                     &mut truncated,
                                                     &cat.affix_defs,
@@ -17635,7 +17878,8 @@ fn build_wand_craft_graph_core(
                                     "Reforge at Varric's Bench".to_owned(),
                                     "Перековать на станке Варрика".to_owned(),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -17727,7 +17971,8 @@ fn build_wand_craft_graph_core(
                                         format!("Omen of Whittling + {en}"),
                                         format!("Предзнаменование обтачивания + {ru}"),
                                         &mut states,
-                                        &mut key_to_state,
+                                        &mut state_maps,
+                                        cur_has_init_q,
                                         &mut heaps,
                                         &mut truncated,
                                         &cat.affix_defs,
@@ -17747,7 +17992,8 @@ fn build_wand_craft_graph_core(
                                         format!("Omen of Whittling + {side_en} + {en}"),
                                         format!("Предзн. обтачивания + {side_ru} + {ru}"),
                                         &mut states,
-                                        &mut key_to_state,
+                                        &mut state_maps,
+                                        cur_has_init_q,
                                         &mut heaps,
                                         &mut truncated,
                                         &cat.affix_defs,
@@ -17778,7 +18024,8 @@ fn build_wand_craft_graph_core(
                                 "Divine Orb (reroll numeric values)".to_owned(),
                                 "Божественная сфера (переролл значений)".to_owned(),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
+                                cur_has_init_q,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -17806,7 +18053,8 @@ fn build_wand_craft_graph_core(
                                 "Omen of Light + Orb of Annulment".to_owned(),
                                 "Предзн. света + Сфера отмены".to_owned(),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
+                                cur_has_init_q,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -17828,7 +18076,8 @@ fn build_wand_craft_graph_core(
                                 "Orb of Annulment".to_owned(),
                                 "Сфера отмены".to_owned(),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
+                                cur_has_init_q,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -17854,7 +18103,8 @@ fn build_wand_craft_graph_core(
                                 "Omen of Sinistral Annulment + Orb of Annulment".to_owned(),
                                 "Предзн. левой отмены + Сфера отмены".to_owned(),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
+                                cur_has_init_q,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -17880,7 +18130,8 @@ fn build_wand_craft_graph_core(
                                 "Omen of Dextral Annulment + Orb of Annulment".to_owned(),
                                 "Предзн. правой отмены + Сфера отмены".to_owned(),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
+                                cur_has_init_q,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -17933,7 +18184,8 @@ fn build_wand_craft_graph_core(
                                     "Omen of Greater Annulment + Orb of Annulment".to_owned(),
                                     "Предзн. великой отмены + Сфера отмены".to_owned(),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -17952,7 +18204,8 @@ fn build_wand_craft_graph_core(
                                         .to_owned(),
                                     "Предзн. великой + левой отмены + Сфера отмены".to_owned(),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -17971,7 +18224,8 @@ fn build_wand_craft_graph_core(
                                         .to_owned(),
                                     "Предзн. великой + правой отмены + Сфера отмены".to_owned(),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -18038,7 +18292,8 @@ fn build_wand_craft_graph_core(
                                             format!("{en} ({})", family.name_en),
                                             format!("{ru} ({})", family.name_ru),
                                             &mut states,
-                                            &mut key_to_state,
+                                            &mut state_maps,
+                                            cur_has_init_q,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
@@ -18057,7 +18312,8 @@ fn build_wand_craft_graph_core(
                                             format!("{en} ({}) + Reforge", family.name_en),
                                             format!("{ru} ({}) + перековка", family.name_ru),
                                             &mut states,
-                                            &mut key_to_state,
+                                            &mut state_maps,
+                                            cur_has_init_q,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
@@ -18131,7 +18387,8 @@ fn build_wand_craft_graph_core(
                                         "Fracturing Orb".to_owned(),
                                         "Раскалывающая сфера".to_owned(),
                                         &mut states,
-                                        &mut key_to_state,
+                                        &mut state_maps,
+                                        cur_has_init_q,
                                         &mut heaps,
                                         &mut truncated,
                                         &cat.affix_defs,
@@ -18172,7 +18429,8 @@ fn build_wand_craft_graph_core(
                                         "Вставить Изобретательность Астрид (+1 крафтовый мод)"
                                             .to_owned(),
                                         &mut states,
-                                        &mut key_to_state,
+                                        &mut state_maps,
+                                        cur_has_init_q,
                                         &mut heaps,
                                         &mut truncated,
                                         &cat.affix_defs,
@@ -18194,7 +18452,7 @@ fn build_wand_craft_graph_core(
                                     "Вставить Изобретательность Астрид (+ Сфера ремесленника, +1 крафтовый мод)"
                                         .to_owned(),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps, cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -18310,7 +18568,8 @@ fn build_wand_craft_graph_core(
                                                 format!("{o_en} + {}", ess.name_en),
                                                 format!("{o_ru} + {}", ess.name_ru),
                                                 &mut states,
-                                                &mut key_to_state,
+                                                &mut state_maps,
+                                                cur_has_init_q,
                                                 &mut heaps,
                                                 &mut truncated,
                                                 &cat.affix_defs,
@@ -18323,7 +18582,8 @@ fn build_wand_craft_graph_core(
                                                 ess.name_en.clone(),
                                                 ess.name_ru.clone(),
                                                 &mut states,
-                                                &mut key_to_state,
+                                                &mut state_maps,
+                                                cur_has_init_q,
                                                 &mut heaps,
                                                 &mut truncated,
                                                 &cat.affix_defs,
@@ -18431,7 +18691,8 @@ fn build_wand_craft_graph_core(
                                             format!("{o_en} + {}", ess.name_en),
                                             format!("{o_ru} + {}", ess.name_ru),
                                             &mut states,
-                                            &mut key_to_state,
+                                            &mut state_maps,
+                                            cur_has_init_q,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
@@ -18444,7 +18705,8 @@ fn build_wand_craft_graph_core(
                                             ess.name_en.clone(),
                                             ess.name_ru.clone(),
                                             &mut states,
-                                            &mut key_to_state,
+                                            &mut state_maps,
+                                            cur_has_init_q,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
@@ -18493,7 +18755,7 @@ fn build_wand_craft_graph_core(
                                         Some(active_tags),
                                         3,
                                         rem_cap,
-                                        &key_to_state,
+                                        state_maps.map(cur_has_init_q),
                                         &pool.goal,
                                     ) {
                                         if p_cnt < 3 && s_cnt < 3 {
@@ -18509,7 +18771,8 @@ fn build_wand_craft_graph_core(
                                             format!("Omen of Homogenising Exaltation + {en}"),
                                             format!("Предзн. однородного возвышения + {ru}"),
                                             &mut states,
-                                            &mut key_to_state,
+                                            &mut state_maps,
+                                            cur_has_init_q,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
@@ -18547,7 +18810,7 @@ fn build_wand_craft_graph_core(
                                                     Some(active_tags),
                                                     3,
                                                     rem_cap_hs,
-                                                    &key_to_state,
+                                                    state_maps.map(cur_has_init_q),
                                                     &pool.goal,
                                                 )
                                             {
@@ -18566,7 +18829,7 @@ fn build_wand_craft_graph_core(
                                                     format!("Omen of Homogenising + {s_en} + {en}"),
                                                     format!("Предзн. однородного + {s_ru} + {ru}"),
                                                     &mut states,
-                                                    &mut key_to_state,
+                                                    &mut state_maps, cur_has_init_q,
                                                     &mut heaps,
                                                     &mut truncated,
                                                     &cat.affix_defs,
@@ -18589,7 +18852,7 @@ fn build_wand_craft_graph_core(
                                         None,
                                         3,
                                         rem_cap,
-                                        &key_to_state,
+                                        state_maps.map(cur_has_init_q),
                                         &pool.goal,
                                     ) {
                                         push_stochastic(
@@ -18599,7 +18862,8 @@ fn build_wand_craft_graph_core(
                                             format!("Omen of Sinistral Exaltation + {en}"),
                                             format!("Предзн. левого возвышения + {ru}"),
                                             &mut states,
-                                            &mut key_to_state,
+                                            &mut state_maps,
+                                            cur_has_init_q,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
@@ -18619,7 +18883,7 @@ fn build_wand_craft_graph_core(
                                         None,
                                         3,
                                         rem_cap,
-                                        &key_to_state,
+                                        state_maps.map(cur_has_init_q),
                                         &pool.goal,
                                     ) {
                                         push_stochastic(
@@ -18629,7 +18893,8 @@ fn build_wand_craft_graph_core(
                                             format!("Omen of Dextral Exaltation + {en}"),
                                             format!("Предзн. правого возвышения + {ru}"),
                                             &mut states,
-                                            &mut key_to_state,
+                                            &mut state_maps,
+                                            cur_has_init_q,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
@@ -18648,7 +18913,7 @@ fn build_wand_craft_graph_core(
                                     None,
                                     3,
                                     rem_cap,
-                                    &key_to_state,
+                                    state_maps.map(cur_has_init_q),
                                     &pool.goal,
                                 ) {
                                     push_stochastic(
@@ -18658,7 +18923,8 @@ fn build_wand_craft_graph_core(
                                         en.to_owned(),
                                         ru.to_owned(),
                                         &mut states,
-                                        &mut key_to_state,
+                                        &mut state_maps,
+                                        cur_has_init_q,
                                         &mut heaps,
                                         &mut truncated,
                                         &cat.affix_defs,
@@ -18667,98 +18933,167 @@ fn build_wand_craft_graph_core(
                                     truncated = true;
                                 }
 
-                                // Omen of Catalysing Exaltation (Rings & Amulets; consumes 20x Breach Catalyst)
+                                // Omen of Catalysing Exaltation (Rings & Amulets; multi-tier quality,
+                                // consumes item's catalyst quality -> transitions to layer `false`)
                                 // + stacked `Sinistral` / `Dextral Exaltation` when both sides are open.
+                                let cat_omen_price = pool.prices.omen_catalysing_exalt;
+                                let cat_orb_price = pool.prices.unit_price(orb, pool);
                                 if pool.allow_catalysing
                                     && pool.catalyst_weight_mult > 1.0
                                     && !cat.active_catalysts.is_empty()
+                                    && cat_omen_price.is_finite()
+                                    && cat_omen_price > 0.0
+                                    && cat_orb_price.is_finite()
+                                    && cat_orb_price > 0.0
                                 {
+                                    let (existing_q, existing_kind) = if cur_has_init_q {
+                                        (pool.starting_quality, pool.starting_catalyst)
+                                    } else {
+                                        (0, None)
+                                    };
+                                    let eff_max_q = cat.effective_max_quality(key, pool);
                                     for &cat_kind in &cat.active_catalysts {
                                         let (c_en, c_ru) = cat_kind.names();
                                         let c_slug = cat_kind.slug().replace('-', "_");
-                                        let rem_cap_c = dist_cap(states.len());
-                                        if let Some(dist_cat) = cat
-                                            .add_one_mod_distribution_weighted_bounded(
-                                                key,
-                                                None,
-                                                min_ilvl,
-                                                None,
-                                                cat_kind.tag_bit(),
-                                                pool.catalyst_weight_mult,
-                                                3,
-                                                rem_cap_c,
-                                                &key_to_state,
-                                                &pool.goal,
-                                            )
-                                        {
-                                            push_stochastic(
-                                                dist_cat,
-                                                &[
-                                                    (CraftCurrency::OmenCatalysingExalt, 1.0),
-                                                    (CraftCurrency::Catalyst(cat_kind), 20.0),
-                                                    (orb, 1.0),
-                                                ],
-                                                format!("catalysing_{c_slug}_{slug}"),
-                                                format!(
-                                                    "Omen of Catalysing Exaltation + 20x {c_en} + {en}"
-                                                ),
-                                                format!(
-                                                    "Предзн. катализируемого возвышения + 20× {c_ru} + {ru}"
-                                                ),
-                                                &mut states,
-                                                &mut key_to_state,
-                                                &mut heaps,
-                                                &mut truncated,
-                                                &cat.affix_defs,
+                                        let cat_price = pool
+                                            .prices
+                                            .unit_price(CraftCurrency::Catalyst(cat_kind), pool);
+                                        let (target_qs, target_qs_len) =
+                                            catalysing_target_qualities(
+                                                eff_max_q,
+                                                cat_kind,
+                                                existing_q,
+                                                existing_kind,
                                             );
-                                        } else {
-                                            truncated = true;
-                                        }
-
-                                        if p_cnt < 3 && s_cnt < 3 {
-                                            let side_specs = [
-                                                (
-                                                    AffixSlot::Prefix,
-                                                    CraftCurrency::OmenSinistralExalt,
-                                                    "sinistral",
-                                                    "Sinistral Exaltation",
-                                                    "левого возвышения",
-                                                ),
-                                                (
-                                                    AffixSlot::Suffix,
-                                                    CraftCurrency::OmenDextralExalt,
-                                                    "dextral",
-                                                    "Dextral Exaltation",
-                                                    "правого возвышения",
-                                                ),
-                                            ];
-                                            for (side_slot, side_omen, s_slug, s_en, s_ru) in
-                                                side_specs
+                                        for &target_q in &target_qs[..target_qs_len] {
+                                            let mult = catalyst_weight_multiplier(
+                                                pool.catalyst_weight_mult,
+                                                target_q,
+                                            );
+                                            if mult <= 1.0 {
+                                                continue;
+                                            }
+                                            let extra_units = catalyst_extra_units(
+                                                target_q,
+                                                cat_kind,
+                                                existing_q,
+                                                existing_kind,
+                                            );
+                                            if extra_units > 0
+                                                && (!cat_price.is_finite() || cat_price <= 0.0)
                                             {
-                                                if !cat.has_std_tag_on_side(
-                                                    side_slot,
+                                                continue;
+                                            }
+                                            let (q_en, q_ru) = catalysing_quality_parts(
+                                                c_en,
+                                                c_ru,
+                                                target_q,
+                                                extra_units,
+                                            );
+                                            let rem_cap_c = dist_cap(states.len());
+                                            if let Some(dist_cat) = cat
+                                                .add_one_mod_distribution_weighted_bounded(
+                                                    key,
+                                                    None,
+                                                    min_ilvl,
+                                                    None,
                                                     cat_kind.tag_bit(),
-                                                ) {
-                                                    continue;
-                                                }
-                                                let rem_cap_cs = dist_cap(states.len());
-                                                if let Some(dist_cs) = cat
-                                                    .add_one_mod_distribution_weighted_bounded(
-                                                        key,
-                                                        Some(side_slot),
-                                                        min_ilvl,
-                                                        None,
-                                                        cat_kind.tag_bit(),
-                                                        pool.catalyst_weight_mult,
-                                                        3,
-                                                        rem_cap_cs,
-                                                        &key_to_state,
-                                                        &pool.goal,
-                                                    )
+                                                    mult,
+                                                    3,
+                                                    rem_cap_c,
+                                                    state_maps.map(false),
+                                                    &pool.goal,
+                                                )
+                                            {
+                                                let comps_full = [
+                                                    (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                                    (
+                                                        CraftCurrency::Catalyst(cat_kind),
+                                                        f64::from(extra_units),
+                                                    ),
+                                                    (orb, 1.0),
+                                                ];
+                                                let comps_zero = [
+                                                    (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                                    (orb, 1.0),
+                                                ];
+                                                let comps: &[(CraftCurrency, f64)] =
+                                                    if extra_units > 0 {
+                                                        &comps_full
+                                                    } else {
+                                                        &comps_zero
+                                                    };
+                                                push_stochastic(
+                                                    dist_cat,
+                                                    comps,
+                                                    catalysing_action_id(
+                                                        format!("catalysing_{c_slug}_{slug}"),
+                                                        target_q,
+                                                    ),
+                                                    format!(
+                                                        "Omen of Catalysing Exaltation + {q_en} + {en}"
+                                                    ),
+                                                    format!(
+                                                        "Предзн. катализованного возвышения + {q_ru} + {ru}"
+                                                    ),
+                                                    &mut states,
+                                                    &mut state_maps,
+                                                    false,
+                                                    &mut heaps,
+                                                    &mut truncated,
+                                                    &cat.affix_defs,
+                                                );
+                                            } else {
+                                                truncated = true;
+                                            }
+
+                                            if p_cnt < 3 && s_cnt < 3 {
+                                                let side_specs = [
+                                                    (
+                                                        AffixSlot::Prefix,
+                                                        CraftCurrency::OmenSinistralExalt,
+                                                        "sinistral",
+                                                        "Sinistral Exaltation",
+                                                        "левого возвышения",
+                                                    ),
+                                                    (
+                                                        AffixSlot::Suffix,
+                                                        CraftCurrency::OmenDextralExalt,
+                                                        "dextral",
+                                                        "Dextral Exaltation",
+                                                        "правого возвышения",
+                                                    ),
+                                                ];
+                                                for (side_slot, side_omen, s_slug, s_en, s_ru) in
+                                                    side_specs
                                                 {
-                                                    push_stochastic(
-                                                        dist_cs,
-                                                        &[
+                                                    let side_price =
+                                                        pool.prices.unit_price(side_omen, pool);
+                                                    if !side_price.is_finite()
+                                                        || side_price <= 0.0
+                                                        || !cat.has_std_tag_on_side(
+                                                            side_slot,
+                                                            cat_kind.tag_bit(),
+                                                        )
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let rem_cap_cs = dist_cap(states.len());
+                                                    if let Some(dist_cs) = cat
+                                                        .add_one_mod_distribution_weighted_bounded(
+                                                            key,
+                                                            Some(side_slot),
+                                                            min_ilvl,
+                                                            None,
+                                                            cat_kind.tag_bit(),
+                                                            mult,
+                                                            3,
+                                                            rem_cap_cs,
+                                                            state_maps.map(false),
+                                                            &pool.goal,
+                                                        )
+                                                    {
+                                                        let comps_full = [
                                                             (
                                                                 CraftCurrency::OmenCatalysingExalt,
                                                                 1.0,
@@ -18766,27 +19101,49 @@ fn build_wand_craft_graph_core(
                                                             (side_omen, 1.0),
                                                             (
                                                                 CraftCurrency::Catalyst(cat_kind),
-                                                                20.0,
+                                                                f64::from(extra_units),
                                                             ),
                                                             (orb, 1.0),
-                                                        ],
-                                                        format!(
-                                                            "catalysing_{s_slug}_{c_slug}_{slug}"
-                                                        ),
-                                                        format!(
-                                                            "Omen of Catalysing + {s_en} + 20x {c_en} + {en}"
-                                                        ),
-                                                        format!(
-                                                            "Предзн. катализируемого + {s_ru} + 20× {c_ru} + {ru}"
-                                                        ),
-                                                        &mut states,
-                                                        &mut key_to_state,
-                                                        &mut heaps,
-                                                        &mut truncated,
-                                                        &cat.affix_defs,
-                                                    );
-                                                } else {
-                                                    truncated = true;
+                                                        ];
+                                                        let comps_zero = [
+                                                            (
+                                                                CraftCurrency::OmenCatalysingExalt,
+                                                                1.0,
+                                                            ),
+                                                            (side_omen, 1.0),
+                                                            (orb, 1.0),
+                                                        ];
+                                                        let comps: &[(CraftCurrency, f64)] =
+                                                            if extra_units > 0 {
+                                                                &comps_full
+                                                            } else {
+                                                                &comps_zero
+                                                            };
+                                                        push_stochastic(
+                                                            dist_cs,
+                                                            comps,
+                                                            catalysing_action_id(
+                                                                format!(
+                                                                    "catalysing_{s_slug}_{c_slug}_{slug}"
+                                                                ),
+                                                                target_q,
+                                                            ),
+                                                            format!(
+                                                                "Omen of Catalysing + {s_en} + {q_en} + {en}"
+                                                            ),
+                                                            format!(
+                                                                "Предзн. катализованного + {s_ru} + {q_ru} + {ru}"
+                                                            ),
+                                                            &mut states,
+                                                            &mut state_maps,
+                                                            false,
+                                                            &mut heaps,
+                                                            &mut truncated,
+                                                            &cat.affix_defs,
+                                                        );
+                                                    } else {
+                                                        truncated = true;
+                                                    }
                                                 }
                                             }
                                         }
@@ -18922,7 +19279,8 @@ fn build_wand_craft_graph_core(
                                                     "{l_ru}{b_ru} (Заменить Метку Владыки Бездны)"
                                                 ),
                                                 &mut states,
-                                                &mut key_to_state,
+                                                &mut state_maps,
+                                                cur_has_init_q,
                                                 &mut heaps,
                                                 &mut truncated,
                                                 &cat.affix_defs,
@@ -18991,7 +19349,8 @@ fn build_wand_craft_graph_core(
                                                 format!("{l_en}{b_en}"),
                                                 format!("{l_ru}{b_ru}"),
                                                 &mut states,
-                                                &mut key_to_state,
+                                                &mut state_maps,
+                                                cur_has_init_q,
                                                 &mut heaps,
                                                 &mut truncated,
                                                 &cat.affix_defs,
@@ -19025,7 +19384,8 @@ fn build_wand_craft_graph_core(
                                                         "Предзн. левой некромантии + {l_ru}{b_ru}"
                                                     ),
                                                     &mut states,
-                                                    &mut key_to_state,
+                                                    &mut state_maps,
+                                                    cur_has_init_q,
                                                     &mut heaps,
                                                     &mut truncated,
                                                     &cat.affix_defs,
@@ -19054,7 +19414,8 @@ fn build_wand_craft_graph_core(
                                                         "Предзн. правой некромантии + {l_ru}{b_ru}"
                                                     ),
                                                     &mut states,
-                                                    &mut key_to_state,
+                                                    &mut state_maps,
+                                                    cur_has_init_q,
                                                     &mut heaps,
                                                     &mut truncated,
                                                     &cat.affix_defs,
@@ -19098,7 +19459,8 @@ fn build_wand_craft_graph_core(
                                             format!("{l_en}{b_en} (Replace 1 of 6 mods)"),
                                             format!("{l_ru}{b_ru} (Замена 1 из 6 модов)"),
                                             &mut states,
-                                            &mut key_to_state,
+                                            &mut state_maps,
+                                            cur_has_init_q,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
@@ -19127,7 +19489,8 @@ fn build_wand_craft_graph_core(
                                                     "Предзн. левой некромантии + {l_ru}{b_ru} (Замена префикса)"
                                                 ),
                                                 &mut states,
-                                                &mut key_to_state,
+                                                &mut state_maps,
+                                                cur_has_init_q,
                                                 &mut heaps,
                                                 &mut truncated,
                                                 &cat.affix_defs,
@@ -19153,7 +19516,8 @@ fn build_wand_craft_graph_core(
                                                     "Предзн. правой некромантии + {l_ru}{b_ru} (Замена суффикса)"
                                                 ),
                                                 &mut states,
-                                                &mut key_to_state,
+                                                &mut state_maps,
+                                                cur_has_init_q,
                                                 &mut heaps,
                                                 &mut truncated,
                                                 &cat.affix_defs,
@@ -19373,7 +19737,7 @@ fn build_wand_craft_graph_core(
                                             None,
                                             3,
                                             rem_cap,
-                                            &key_to_state,
+                                            state_maps.map(cur_has_init_q),
                                             &pool.goal,
                                         ) {
                                             let dist_slot = if added.is_empty() {
@@ -19406,7 +19770,7 @@ fn build_wand_craft_graph_core(
                                                 && chaos_batch_fits(
                                                     &whit_dist,
                                                     states.len(),
-                                                    &key_to_state,
+                                                    state_maps.map(cur_has_init_q),
                                                 )
                                             {
                                                 push_stochastic(
@@ -19419,7 +19783,8 @@ fn build_wand_craft_graph_core(
                                                     format!("Omen of Whittling + {en}"),
                                                     format!("Предзнаменование обтачивания + {ru}"),
                                                     &mut states,
-                                                    &mut key_to_state,
+                                                    &mut state_maps,
+                                                    cur_has_init_q,
                                                     &mut heaps,
                                                     &mut truncated,
                                                     &cat.affix_defs,
@@ -19453,7 +19818,7 @@ fn build_wand_craft_graph_core(
                                                 && chaos_batch_fits(
                                                     &ws_dist,
                                                     states.len(),
-                                                    &key_to_state,
+                                                    state_maps.map(cur_has_init_q),
                                                 )
                                             {
                                                 push_stochastic(
@@ -19471,7 +19836,8 @@ fn build_wand_craft_graph_core(
                                                         "Предзн. обтачивания + левого стирания + {ru}"
                                                     ),
                                                     &mut states,
-                                                    &mut key_to_state,
+                                                    &mut state_maps,
+                                                    cur_has_init_q,
                                                     &mut heaps,
                                                     &mut truncated,
                                                     &cat.affix_defs,
@@ -19503,7 +19869,7 @@ fn build_wand_craft_graph_core(
                                                 && chaos_batch_fits(
                                                     &wd_dist,
                                                     states.len(),
-                                                    &key_to_state,
+                                                    state_maps.map(cur_has_init_q),
                                                 )
                                             {
                                                 push_stochastic(
@@ -19521,7 +19887,8 @@ fn build_wand_craft_graph_core(
                                                         "Предзн. обтачивания + правого стирания + {ru}"
                                                     ),
                                                     &mut states,
-                                                    &mut key_to_state,
+                                                    &mut state_maps,
+                                                    cur_has_init_q,
                                                     &mut heaps,
                                                     &mut truncated,
                                                     &cat.affix_defs,
@@ -19590,7 +19957,7 @@ fn build_wand_craft_graph_core(
                                         None,
                                         3,
                                         rem_cap,
-                                        &key_to_state,
+                                        state_maps.map(cur_has_init_q),
                                         &pool.goal,
                                     ) {
                                         let dist_slot = if added.is_empty() {
@@ -19627,7 +19994,7 @@ fn build_wand_craft_graph_core(
                                             && chaos_batch_fits(
                                                 &se_dist,
                                                 states.len(),
-                                                &key_to_state,
+                                                state_maps.map(cur_has_init_q),
                                             )
                                         {
                                             push_stochastic(
@@ -19640,7 +20007,8 @@ fn build_wand_craft_graph_core(
                                                 format!("Omen of Sinistral Erasure + {en}"),
                                                 format!("Предзн. левого стирания + {ru}"),
                                                 &mut states,
-                                                &mut key_to_state,
+                                                &mut state_maps,
+                                                cur_has_init_q,
                                                 &mut heaps,
                                                 &mut truncated,
                                                 &cat.affix_defs,
@@ -19669,7 +20037,7 @@ fn build_wand_craft_graph_core(
                                             && chaos_batch_fits(
                                                 &de_dist,
                                                 states.len(),
-                                                &key_to_state,
+                                                state_maps.map(cur_has_init_q),
                                             )
                                         {
                                             push_stochastic(
@@ -19682,7 +20050,8 @@ fn build_wand_craft_graph_core(
                                                 format!("Omen of Dextral Erasure + {en}"),
                                                 format!("Предзн. правого стирания + {ru}"),
                                                 &mut states,
-                                                &mut key_to_state,
+                                                &mut state_maps,
+                                                cur_has_init_q,
                                                 &mut heaps,
                                                 &mut truncated,
                                                 &cat.affix_defs,
@@ -19711,7 +20080,7 @@ fn build_wand_craft_graph_core(
                                         && chaos_batch_fits(
                                             &chaos_dist,
                                             states.len(),
-                                            &key_to_state,
+                                            state_maps.map(cur_has_init_q),
                                         )
                                     {
                                         push_stochastic(
@@ -19721,7 +20090,8 @@ fn build_wand_craft_graph_core(
                                             en.to_owned(),
                                             ru.to_owned(),
                                             &mut states,
-                                            &mut key_to_state,
+                                            &mut state_maps,
+                                            cur_has_init_q,
                                             &mut heaps,
                                             &mut truncated,
                                             &cat.affix_defs,
@@ -19827,7 +20197,8 @@ fn build_wand_craft_graph_core(
                                         "Omen of Putrefaction + Abyssal Bone".to_owned(),
                                         "Предзнаменование разложения + Кость Бездны".to_owned(),
                                         &mut states,
-                                        &mut key_to_state,
+                                        &mut state_maps,
+                                        cur_has_init_q,
                                         &mut heaps,
                                         &mut truncated,
                                         &cat.affix_defs,
@@ -19845,7 +20216,7 @@ fn build_wand_craft_graph_core(
                              name_en: String,
                              name_ru: String,
                              states: &mut Vec<ItemKey>,
-                             key_to_state: &mut HashMap<ItemKey, u32>,
+                             state_maps: &mut LayeredStateMaps,
                              heaps: &mut Vec<RootFrontier>,
                              truncated: &mut bool,
                              affix_defs: &[AffixDef]| {
@@ -19873,8 +20244,8 @@ fn build_wand_craft_graph_core(
                                 let needed_outcomes = if p_brick > 1e-12 { 2 } else { 1 };
                                 let brick_key = key
                                     .with_flags(key.flags().with_flag(ItemFlags::CORRUPTED, true));
-                                let brick_is_new =
-                                    p_brick > 1e-12 && !key_to_state.contains_key(&brick_key);
+                                let brick_is_new = p_brick > 1e-12
+                                    && !state_maps.map(false).contains_key(&brick_key);
                                 // Hub mode reserves only this 2-entry row: a brick that doesn't fit
                                 // is routed to HUB_MARKET_STATE below instead of dropping the action.
                                 let addable_brick = usize::from(
@@ -19904,7 +20275,8 @@ fn build_wand_craft_graph_core(
                                     weight: p_goal,
                                 });
                                 if p_brick > 1e-12 {
-                                    let brick_sid = if let Some(&ex) = key_to_state.get(&brick_key)
+                                    let brick_sid = if let Some(&ex) =
+                                        state_maps.map(false).get(&brick_key)
                                     {
                                         Some(ex)
                                     } else if in_seed_phase && states.len() >= active_state_limit {
@@ -19917,7 +20289,8 @@ fn build_wand_craft_graph_core(
                                             brick_key,
                                             root_idx,
                                             states,
-                                            key_to_state,
+                                            state_maps,
+                                            false,
                                             heaps,
                                             truncated,
                                             affix_defs,
@@ -20003,7 +20376,7 @@ fn build_wand_craft_graph_core(
                                     "Omen of Sanctification + Divine Orb".to_owned(),
                                     "Предзнаменование освящения + Божественная сфера".to_owned(),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -20027,7 +20400,7 @@ fn build_wand_craft_graph_core(
                                     "Vaal Orb".to_owned(),
                                     "Сфера ваал".to_owned(),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -20047,7 +20420,7 @@ fn build_wand_craft_graph_core(
                                         "Omen of Corruption + Vaal Orb".to_owned(),
                                         "Предзнаменование осквернения + Сфера ваал".to_owned(),
                                         &mut states,
-                                        &mut key_to_state,
+                                        &mut state_maps,
                                         &mut heaps,
                                         &mut truncated,
                                         &cat.affix_defs,
@@ -20074,10 +20447,17 @@ fn build_wand_craft_graph_core(
                 // the frontier for LAO* Round 1 with the full `config.max_states` budget.
                 for (offset, k) in states.drain(seed_snap_states_len..).enumerate() {
                     let removed_sid = (seed_snap_states_len + offset) as u32;
-                    if key_to_state.get(&k).copied() == Some(removed_sid) {
-                        key_to_state.remove(&k);
+                    let was_init_q = state_maps
+                        .has_init_quality
+                        .get(seed_snap_states_len + offset)
+                        .copied()
+                        .unwrap_or(false);
+                    let map = state_maps.map_mut(was_init_q);
+                    if map.get(&k).copied() == Some(removed_sid) {
+                        map.remove(&k);
                     }
                 }
+                state_maps.has_init_quality.truncate(seed_snap_states_len);
                 item_actions.truncate(seed_snap_item_actions_len);
                 if local_idx < item_actions.len() {
                     item_actions[local_idx].clear();
@@ -20290,6 +20670,8 @@ fn build_wand_craft_graph_core(
             if key.flags().rarity() != Rarity::Rare || key.flags().is_corrupted() {
                 continue;
             }
+            let cur_has_init_q =
+                has_initial_catalyst_layer && state_maps.state_has_init_quality(sid);
             let p_cnt = key.prefix_count();
             let s_cnt = key.suffix_count();
             let total_mods = p_cnt + s_cnt;
@@ -20322,7 +20704,7 @@ fn build_wand_craft_graph_core(
                                   name_en: String,
                                   name_ru: String,
                                   states: &mut Vec<ItemKey>,
-                                  key_to_state: &mut HashMap<ItemKey, u32>,
+                                  state_maps: &mut LayeredStateMaps,
                                   heaps: &mut Vec<RootFrontier>,
                                   truncated: &mut bool,
                                   affix_defs: &[AffixDef]| {
@@ -20358,7 +20740,7 @@ fn build_wand_craft_graph_core(
                         } else {
                             known_or_goal.push((GOAL_STATE, w));
                         }
-                    } else if let Some(&ex) = key_to_state.get(&nk) {
+                    } else if let Some(&ex) = state_maps.map(cur_has_init_q).get(&nk) {
                         known_or_goal.push((ex, w));
                     } else {
                         let prio = goal_progress_priority(&pool.goal, nk, affix_defs);
@@ -20456,7 +20838,8 @@ fn build_wand_craft_graph_core(
                         nk,
                         root_idx,
                         states,
-                        key_to_state,
+                        state_maps,
+                        cur_has_init_q,
                         heaps,
                         truncated,
                         affix_defs,
@@ -20617,7 +21000,7 @@ fn build_wand_craft_graph_core(
                                 format!("{l_en}{b_en} (Consume Mark of the Abyssal Lord)"),
                                 format!("{l_ru}{b_ru} (Заменить Метку Владыки Бездны)"),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -20665,7 +21048,7 @@ fn build_wand_craft_graph_core(
                                 format!("{l_en}{b_en}"),
                                 format!("{l_ru}{b_ru}"),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -20686,7 +21069,7 @@ fn build_wand_craft_graph_core(
                                     format!("Omen of Sinistral Necromancy + {l_en}{b_en}"),
                                     format!("Предзн. левой некромантии + {l_ru}{b_ru}"),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -20706,7 +21089,7 @@ fn build_wand_craft_graph_core(
                                     format!("Omen of Dextral Necromancy + {l_en}{b_en}"),
                                     format!("Предзн. правой некромантии + {l_ru}{b_ru}"),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
                                     &mut heaps,
                                     &mut truncated,
                                     &cat.affix_defs,
@@ -20744,7 +21127,7 @@ fn build_wand_craft_graph_core(
                             format!("{l_en}{b_en} (Replace 1 of 6 mods)"),
                             format!("{l_ru}{b_ru} (Замена 1 из 6 модов)"),
                             &mut states,
-                            &mut key_to_state,
+                            &mut state_maps,
                             &mut heaps,
                             &mut truncated,
                             &cat.affix_defs,
@@ -20767,7 +21150,7 @@ fn build_wand_craft_graph_core(
                                     "Предзн. левой некромантии + {l_ru}{b_ru} (Замена префикса)"
                                 ),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -20789,7 +21172,7 @@ fn build_wand_craft_graph_core(
                                     "Предзн. правой некромантии + {l_ru}{b_ru} (Замена суффикса)"
                                 ),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
                                 &mut heaps,
                                 &mut truncated,
                                 &cat.affix_defs,
@@ -20841,7 +21224,7 @@ fn build_wand_craft_graph_core(
                         "Fracturing Orb".to_owned(),
                         "Раскалывающая сфера".to_owned(),
                         &mut states,
-                        &mut key_to_state,
+                        &mut state_maps,
                         &mut heaps,
                         &mut truncated,
                         &cat.affix_defs,
@@ -20871,7 +21254,12 @@ fn build_wand_craft_graph_core(
                     .any(|pa| {
                         pa.kind == ActionKind::Stochastic
                             && pa.outcomes.len() >= 2
-                            && is_hinekora_previewable_action(&pa.meta.id)
+                            && is_hinekora_previewable_action(
+                                &pa.meta.id,
+                                cur.specs
+                                    .get(pa.currency_id.as_usize())
+                                    .map_or(&[], |s| s.components.as_slice()),
+                            )
                     })
                 && is_state_lock_eligible(
                     key,
@@ -20979,6 +21367,8 @@ fn build_wand_craft_graph_core(
             let local_idx = (sid - FIRST_ITEM_STATE) as usize;
             let prev_broad_act_len = item_actions[local_idx].len();
             let key = states[sid as usize];
+            let cur_has_init_q =
+                has_initial_catalyst_layer && state_maps.state_has_init_quality(sid);
             let m_broad_now =
                 AdmissibleHeuristic::missing_new_mods_lb(&pool.goal, key, &cat.affix_defs);
             let mut local_broad_trunc: Vec<(f64, u32)> = Vec::new();
@@ -21004,7 +21394,8 @@ fn build_wand_craft_graph_core(
                                   name_en: String,
                                   name_ru: String,
                                   states: &mut Vec<ItemKey>,
-                                  key_to_state: &mut HashMap<ItemKey, u32>,
+                                  state_maps: &mut LayeredStateMaps,
+                                  target_has_init_q: bool,
                                   heaps: &mut Vec<RootFrontier>,
                                   truncated: &mut bool| {
                 if dist.is_empty() {
@@ -21031,6 +21422,7 @@ fn build_wand_craft_graph_core(
                 }
                 let mut known_or_goal: Vec<(u32, f64)> = Vec::new();
                 let mut unseen: Vec<(ItemKey, f64, (u8, u8))> = Vec::new();
+                let eff_target_init_q = has_initial_catalyst_layer && target_has_init_q;
                 for (_, (nk, w)) in merged {
                     if pool.goal.is_satisfied(nk, &cat.affix_defs) {
                         // Coalesce GOAL mass into one entry (as `OutcomeRowBuilder` does) so row budgets match.
@@ -21039,7 +21431,7 @@ fn build_wand_craft_graph_core(
                         } else {
                             known_or_goal.push((GOAL_STATE, w));
                         }
-                    } else if let Some(&ex) = key_to_state.get(&nk) {
+                    } else if let Some(&ex) = state_maps.map(eff_target_init_q).get(&nk) {
                         known_or_goal.push((ex, w));
                     } else {
                         let prio = goal_progress_priority(&pool.goal, nk, &cat.affix_defs);
@@ -21154,7 +21546,8 @@ fn build_wand_craft_graph_core(
                             nk,
                             root_idx,
                             states,
-                            key_to_state,
+                            state_maps,
+                            eff_target_init_q,
                             heaps,
                             truncated,
                             &cat.affix_defs,
@@ -21262,7 +21655,7 @@ fn build_wand_craft_graph_core(
                         key,
                         max_alchemy_intermediate,
                         rem_cap,
-                        &key_to_state,
+                        state_maps.map(cur_has_init_q),
                         &pool.goal,
                     ) {
                         push_broad(
@@ -21272,7 +21665,8 @@ fn build_wand_craft_graph_core(
                             "Orb of Alchemy".to_owned(),
                             "Сфера алхимии".to_owned(),
                             &mut states,
-                            &mut key_to_state,
+                            &mut state_maps,
+                            cur_has_init_q,
                             &mut heaps,
                             &mut truncated,
                         );
@@ -21313,7 +21707,7 @@ fn build_wand_craft_graph_core(
                                 side,
                                 max_alchemy_intermediate,
                                 cur_rem,
-                                &key_to_state,
+                                state_maps.map(cur_has_init_q),
                                 &pool.goal,
                             ) {
                                 push_broad(
@@ -21323,7 +21717,8 @@ fn build_wand_craft_graph_core(
                                     en.to_owned(),
                                     ru.to_owned(),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                 );
@@ -21349,7 +21744,7 @@ fn build_wand_craft_graph_core(
                         key,
                         max_alchemy_intermediate,
                         rem_cap,
-                        &key_to_state,
+                        state_maps.map(cur_has_init_q),
                         &pool.goal,
                     ) {
                         push_broad(
@@ -21359,7 +21754,8 @@ fn build_wand_craft_graph_core(
                             "Orb of Alchemy (reroll Magic -> Rare)".to_owned(),
                             "Сфера алхимии (переролл в редкий)".to_owned(),
                             &mut states,
-                            &mut key_to_state,
+                            &mut state_maps,
+                            cur_has_init_q,
                             &mut heaps,
                             &mut truncated,
                         );
@@ -21399,7 +21795,7 @@ fn build_wand_craft_graph_core(
                                 side,
                                 max_alchemy_intermediate,
                                 cur_rem,
-                                &key_to_state,
+                                state_maps.map(cur_has_init_q),
                                 &pool.goal,
                             ) {
                                 push_broad(
@@ -21409,7 +21805,8 @@ fn build_wand_craft_graph_core(
                                     en.to_owned(),
                                     ru.to_owned(),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                 );
@@ -21475,7 +21872,7 @@ fn build_wand_craft_graph_core(
                             0,
                             1.0,
                             cur_rem,
-                            &key_to_state,
+                            state_maps.map(cur_has_init_q),
                             &pool.goal,
                         ) {
                             push_broad(
@@ -21485,7 +21882,8 @@ fn build_wand_craft_graph_core(
                                 format!("Omen of Greater Exaltation + {en}"),
                                 format!("Предзн. великого возвышения + {ru}"),
                                 &mut states,
-                                &mut key_to_state,
+                                &mut state_maps,
+                                cur_has_init_q,
                                 &mut heaps,
                                 &mut truncated,
                             );
@@ -21513,7 +21911,7 @@ fn build_wand_craft_graph_core(
                                 0,
                                 1.0,
                                 cur_rem_s,
-                                &key_to_state,
+                                state_maps.map(cur_has_init_q),
                                 &pool.goal,
                             ) {
                                 push_broad(
@@ -21527,7 +21925,8 @@ fn build_wand_craft_graph_core(
                                     format!("Omen of Greater + {s_en} + {en}"),
                                     format!("Предзн. великого + {s_ru} + {ru}"),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                 );
@@ -21541,114 +21940,206 @@ fn build_wand_craft_graph_core(
                         }
 
                         // 3. Stacked `Omen of Catalysing Exaltation + Greater Exaltation` (+ optional Side).
+                        //    Multi-tier quality, always consumes quality -> transitions to layer `false`.
                         if pool.allow_catalysing
                             && pool.catalyst_weight_mult > 1.0
                             && !cat.active_catalysts.is_empty()
+                            && pool.prices.omen_catalysing_exalt.is_finite()
+                            && pool.prices.omen_catalysing_exalt > 0.0
+                            && pool.prices.omen_greater_exalt.is_finite()
+                            && pool.prices.omen_greater_exalt > 0.0
+                            && orb_price.is_finite()
+                            && orb_price > 0.0
                         {
+                            let (existing_q, existing_kind) = if cur_has_init_q {
+                                (pool.starting_quality, pool.starting_catalyst)
+                            } else {
+                                (0, None)
+                            };
+                            let eff_max_q = cat.effective_max_quality(key, pool);
                             for &cat_kind in &cat.active_catalysts {
                                 let (c_en, c_ru) = cat_kind.names();
                                 let c_slug = cat_kind.slug().replace('-', "_");
-                                let cat_overhead = pool.prices.omen_catalysing_exalt
-                                    + pool.prices.omen_greater_exalt
-                                    + 20.0
-                                        * pool
-                                            .prices
-                                            .unit_price(CraftCurrency::Catalyst(cat_kind), pool)
-                                    + orb_price;
-                                let cur_rem_c = config.max_states.saturating_sub(states.len());
-                                if let Some(dist_cg) = cat.add_two_mods_distribution_opts(
-                                    key,
-                                    None,
-                                    min_ilvl,
-                                    false,
-                                    cat_kind.tag_bit(),
-                                    pool.catalyst_weight_mult,
-                                    cur_rem_c,
-                                    &key_to_state,
-                                    &pool.goal,
-                                ) {
-                                    push_broad(
-                                        dist_cg,
-                                        &[
-                                            (CraftCurrency::OmenCatalysingExalt, 1.0),
-                                            (CraftCurrency::OmenGreaterExalt, 1.0),
-                                            (CraftCurrency::Catalyst(cat_kind), 20.0),
-                                            (orb, 1.0),
-                                        ],
-                                        format!("catalysing_greater_exaltation_{c_slug}_{slug}"),
-                                        format!(
-                                            "Omen of Catalysing + Greater Exaltation + 20x {c_en} + {en}"
-                                        ),
-                                        format!(
-                                            "Предзн. катализируемого + великого возвышения + 20× {c_ru} + {ru}"
-                                        ),
-                                        &mut states,
-                                        &mut key_to_state,
-                                        &mut heaps,
-                                        &mut truncated,
+                                let cat_price = pool
+                                    .prices
+                                    .unit_price(CraftCurrency::Catalyst(cat_kind), pool);
+                                let (target_qs, target_qs_len) = catalysing_target_qualities(
+                                    eff_max_q,
+                                    cat_kind,
+                                    existing_q,
+                                    existing_kind,
+                                );
+                                for &target_q in &target_qs[..target_qs_len] {
+                                    let mult = catalyst_weight_multiplier(
+                                        pool.catalyst_weight_mult,
+                                        target_q,
                                     );
-                                } else {
-                                    truncated = true;
-                                    if heuristic.guidance_valid {
-                                        broad_else_trunc.push((cat_overhead, broad_sink_2));
+                                    if mult <= 1.0 {
+                                        continue;
                                     }
-                                }
-
-                                for &(
-                                    side_slot,
-                                    side_ok,
-                                    side_omen,
-                                    side_price,
-                                    s_slug,
-                                    s_en,
-                                    s_ru,
-                                ) in &side_2mod_specs
-                                {
-                                    if !side_ok
-                                        || !cat.has_std_tag_on_side(side_slot, cat_kind.tag_bit())
+                                    let extra_units = catalyst_extra_units(
+                                        target_q,
+                                        cat_kind,
+                                        existing_q,
+                                        existing_kind,
+                                    );
+                                    if extra_units > 0
+                                        && (!cat_price.is_finite() || cat_price <= 0.0)
                                     {
                                         continue;
                                     }
-                                    let cur_rem_cs = config.max_states.saturating_sub(states.len());
-                                    if let Some(dist_cgs) = cat.add_two_mods_distribution_opts(
+                                    let (q_en, q_ru) =
+                                        catalysing_quality_parts(c_en, c_ru, target_q, extra_units);
+                                    let cat_cost = if extra_units > 0 {
+                                        f64::from(extra_units) * cat_price
+                                    } else {
+                                        0.0
+                                    };
+                                    let cat_overhead = pool.prices.omen_catalysing_exalt
+                                        + pool.prices.omen_greater_exalt
+                                        + cat_cost
+                                        + orb_price;
+                                    let cur_rem_c = config.max_states.saturating_sub(states.len());
+                                    if let Some(dist_cg) = cat.add_two_mods_distribution_opts(
                                         key,
-                                        Some(side_slot),
+                                        None,
                                         min_ilvl,
                                         false,
                                         cat_kind.tag_bit(),
-                                        pool.catalyst_weight_mult,
-                                        cur_rem_cs,
-                                        &key_to_state,
+                                        mult,
+                                        cur_rem_c,
+                                        state_maps.map(false),
                                         &pool.goal,
                                     ) {
+                                        let comps_full = [
+                                            (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                            (CraftCurrency::OmenGreaterExalt, 1.0),
+                                            (
+                                                CraftCurrency::Catalyst(cat_kind),
+                                                f64::from(extra_units),
+                                            ),
+                                            (orb, 1.0),
+                                        ];
+                                        let comps_zero = [
+                                            (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                            (CraftCurrency::OmenGreaterExalt, 1.0),
+                                            (orb, 1.0),
+                                        ];
+                                        let comps: &[(CraftCurrency, f64)] = if extra_units > 0 {
+                                            &comps_full
+                                        } else {
+                                            &comps_zero
+                                        };
                                         push_broad(
-                                            dist_cgs,
-                                            &[
-                                                (CraftCurrency::OmenCatalysingExalt, 1.0),
-                                                (CraftCurrency::OmenGreaterExalt, 1.0),
-                                                (side_omen, 1.0),
-                                                (CraftCurrency::Catalyst(cat_kind), 20.0),
-                                                (orb, 1.0),
-                                            ],
-                                            format!(
-                                                "catalysing_greater_exaltation_{s_slug}_{c_slug}_{slug}"
+                                            dist_cg,
+                                            comps,
+                                            catalysing_action_id(
+                                                format!(
+                                                    "catalysing_greater_exaltation_{c_slug}_{slug}"
+                                                ),
+                                                target_q,
                                             ),
                                             format!(
-                                                "Omen of Catalysing + Greater + {s_en} + 20x {c_en} + {en}"
+                                                "Omen of Catalysing + Greater Exaltation + {q_en} + {en}"
                                             ),
                                             format!(
-                                                "Предзн. катализируемого + великого + {s_ru} + 20× {c_ru} + {ru}"
+                                                "Предзн. катализованного + великого возвышения + {q_ru} + {ru}"
                                             ),
                                             &mut states,
-                                            &mut key_to_state,
+                                            &mut state_maps,
+                                            false,
                                             &mut heaps,
                                             &mut truncated,
                                         );
                                     } else {
                                         truncated = true;
                                         if heuristic.guidance_valid {
-                                            broad_else_trunc
-                                                .push((cat_overhead + side_price, broad_sink_2));
+                                            broad_else_trunc.push((cat_overhead, broad_sink_2));
+                                        }
+                                    }
+
+                                    for &(
+                                        side_slot,
+                                        side_ok,
+                                        side_omen,
+                                        side_price,
+                                        s_slug,
+                                        s_en,
+                                        s_ru,
+                                    ) in &side_2mod_specs
+                                    {
+                                        if !side_ok
+                                            || !side_price.is_finite()
+                                            || side_price <= 0.0
+                                            || !cat
+                                                .has_std_tag_on_side(side_slot, cat_kind.tag_bit())
+                                        {
+                                            continue;
+                                        }
+                                        let cur_rem_cs =
+                                            config.max_states.saturating_sub(states.len());
+                                        if let Some(dist_cgs) = cat.add_two_mods_distribution_opts(
+                                            key,
+                                            Some(side_slot),
+                                            min_ilvl,
+                                            false,
+                                            cat_kind.tag_bit(),
+                                            mult,
+                                            cur_rem_cs,
+                                            state_maps.map(false),
+                                            &pool.goal,
+                                        ) {
+                                            let comps_full = [
+                                                (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                                (CraftCurrency::OmenGreaterExalt, 1.0),
+                                                (side_omen, 1.0),
+                                                (
+                                                    CraftCurrency::Catalyst(cat_kind),
+                                                    f64::from(extra_units),
+                                                ),
+                                                (orb, 1.0),
+                                            ];
+                                            let comps_zero = [
+                                                (CraftCurrency::OmenCatalysingExalt, 1.0),
+                                                (CraftCurrency::OmenGreaterExalt, 1.0),
+                                                (side_omen, 1.0),
+                                                (orb, 1.0),
+                                            ];
+                                            let comps: &[(CraftCurrency, f64)] = if extra_units > 0
+                                            {
+                                                &comps_full
+                                            } else {
+                                                &comps_zero
+                                            };
+                                            push_broad(
+                                                dist_cgs,
+                                                comps,
+                                                catalysing_action_id(
+                                                    format!(
+                                                        "catalysing_greater_exaltation_{s_slug}_{c_slug}_{slug}"
+                                                    ),
+                                                    target_q,
+                                                ),
+                                                format!(
+                                                    "Omen of Catalysing + Greater + {s_en} + {q_en} + {en}"
+                                                ),
+                                                format!(
+                                                    "Предзн. катализованного + великого + {s_ru} + {q_ru} + {ru}"
+                                                ),
+                                                &mut states,
+                                                &mut state_maps,
+                                                false,
+                                                &mut heaps,
+                                                &mut truncated,
+                                            );
+                                        } else {
+                                            truncated = true;
+                                            if heuristic.guidance_valid {
+                                                broad_else_trunc.push((
+                                                    cat_overhead + side_price,
+                                                    broad_sink_2,
+                                                ));
+                                            }
                                         }
                                     }
                                 }
@@ -21669,7 +22160,7 @@ fn build_wand_craft_graph_core(
                                 0,
                                 1.0,
                                 cur_rem_h,
-                                &key_to_state,
+                                state_maps.map(cur_has_init_q),
                                 &pool.goal,
                             ) {
                                 push_broad(
@@ -21683,7 +22174,8 @@ fn build_wand_craft_graph_core(
                                     format!("Omen of Homogenising + Greater Exaltation + {en}"),
                                     format!("Предзн. однородного + великого возвышения + {ru}"),
                                     &mut states,
-                                    &mut key_to_state,
+                                    &mut state_maps,
+                                    cur_has_init_q,
                                     &mut heaps,
                                     &mut truncated,
                                 );
@@ -21709,7 +22201,7 @@ fn build_wand_craft_graph_core(
                                     0,
                                     1.0,
                                     cur_rem_hs,
-                                    &key_to_state,
+                                    state_maps.map(cur_has_init_q),
                                     &pool.goal,
                                 ) {
                                     push_broad(
@@ -21724,7 +22216,8 @@ fn build_wand_craft_graph_core(
                                         format!("Omen of Homogenising + Greater + {s_en} + {en}"),
                                         format!("Предзн. однородного + великого + {s_ru} + {ru}"),
                                         &mut states,
-                                        &mut key_to_state,
+                                        &mut state_maps,
+                                        cur_has_init_q,
                                         &mut heaps,
                                         &mut truncated,
                                     );
@@ -21762,7 +22255,12 @@ fn build_wand_craft_graph_core(
                     .any(|pa| {
                         pa.kind == ActionKind::Stochastic
                             && pa.outcomes.len() >= 2
-                            && is_hinekora_previewable_action(&pa.meta.id)
+                            && is_hinekora_previewable_action(
+                                &pa.meta.id,
+                                cur.specs
+                                    .get(pa.currency_id.as_usize())
+                                    .map_or(&[], |s| s.components.as_slice()),
+                            )
                     })
                 && is_state_lock_eligible(
                     key,
@@ -21866,7 +22364,8 @@ fn build_wand_craft_graph_core(
                         unexpanded_items: &mut unexp_items,
                         unexpanded_light: &mut unexp_light,
                         states: &mut states,
-                        key_to_state: &mut key_to_state,
+                        state_maps: &mut state_maps,
+                        currency_specs: &cur.specs,
                         heaps: &mut heaps,
                         state_expanded: &mut state_expanded,
                         state_is_synthetic: &mut state_is_synthetic,
@@ -22519,7 +23018,8 @@ fn build_wand_craft_graph_core(
                     unexpanded_items: &mut unexp_items,
                     unexpanded_light: &mut unexp_light,
                     states: &mut states,
-                    key_to_state: &mut key_to_state,
+                    state_maps: &mut state_maps,
+                    currency_specs: &cur.specs,
                     heaps: &mut heaps,
                     state_expanded: &mut state_expanded,
                     state_is_synthetic: &mut state_is_synthetic,
@@ -22622,6 +23122,9 @@ fn build_wand_craft_graph_core(
                     continue;
                 }
                 let key = states[sid_usize];
+                let cur_has_init_q = has_initial_catalyst_layer
+                    && state_maps.state_has_init_quality(sid_usize as u32);
+                let cur_state_map = state_maps.map(cur_has_init_q);
                 let flags = key.flags();
                 let rarity = flags.rarity();
                 if flags.is_corrupted()
@@ -22708,7 +23211,7 @@ fn build_wand_craft_graph_core(
                         return;
                     }
                     let Some((out_buf, n_out)) =
-                        try_zero_new_state_annul_outcomes(key, slots, pool, &cat, &key_to_state)
+                        try_zero_new_state_annul_outcomes(key, slots, pool, &cat, cur_state_map)
                     else {
                         return;
                     };
@@ -22843,7 +23346,7 @@ fn build_wand_craft_graph_core(
                                 if added.is_empty() {
                                     let nk = cat.sync_item_flags(after_rm);
                                     if !pool.goal.is_satisfied(nk, &cat.affix_defs)
-                                        && !key_to_state.contains_key(&nk)
+                                        && !cur_state_map.contains_key(&nk)
                                     {
                                         all_existing = false;
                                         break;
@@ -22856,7 +23359,7 @@ fn build_wand_craft_graph_core(
                                         }
                                         let nk = cat.sync_item_flags(raw_nk);
                                         if !pool.goal.is_satisfied(nk, &cat.affix_defs)
-                                            && !key_to_state.contains_key(&nk)
+                                            && !cur_state_map.contains_key(&nk)
                                         {
                                             all_existing = false;
                                             break;
@@ -22893,7 +23396,7 @@ fn build_wand_craft_graph_core(
                                         let ns = if pool.goal.is_satisfied(nk, &cat.affix_defs) {
                                             GOAL_STATE
                                         } else {
-                                            key_to_state[&nk]
+                                            cur_state_map[&nk]
                                         };
                                         row.push(ns, w);
                                         sum_w += w;
@@ -23303,7 +23806,8 @@ fn build_wand_craft_graph_core(
         symmetry_classes: cat.symmetry_classes,
         symmetry_class_of: cat.symmetry_class_of,
         preview_state_meta,
-        key_to_state,
+        key_to_state: state_maps.consumed,
+        init_quality_key_to_state: state_maps.init_quality,
         key_mapper: CanonicalKeyMapper {
             allow_whittling: cat.allow_whittling,
             allow_astrids_creativity: pool.allow_astrids_creativity,
@@ -23343,7 +23847,8 @@ struct LockExpandArgs<'a> {
     unexpanded_items: &'a mut usize,
     unexpanded_light: &'a mut usize,
     states: &'a mut Vec<ItemKey>,
-    key_to_state: &'a mut HashMap<ItemKey, u32>,
+    state_maps: &'a mut LayeredStateMaps,
+    currency_specs: &'a [CompositeCurrencySpec],
     heaps: &'a mut Vec<RootFrontier>,
     state_expanded: &'a mut Vec<bool>,
     state_is_synthetic: &'a mut Vec<bool>,
@@ -23378,7 +23883,8 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
         unexpanded_items,
         unexpanded_light,
         states,
-        key_to_state,
+        state_maps,
+        currency_specs,
         heaps,
         state_expanded,
         state_is_synthetic,
@@ -23400,6 +23906,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
         return false;
     }
     let key = states[sid as usize];
+    let cur_has_init_q = state_maps.state_has_init_quality(sid);
     let flags = key.flags();
     let root_idx = state_root_idx.get(sid as usize).copied().unwrap_or(0);
     let mem_ok_lock = |n_st: usize, n_out: usize| -> bool {
@@ -23454,7 +23961,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                     if pool.goal.is_satisfied(nk, &cat.affix_defs) {
                         row.push(GOAL_STATE, w);
                         sum_w += w;
-                    } else if let Some(&ex_sid) = key_to_state.get(&nk) {
+                    } else if let Some(&ex_sid) = state_maps.map(cur_has_init_q).get(&nk) {
                         row.push(ex_sid, w);
                         sum_w += w;
                     } else {
@@ -23469,7 +23976,8 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                         if can_register {
                             let nsid = states.len() as u32;
                             states.push(nk);
-                            key_to_state.insert(nk, nsid);
+                            state_maps.has_init_quality.push(cur_has_init_q);
+                            state_maps.map_mut(cur_has_init_q).insert(nk, nsid);
                             *unexpanded_items = (*unexpanded_items).saturating_add(1);
                             *unexpanded_light = (*unexpanded_light).saturating_add(add_light);
                             state_expanded.push(false);
@@ -23597,7 +24105,12 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
             .filter(|pa| {
                 pa.kind == ActionKind::Stochastic
                     && pa.outcomes.len() >= 2
-                    && is_hinekora_previewable_action(&pa.meta.id)
+                    && is_hinekora_previewable_action(
+                        &pa.meta.id,
+                        currency_specs
+                            .get(pa.currency_id.as_usize())
+                            .map_or(&[], |s| s.components.as_slice()),
+                    )
             })
             .map(|pa| {
                 (
@@ -23658,6 +24171,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
             } else {
                 let psid = states.len() as u32;
                 states.push(ItemKey::default());
+                state_maps.has_init_quality.push(false);
                 state_expanded.push(true);
                 state_is_synthetic.push(true);
                 state_root_idx.push(0);
@@ -23828,6 +24342,7 @@ fn expand_hinekora_lock_on_state(sid: u32, args: LockExpandArgs<'_>) -> bool {
                 } else {
                     let psid = states.len() as u32;
                     states.push(ItemKey::default());
+                    state_maps.has_init_quality.push(false);
                     state_expanded.push(true);
                     state_is_synthetic.push(true);
                     state_root_idx.push(0);
@@ -23967,7 +24482,7 @@ fn is_state_lock_eligible(
         || (has_special_lockable && useful_mods >= 1)
 }
 
-fn is_hinekora_previewable_action(action_id: &str) -> bool {
+fn is_hinekora_previewable_action(action_id: &str, currencies: &[(CraftCurrency, f64)]) -> bool {
     if action_id.starts_with("reveal_")
         || action_id.starts_with("abyssal_echoes_reveal_")
         || action_id == "resolve_desecration_roll"
@@ -23975,6 +24490,13 @@ fn is_hinekora_previewable_action(action_id: &str) -> bool {
         || action_id.starts_with("lock_")
     {
         return false;
+    }
+    if action_id.starts_with("catalysing_") {
+        // Applying Breach Catalysts after Hinekora's Lock clears the Lock preview in PoE 2;
+        // previewing is legal ONLY when zero extra catalysts are spent (pre-catalyzed item).
+        return !currencies
+            .iter()
+            .any(|(c, qty)| matches!(c, CraftCurrency::Catalyst(_)) && *qty > 0.0);
     }
     matches!(
         action_id,
@@ -24005,7 +24527,6 @@ fn is_hinekora_previewable_action(action_id: &str) -> bool {
     ) || action_id.starts_with("greater_omen_")
         || action_id.starts_with("greater_sinistral_")
         || action_id.starts_with("greater_dextral_")
-        || action_id.starts_with("catalysing_")
         || action_id.starts_with("homogenising_")
         || action_id.starts_with("essence_")
         || action_id.starts_with("sinistral_crystallisation_")
@@ -29901,7 +30422,10 @@ fn compute_entry_break_evens(
             .enumerate()
             .skip(FIRST_ITEM_STATE as usize)
         {
-            if key.raw() == 0 {
+            if key.raw() == 0
+                || built.is_init_quality_state(sid as u32)
+                || built.key_to_state.get(&key).copied() != Some(sid as u32)
+            {
                 continue;
             }
             let fl = key.flags();
@@ -30025,6 +30549,8 @@ fn compute_entry_break_evens(
                         let mut sym_pool = pool.clone();
                         sym_pool.current_item = None;
                         sym_pool.current_item_affixes.clear();
+                        sym_pool.starting_quality = 0;
+                        sym_pool.starting_catalyst = None;
                         sym_pool
                             .entry_bases
                             .retain(|o| !o.symbolic_only && o.repeatable);
@@ -30375,7 +30901,7 @@ fn extract_discovered_techniques(
         push(
             "catalysing_exalt",
             "Катализ (Omen of Catalysing Exaltation)",
-            "Catalysing Exaltation (20% Breach Catalysts)",
+            "Catalysing Exaltation (Breach Catalysts)",
             "Использует 20% катализаторов Разлома на кольцах/амулетах, усиливая вес модов нужного тега при возвышении.",
             "Uses 20% Breach Catalysts on Rings/Amulets to boost matching-tag weights during Exaltation.",
         );
@@ -30477,6 +31003,7 @@ fn extract_hidden_snipe_bases(
         let sid = sid_usize as u32;
         if built.graph.is_goal[sid_usize]
             || excluded_sids.contains(&sid)
+            || built.is_init_quality_state(sid)
             || built.preview_state_meta.contains_key(&sid)
             || is_resolve_desecration_roll_state(built, sid)
         {
@@ -30487,7 +31014,7 @@ fn extract_hidden_snipe_bases(
             continue;
         }
         let key = built.graph.states[sid_usize];
-        if key == ItemKey::default() {
+        if key == ItemKey::default() || built.key_to_state.get(&key).copied() != Some(sid) {
             continue;
         }
         let fl = key.flags();
@@ -31868,6 +32395,8 @@ pub struct CopilotOutcomeRaw {
     #[serde(default = "default_true")]
     pub next_can_add_augment_socket: bool,
     #[serde(default)]
+    pub next_initial_quality_available: bool,
+    #[serde(default)]
     pub next_action_id: Option<String>,
     #[serde(default)]
     pub next_action_en: Option<String>,
@@ -32076,7 +32605,12 @@ fn resolve_cached_desecration_eval_variants(
             let next_sid = if pool.goal.is_satisfied(next_key, &built.affix_defs) {
                 GOAL_STATE
             } else {
-                let &sid = built.key_to_state.get(&next_key)?;
+                let state_map = if built.is_init_quality_state(state_id) {
+                    &built.init_quality_key_to_state
+                } else {
+                    &built.key_to_state
+                };
+                let &sid = state_map.get(&next_key)?;
                 let sid_u = sid as usize;
                 let unexpanded_non_recovery = !built.is_state_expanded(sid)
                     && !built.policy_is_real_recovery(&cached_policy.policy, sid);
@@ -32436,6 +32970,8 @@ fn build_copilot_eval_from_policy(
                         })
                 }
             };
+            let next_initial_quality_available =
+                !is_goal && !is_restart && built.is_init_quality_state(effective_ns);
             (
                 priority,
                 CopilotOutcomeRaw {
@@ -32455,6 +32991,7 @@ fn build_copilot_eval_from_policy(
                     next_astrid_socketed,
                     next_has_open_augment_socket,
                     next_can_add_augment_socket,
+                    next_initial_quality_available,
                     next_action_id,
                     next_action_en,
                     next_action_ru,
@@ -32752,6 +33289,7 @@ mod tests {
                     name_ru: "Увеличение урона от чар".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: TAG_CASTER | TAG_DAMAGE,
+                    max_quality_bonus: 0,
                     tiers: vec![
                         ModTierSpec {
                             tier: 1,
@@ -32778,6 +33316,7 @@ mod tests {
                     name_ru: "+5 к уровню всех камней умений чар молнии".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: TAG_CASTER | TAG_LIGHTNING | TAG_GEM,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 81,
@@ -32794,6 +33333,7 @@ mod tests {
                     name_ru: "Дополнительный урон от молнии".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: TAG_DAMAGE | TAG_LIGHTNING,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 75,
@@ -32810,6 +33350,7 @@ mod tests {
                     name_ru: "Максимум маны".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: TAG_MANA,
+                    max_quality_bonus: 0,
                     tiers: vec![
                         ModTierSpec {
                             tier: 1,
@@ -32836,6 +33377,7 @@ mod tests {
                     name_ru: "Урон от холода".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: TAG_DAMAGE,
+                    max_quality_bonus: 0,
                     tiers: vec![
                         ModTierSpec {
                             tier: 1,
@@ -32862,6 +33404,7 @@ mod tests {
                     name_ru: "Увеличение скорости сотворения чар".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: TAG_CASTER | TAG_SPEED,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 78,
@@ -32878,6 +33421,7 @@ mod tests {
                     name_ru: "Шанс крита чарами".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: TAG_CASTER | TAG_CRIT,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 76,
@@ -32894,6 +33438,7 @@ mod tests {
                     name_ru: "Бонус к критическому урону".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: TAG_CRIT | TAG_DAMAGE,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 76,
@@ -32910,6 +33455,7 @@ mod tests {
                     name_ru: "Интеллект".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 35,
@@ -32926,6 +33472,7 @@ mod tests {
                     name_ru: "Регенерация маны".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: TAG_MANA,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 25,
@@ -32947,6 +33494,7 @@ mod tests {
                 target_roll_class: None,
                 price: 25.0,
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
             }],
             prices: CurrencyPriceTable::default(),
             current_item: None,
@@ -33052,6 +33600,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -33224,6 +33775,7 @@ mod tests {
                     name_ru: "Целевой суффикс".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: TAG_CASTER,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 80,
@@ -33240,6 +33792,7 @@ mod tests {
                     name_ru: "Мусор A".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 40,
@@ -33256,6 +33809,7 @@ mod tests {
                     name_ru: "Мусор B".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 40,
@@ -33272,6 +33826,7 @@ mod tests {
                     name_ru: "Мусор C".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 40,
@@ -33324,6 +33879,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -33455,6 +34013,7 @@ mod tests {
                 name_ru: "Урон от чар".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_CASTER,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 80,
@@ -33522,6 +34081,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -33576,6 +34138,7 @@ mod tests {
                     name_ru: "Низкоуровневый мод".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: TAG_CASTER,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 20,
@@ -33592,6 +34155,7 @@ mod tests {
                     name_ru: "Высокоуровневый мод".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: TAG_SPEED,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 80,
@@ -33639,6 +34203,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -33703,6 +34270,7 @@ mod tests {
             name_ru: "Увеличение урона от чар".to_owned(),
             slot: AffixSlot::Prefix,
             tag_mask: TAG_CASTER | TAG_DAMAGE,
+            max_quality_bonus: 0,
             tiers: mk_tiers(8, 350.0, 0.25, 81),
         });
         // 2. Required suffix: +5 Lightning Spell Skills T1 >= 5 (5 tiers; T1 fixed roll_class 1)
@@ -33715,6 +34283,7 @@ mod tests {
             name_ru: "+Уровень всех умений чар молнии".to_owned(),
             slot: AffixSlot::Suffix,
             tag_mask: TAG_CASTER | TAG_ELEM | TAG_LIGHTNING | TAG_GEM,
+            max_quality_bonus: 0,
             tiers: lightning_tiers,
         });
         // 3. Required suffix: Cast Speed T1-T2 (7 tiers)
@@ -33725,6 +34294,7 @@ mod tests {
             name_ru: "Скорость сотворения чар".to_owned(),
             slot: AffixSlot::Suffix,
             tag_mask: TAG_CASTER | TAG_SPEED,
+            max_quality_bonus: 0,
             tiers: mk_tiers(7, 300.0, 0.25, 78),
         });
         // 4. Optional 1-of-2 suffix: Spell Crit T1 (6 tiers)
@@ -33735,6 +34305,7 @@ mod tests {
             name_ru: "Шанс крит. удара чарами".to_owned(),
             slot: AffixSlot::Suffix,
             tag_mask: TAG_CASTER | TAG_CRIT,
+            max_quality_bonus: 0,
             tiers: mk_tiers(6, 280.0, 0.25, 76),
         });
         // 5. Optional 1-of-2 suffix: Mana Regen T1 (7 tiers)
@@ -33745,6 +34316,7 @@ mod tests {
             name_ru: "Скорость регенерации маны".to_owned(),
             slot: AffixSlot::Suffix,
             tag_mask: TAG_MANA,
+            max_quality_bonus: 0,
             tiers: mk_tiers(7, 450.0, 0.25, 75),
         });
 
@@ -33781,6 +34353,7 @@ mod tests {
                 name_ru: format!("Доп. мод жезла {i}"),
                 slot,
                 tag_mask: extra_tags[usize::from(i) % extra_tags.len()],
+                max_quality_bonus: 0,
                 tiers: mk_tiers(tier_count, 400.0, 0.25, 80),
             });
         }
@@ -33803,6 +34376,7 @@ mod tests {
                 target_roll_class: None,
                 price: 25.0,
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
             },
             EssenceSpec {
                 id: "greater-essence-of-alacrity".to_owned(),
@@ -33815,6 +34389,7 @@ mod tests {
                 target_roll_class: None,
                 price: 30.0,
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
             },
         ];
         // Add 10 non-goal essences (matching real Steam dump).
@@ -33834,6 +34409,7 @@ mod tests {
                 target_roll_class: None,
                 price: 40.0,
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
             });
         }
 
@@ -33954,6 +34530,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -34342,6 +34921,7 @@ mod tests {
                     name_ru: "Исходный префикс".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: TAG_CASTER,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 80,
@@ -34358,6 +34938,7 @@ mod tests {
                     name_ru: "Целевой осквернённый префикс".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: TAG_DAMAGE,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 75,
@@ -34374,6 +34955,7 @@ mod tests {
                     name_ru: "Мусорный префикс A".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 40,
@@ -34390,6 +34972,7 @@ mod tests {
                     name_ru: "Мусорный префикс B".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 40,
@@ -34406,6 +34989,7 @@ mod tests {
                     name_ru: "Мусорный префикс C".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 40,
@@ -34422,6 +35006,7 @@ mod tests {
                     name_ru: "Мусорный суффикс".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 40,
@@ -34496,6 +35081,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -34583,6 +35171,7 @@ mod tests {
             target_roll_class: None,
             price: 10.0,
             is_abyss_mark: false,
+            max_quality_bonus: 0,
         });
         pool.entry_bases.push(EntryBaseOffer {
             id: "white_base".to_owned(),
@@ -34744,6 +35333,7 @@ mod tests {
                 name_ru: "Увеличение урона от чар".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_CASTER | TAG_DAMAGE,
+                max_quality_bonus: 0,
                 tiers: vec![
                     ModTierSpec {
                         tier: 1,
@@ -34803,6 +35393,7 @@ mod tests {
                 name_ru: "Увеличение урона от хаоса".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_DAMAGE | TAG_CHAOS,
+                max_quality_bonus: 0,
                 tiers: vec![
                     ModTierSpec {
                         tier: 1,
@@ -34854,6 +35445,7 @@ mod tests {
                 name_ru: "+Уровень всех умений чар".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: TAG_CASTER | TAG_GEM,
+                max_quality_bonus: 0,
                 tiers: vec![
                     ModTierSpec {
                         tier: 1,
@@ -34897,6 +35489,7 @@ mod tests {
                 name_ru: "Урон от чар и мана".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_CASTER | TAG_DAMAGE | TAG_MANA,
+                max_quality_bonus: 0,
                 tiers: mk_junk_tiers(&[80, 68, 52, 36, 18], 600.0),
             },
             ModFamilySpec {
@@ -34906,6 +35499,7 @@ mod tests {
                 name_ru: "Максимум маны".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_MANA,
+                max_quality_bonus: 0,
                 tiers: mk_junk_tiers(&[78, 65, 50, 38, 26, 14], 800.0),
             },
             ModFamilySpec {
@@ -34915,6 +35509,7 @@ mod tests {
                 name_ru: "Доп. урон хаосом".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_DAMAGE | TAG_CHAOS,
+                max_quality_bonus: 0,
                 tiers: mk_junk_tiers(&[75, 55, 30], 450.0),
             },
             // Junk Suffixes on Withered Wand
@@ -34925,6 +35520,7 @@ mod tests {
                 name_ru: "+Уровень умений чар хаоса".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: TAG_CASTER | TAG_CHAOS | TAG_GEM,
+                max_quality_bonus: 0,
                 tiers: mk_junk_tiers(&[81, 60, 40, 20], 150.0),
             },
             ModFamilySpec {
@@ -34934,6 +35530,7 @@ mod tests {
                 name_ru: "Скорость сотворения чар".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: TAG_CASTER | TAG_SPEED,
+                max_quality_bonus: 0,
                 tiers: mk_junk_tiers(&[75, 60, 45, 30, 15], 500.0),
             },
             ModFamilySpec {
@@ -34943,6 +35540,7 @@ mod tests {
                 name_ru: "Шанс крита чарами".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: TAG_CASTER | TAG_CRIT,
+                max_quality_bonus: 0,
                 tiers: mk_junk_tiers(&[72, 56, 40, 24], 500.0),
             },
             ModFamilySpec {
@@ -34952,6 +35550,7 @@ mod tests {
                 name_ru: "Регенерация маны".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: TAG_MANA,
+                max_quality_bonus: 0,
                 tiers: mk_junk_tiers(&[79, 64, 48, 32, 16], 700.0),
             },
             ModFamilySpec {
@@ -34961,6 +35560,7 @@ mod tests {
                 name_ru: "Интеллект".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: 0,
+                max_quality_bonus: 0,
                 tiers: mk_junk_tiers(&[74, 58, 42, 26, 12], 650.0),
             },
         ];
@@ -35066,6 +35666,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -35219,6 +35822,7 @@ mod tests {
                 name_ru: "Здоровье".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_CASTER,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 75,
@@ -35269,6 +35873,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -35313,6 +35920,7 @@ mod tests {
             name_ru: "Мусор".to_owned(),
             slot: AffixSlot::Suffix,
             tag_mask: 0,
+            max_quality_bonus: 0,
             tiers: vec![
                 ModTierSpec {
                     tier: 1,
@@ -35339,6 +35947,7 @@ mod tests {
             name_ru: "Мусор средний".to_owned(),
             slot: AffixSlot::Prefix,
             tag_mask: 0,
+            max_quality_bonus: 0,
             tiers: vec![ModTierSpec {
                 tier: 1,
                 ilvl_req: 45,
@@ -35396,6 +36005,7 @@ mod tests {
                 name_ru: "Увеличение урона от чар".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_CASTER | TAG_DAMAGE,
+                max_quality_bonus: 0,
                 tiers: vec![
                     ModTierSpec {
                         tier: 1,
@@ -35422,6 +36032,7 @@ mod tests {
                 name_ru: "+Все умения чар".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: TAG_CASTER | TAG_GEM,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 78,
@@ -35442,6 +36053,7 @@ mod tests {
                 name_ru: format!("Мусор префикс {i}"),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_MANA,
+                max_quality_bonus: 0,
                 tiers: vec![
                     ModTierSpec {
                         tier: 1,
@@ -35471,6 +36083,7 @@ mod tests {
                 name_ru: format!("Мусор суффикс {i}"),
                 slot: AffixSlot::Suffix,
                 tag_mask: TAG_SPEED,
+                max_quality_bonus: 0,
                 tiers: vec![
                     ModTierSpec {
                         tier: 1,
@@ -35507,6 +36120,7 @@ mod tests {
                 target_roll_class: None,
                 price: 35.0,
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
             }],
             prices: CurrencyPriceTable {
                 divine_to_exalted: 120.0,
@@ -35561,6 +36175,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -35713,6 +36330,7 @@ mod tests {
             name_ru: "+Все умения чар".to_owned(),
             slot: AffixSlot::Suffix,
             tag_mask: TAG_CASTER,
+            max_quality_bonus: 0,
             tiers: vec![ModTierSpec {
                 tier: 1,
                 ilvl_req: 78,
@@ -35730,6 +36348,7 @@ mod tests {
                 name_ru: format!("МусорП {i}"),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 50,
@@ -35807,6 +36426,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -36009,6 +36631,7 @@ mod tests {
                     name_ru: "Цель П1".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 70,
@@ -36025,6 +36648,7 @@ mod tests {
                     name_ru: "Цель П2".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 70,
@@ -36077,6 +36701,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -36119,6 +36746,7 @@ mod tests {
             name_ru: "Суффикс сущности".to_owned(),
             slot: AffixSlot::Suffix,
             tag_mask: 0,
+            max_quality_bonus: 0,
             tiers: vec![ModTierSpec {
                 tier: 1,
                 ilvl_req: 70,
@@ -36135,6 +36763,7 @@ mod tests {
             name_ru: "Блокер П".to_owned(),
             slot: AffixSlot::Prefix,
             tag_mask: 0,
+            max_quality_bonus: 0,
             tiers: vec![ModTierSpec {
                 tier: 1,
                 ilvl_req: 70,
@@ -36151,6 +36780,7 @@ mod tests {
             name_ru: "Блокер П2".to_owned(),
             slot: AffixSlot::Prefix,
             tag_mask: 0,
+            max_quality_bonus: 0,
             tiers: vec![ModTierSpec {
                 tier: 1,
                 ilvl_req: 70,
@@ -36171,6 +36801,7 @@ mod tests {
             alt_targets: vec![],
             price: 1.0,
             is_abyss_mark: false,
+            max_quality_bonus: 0,
         });
         pool.prices.exalted = 1.0;
         pool.prices.annul = 10.0;
@@ -36252,6 +36883,7 @@ mod tests {
             name_ru: "Цель С".to_owned(),
             slot: AffixSlot::Suffix,
             tag_mask: 0,
+            max_quality_bonus: 0,
             tiers: vec![ModTierSpec {
                 tier: 1,
                 ilvl_req: 70,
@@ -36269,6 +36901,7 @@ mod tests {
                 name_ru: format!("Мусор {i}"),
                 slot: AffixSlot::Suffix,
                 tag_mask: 0,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 10,
@@ -36330,6 +36963,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -36375,6 +37011,7 @@ mod tests {
                     name_ru: "Цель П1".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 70,
@@ -36391,6 +37028,7 @@ mod tests {
                     name_ru: "Цель П2".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![
                         ModTierSpec {
                             tier: 1,
@@ -36417,6 +37055,7 @@ mod tests {
                     name_ru: "Цель П3".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 70,
@@ -36520,6 +37159,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -36591,6 +37233,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
             has_rerollable_implicit: true,
@@ -36621,6 +37266,7 @@ mod tests {
             name_ru: name.to_owned(),
             slot,
             tag_mask,
+            max_quality_bonus: 0,
             tiers: vec![ModTierSpec {
                 tier: 1,
                 ilvl_req,
@@ -37052,6 +37698,7 @@ mod tests {
                 target_roll_class: None,
                 price: 20.0,
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
             },
             EssenceSpec {
                 id: "perfect-essence-of-alacrity".to_owned(),
@@ -37064,6 +37711,7 @@ mod tests {
                 target_roll_class: None,
                 price: 25.0,
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
             },
         ];
         pool.entry_bases.push(EntryBaseOffer {
@@ -37263,6 +37911,7 @@ mod tests {
             target_roll_class: None,
             price: 20.0,
             is_abyss_mark: true,
+            max_quality_bonus: 0,
         });
         pool.entry_bases.push(EntryBaseOffer {
             id: "rare_6mod".to_owned(),
@@ -38427,6 +39076,7 @@ mod tests {
                     name_ru: "Цель".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 70,
@@ -38443,6 +39093,7 @@ mod tests {
                     name_ru: "Смешанный мусор".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![
                         ModTierSpec {
                             tier: 1,
@@ -38469,6 +39120,7 @@ mod tests {
                     name_ru: "Мусор B".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 50,
@@ -38485,6 +39137,7 @@ mod tests {
                     name_ru: "Мусор C".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 50,
@@ -38551,6 +39204,9 @@ mod tests {
             keep_base: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
         };
@@ -38591,6 +39247,7 @@ mod tests {
                 name_ru: "Урон от чар".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_CASTER | TAG_DAMAGE,
+                max_quality_bonus: 0,
                 tiers: vec![
                     ModTierSpec {
                         tier: 1,
@@ -38617,6 +39274,7 @@ mod tests {
                 name_ru: "Скорость чар".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: TAG_CASTER | TAG_SPEED,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 75,
@@ -38633,6 +39291,7 @@ mod tests {
                 name_ru: "Мана".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: TAG_MANA,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 30,
@@ -38649,6 +39308,7 @@ mod tests {
                 name_ru: "Регенерация маны".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: TAG_MANA,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 30,
@@ -39893,6 +40553,7 @@ mod tests {
                 target_roll_class: None,
                 alt_targets: vec![],
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
                 price: 12.0,
             },
             EssenceSpec {
@@ -39905,6 +40566,7 @@ mod tests {
                 target_roll_class: None,
                 alt_targets: vec![],
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
                 price: 35.0,
             },
         ];
@@ -40024,6 +40686,7 @@ mod tests {
             target_roll_class: None,
             alt_targets: vec![],
             is_abyss_mark: true,
+            max_quality_bonus: 0,
             price: 8.0,
         }];
         p3.entry_bases = vec![EntryBaseOffer {
@@ -40231,6 +40894,7 @@ mod tests {
                 target_roll_class: None,
                 alt_targets: vec![],
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
                 price: 20.0,
             },
             EssenceSpec {
@@ -40243,6 +40907,7 @@ mod tests {
                 target_roll_class: None,
                 alt_targets: vec![],
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
                 price: 30.0,
             },
         ];
@@ -40478,6 +41143,7 @@ mod tests {
                 target_roll_class: None,
                 alt_targets: vec![],
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
                 price: 20.0,
             },
             EssenceSpec {
@@ -40490,6 +41156,7 @@ mod tests {
                 target_roll_class: None,
                 alt_targets: vec![],
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
                 price: 25.0,
             },
         ];
@@ -40650,6 +41317,7 @@ mod tests {
                     name_ru: "Тировый мусор суффикс".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![
                         ModTierSpec {
                             tier: 1,
@@ -41052,6 +41720,9 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
             has_rerollable_implicit: true,
@@ -41312,6 +41983,7 @@ mod tests {
                 target_roll_class: None,
                 price: 10.0,
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
             }],
             prices: CurrencyPriceTable {
                 astrids_creativity: 120.0,
@@ -41365,6 +42037,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
             has_rerollable_implicit: false,
@@ -42106,6 +42781,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
             has_rerollable_implicit: false,
@@ -42262,6 +42940,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
             has_rerollable_implicit: false,
@@ -42482,6 +43163,7 @@ mod tests {
                     name_ru: "Цель преф".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0b1,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 30,
@@ -42498,6 +43180,7 @@ mod tests {
                     name_ru: "Цель суфф".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0b10,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 75,
@@ -42514,6 +43197,7 @@ mod tests {
                     name_ru: "Блокер".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 50,
@@ -42530,6 +43214,7 @@ mod tests {
                     name_ru: "Мусор П1".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 30,
@@ -42546,6 +43231,7 @@ mod tests {
                     name_ru: "Мусор П2".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 30,
@@ -42562,6 +43248,7 @@ mod tests {
                     name_ru: "Мусор С1".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 20,
@@ -42615,6 +43302,9 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: true,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: true,
@@ -42750,6 +43440,7 @@ mod tests {
                     name_ru: "GoalP".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0b1,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 30,
@@ -42766,6 +43457,7 @@ mod tests {
                     name_ru: "JunkP1".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 30,
@@ -42782,6 +43474,7 @@ mod tests {
                     name_ru: "JunkP2".to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0b100,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 30,
@@ -42798,6 +43491,7 @@ mod tests {
                     name_ru: "GoalS".to_owned(),
                     slot: AffixSlot::Suffix,
                     tag_mask: 0b10,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 75,
@@ -42845,6 +43539,9 @@ mod tests {
             allow_hinekora_lock: true,
             allow_catalysing: false,
             catalyst_weight_mult: 1.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
             has_rerollable_implicit: false,
@@ -43053,6 +43750,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: true,
             catalyst_weight_mult: 4.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
             has_rerollable_implicit: false,
@@ -44140,6 +44840,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 1.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
             has_rerollable_implicit: false,
@@ -44568,6 +45271,7 @@ mod tests {
                 name_ru: "FilteredKurgalS".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: 0,
+                max_quality_bonus: 0,
                 tiers: vec![
                     ModTierSpec {
                         tier: 1,
@@ -44824,6 +45528,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 1.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: true,
             has_rerollable_implicit: false,
@@ -45117,6 +45824,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 1.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_lich_omens: false,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
@@ -50958,6 +51668,7 @@ mod tests {
             name_ru: name.to_owned(),
             slot,
             tag_mask: 0,
+            max_quality_bonus: 0,
             tiers: vec![ModTierSpec {
                 tier: 1,
                 ilvl_req: 70,
@@ -51276,6 +51987,7 @@ mod tests {
                 name_ru: "Цель Холод".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 50,
@@ -51292,6 +52004,7 @@ mod tests {
                 name_ru: "Конфликт Огонь".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 50,
@@ -51518,6 +52231,7 @@ mod tests {
                 name_ru: "Цель Жизнь".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: life_tag,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 70,
@@ -51534,6 +52248,7 @@ mod tests {
                 name_ru: "Цель Огонь П".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: fire_tag,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 70,
@@ -51550,6 +52265,7 @@ mod tests {
                 name_ru: "Мусор П Низ".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: fire_tag,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 20,
@@ -51566,6 +52282,7 @@ mod tests {
                 name_ru: "Блокер Бездны".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 60,
@@ -51582,6 +52299,7 @@ mod tests {
                 name_ru: "Цель Огонь С".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: fire_tag,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 70,
@@ -51598,6 +52316,7 @@ mod tests {
                 name_ru: "Мусор С Низ".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: life_tag,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 15,
@@ -51808,6 +52527,7 @@ mod tests {
                         roll_class_weights: Vec::new(),
                     }],
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     exclusion_groups: vec![10],
                 },
                 ModFamilySpec {
@@ -51824,6 +52544,7 @@ mod tests {
                         roll_class_weights: Vec::new(),
                     }],
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     exclusion_groups: vec![11],
                 },
                 ModFamilySpec {
@@ -51840,6 +52561,7 @@ mod tests {
                         roll_class_weights: Vec::new(),
                     }],
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     exclusion_groups: vec![20],
                 },
             ],
@@ -51886,6 +52608,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
             has_rerollable_implicit: false,
@@ -51979,6 +52704,7 @@ mod tests {
                 }],
                 exclusion_groups: vec![mg],
                 tag_mask: 0,
+                max_quality_bonus: 0,
             })
             .collect();
         // Add a fractured blocker that shares exclusion groups with families 1..=23 (leaving only 24!).
@@ -51997,6 +52723,7 @@ mod tests {
             }],
             exclusion_groups: (1u16..=23u16).collect(),
             tag_mask: 0,
+            max_quality_bonus: 0,
         });
         // Add a non-conflicting fractured mod (group 100).
         families.push(ModFamilySpec {
@@ -52014,6 +52741,7 @@ mod tests {
             }],
             exclusion_groups: vec![100],
             tag_mask: 0,
+            max_quality_bonus: 0,
         });
 
         let make_reqs = |count: u16| -> Vec<ModRequirement> {
@@ -52078,6 +52806,9 @@ mod tests {
             allow_desecration: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_hinekora_lock: false,
             allow_legacy_omens: false,
             allow_lich_omens: false,
@@ -52183,6 +52914,7 @@ mod tests {
                 }],
                 exclusion_groups: vec![mg],
                 tag_mask: 0,
+                max_quality_bonus: 0,
             });
         }
 
@@ -52262,6 +52994,9 @@ mod tests {
             allow_desecration: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_hinekora_lock: false,
             allow_legacy_omens: false,
             allow_lich_omens: false,
@@ -52366,6 +53101,9 @@ mod tests {
             allow_hinekora_lock: false,
             allow_catalysing: false,
             catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_lich_omens: false,
             has_rerollable_implicit: false,
@@ -52732,6 +53470,7 @@ mod tests {
             name_ru: "Урон от чар".to_owned(),
             slot: AffixSlot::Prefix,
             tag_mask: 0,
+            max_quality_bonus: 0,
             tiers: vec![ModTierSpec {
                 tier: 1,
                 ilvl_req: 50,
@@ -53150,6 +53889,7 @@ mod tests {
                 name_ru: "+4 к умениям молнии".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 50,
@@ -53692,6 +54432,7 @@ mod tests {
                 name_ru: "+4 к умениям".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 50,
@@ -54331,6 +55072,7 @@ mod tests {
             name_ru: "Целевой мод".to_owned(),
             slot: AffixSlot::Prefix,
             tag_mask: 0,
+            max_quality_bonus: 0,
             tiers: vec![
                 ModTierSpec {
                     tier: 1,
@@ -54747,6 +55489,7 @@ mod tests {
             name_ru: "Мод A".to_owned(),
             slot: AffixSlot::Prefix,
             tag_mask: 0,
+            max_quality_bonus: 0,
             exclusion_groups: vec![100],
             tiers: vec![ModTierSpec {
                 tier: 1,
@@ -56098,6 +56841,7 @@ mod tests {
                     name_ru: name.to_owned(),
                     slot: AffixSlot::Prefix,
                     tag_mask: 0,
+                    max_quality_bonus: 0,
                     tiers: vec![ModTierSpec {
                         tier: 1,
                         ilvl_req: 70,
@@ -57015,6 +57759,7 @@ mod tests {
             target_roll_class: None,
             alt_targets: vec![],
             is_abyss_mark: false,
+            max_quality_bonus: 0,
             price: 500.0,
         }];
         pool.entry_bases = vec![EntryBaseOffer {
@@ -57199,6 +57944,7 @@ mod tests {
             target_roll_class: None,
             alt_targets: vec![],
             is_abyss_mark: false,
+            max_quality_bonus: 0,
             price: 1.0,
         }];
         pool.entry_bases = vec![
@@ -57389,6 +58135,7 @@ mod tests {
                 target_roll_class: None,
                 alt_targets: vec![],
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
                 price: 1.0,
             },
             EssenceSpec {
@@ -57401,6 +58148,7 @@ mod tests {
                 target_roll_class: None,
                 alt_targets: vec![],
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
                 price: 2.0,
             },
         ];
@@ -57947,6 +58695,7 @@ mod tests {
                 name_ru: "KurgalGoal".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 20,
@@ -58315,6 +59064,7 @@ mod tests {
             alt_targets: vec![],
             target_roll_class: None,
             is_abyss_mark: false,
+            max_quality_bonus: 0,
             price: 15.0,
         });
         let defs = vec![
@@ -58504,6 +59254,7 @@ mod tests {
             alt_targets: vec![],
             target_roll_class: None,
             is_abyss_mark: false,
+            max_quality_bonus: 0,
             price: 15.0,
         });
         unreachable_pool.current_item_affixes = vec![
@@ -58707,6 +59458,7 @@ mod tests {
             alt_targets: vec![],
             target_roll_class: None,
             is_abyss_mark: false,
+            max_quality_bonus: 0,
             price: 12.0,
         });
         // 4-mod Rare: Goal Prefix (ilvl 60) + Junk Prefix (ilvl 10, Desecrated) + Junk Suffix (ilvl 10) + Helper Suffix (ilvl 50)
@@ -60164,6 +60916,7 @@ mod tests {
             symmetry_class_of: HashMap::new(),
             preview_state_meta: HashMap::new(),
             key_to_state: HashMap::new(),
+            init_quality_key_to_state: HashMap::new(),
             key_mapper: CanonicalKeyMapper {
                 allow_whittling: false,
                 allow_astrids_creativity: false,
@@ -60968,6 +61721,7 @@ mod tests {
                 symmetry_class_of: HashMap::new(),
                 preview_state_meta: HashMap::new(),
                 key_to_state: HashMap::new(),
+                init_quality_key_to_state: HashMap::new(),
                 key_mapper: CanonicalKeyMapper {
                     allow_whittling: false,
                     allow_astrids_creativity: false,
@@ -61354,6 +62108,7 @@ mod tests {
                 symmetry_class_of: HashMap::new(),
                 preview_state_meta: HashMap::new(),
                 key_to_state: HashMap::new(),
+                init_quality_key_to_state: HashMap::new(),
                 key_mapper: CanonicalKeyMapper {
                     allow_whittling: false,
                     allow_astrids_creativity: false,
@@ -61623,6 +62378,7 @@ mod tests {
                 symmetry_class_of: HashMap::new(),
                 preview_state_meta: HashMap::new(),
                 key_to_state: HashMap::new(),
+                init_quality_key_to_state: HashMap::new(),
                 key_mapper: CanonicalKeyMapper {
                     allow_whittling: false,
                     allow_astrids_creativity: false,
@@ -62001,6 +62757,7 @@ mod tests {
             symmetry_class_of: HashMap::new(),
             preview_state_meta: HashMap::new(),
             key_to_state: HashMap::new(),
+            init_quality_key_to_state: HashMap::new(),
             key_mapper: CanonicalKeyMapper {
                 allow_whittling: false,
                 allow_astrids_creativity: false,
@@ -62282,6 +63039,1413 @@ mod tests {
             econ.max_step_loss_prob > 0.35 && (econ.max_step_loss_prob - 0.40).abs() < 1e-9,
             "Economic strategy max_step_loss_prob must reflect the 40% HUB restart branch, got {}",
             econ.max_step_loss_prob
+        );
+    }
+
+    fn catalyst_test_ring_pool() -> CraftPool {
+        let caster_tag = CatalystKind::Caster.tag_bit();
+        let fire_tag = CatalystKind::Fire.tag_bit();
+        let mut prices = CurrencyPriceTable {
+            exalted: 1.0,
+            greater_exalted: 5_000.0,
+            perfect_exalted: 5_000.0,
+            chaos: 5_000.0,
+            greater_chaos: 5_000.0,
+            perfect_chaos: 5_000.0,
+            annul: 2.0,
+            omen_catalysing_exalt: 5.0,
+            omen_greater_exalt: 3.0,
+            omen_sinistral_exalt: 2.0,
+            omen_dextral_exalt: 2.0,
+            omen_sinistral_annul: 2.0,
+            omen_dextral_annul: 2.0,
+            ..CurrencyPriceTable::default()
+        };
+        prices.catalysts[CatalystKind::Caster as usize] = 4.0;
+        prices.catalysts[CatalystKind::Fire as usize] = 4.0;
+        CraftPool {
+            item_ilvl: 82,
+            base_id: 1,
+            families: vec![
+                ModFamilySpec {
+                    mod_group: 10,
+                    exclusion_groups: vec![10],
+                    name_en: "Spell Damage".to_owned(),
+                    name_ru: "Урон от чар".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: caster_tag,
+                    max_quality_bonus: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 1,
+                        weight: 100.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 11,
+                    exclusion_groups: vec![11],
+                    name_en: "Flat Life".to_owned(),
+                    name_ru: "Здоровье".to_owned(),
+                    slot: AffixSlot::Prefix,
+                    tag_mask: 0,
+                    max_quality_bonus: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 1,
+                        weight: 400.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 20,
+                    exclusion_groups: vec![20],
+                    name_en: "Cast Speed".to_owned(),
+                    name_ru: "Скорость сотворения".to_owned(),
+                    slot: AffixSlot::Suffix,
+                    tag_mask: caster_tag,
+                    max_quality_bonus: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 1,
+                        weight: 100.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+                ModFamilySpec {
+                    mod_group: 21,
+                    exclusion_groups: vec![21],
+                    name_en: "Fire Resistance".to_owned(),
+                    name_ru: "Сопротивление огню".to_owned(),
+                    slot: AffixSlot::Suffix,
+                    tag_mask: fire_tag,
+                    max_quality_bonus: 0,
+                    tiers: vec![ModTierSpec {
+                        tier: 1,
+                        ilvl_req: 1,
+                        weight: 400.0,
+                        desecration_weight: 0.0,
+                        roll_class_weights: vec![],
+                        lich_target: LichTarget::None,
+                    }],
+                },
+            ],
+            essences: vec![],
+            prices,
+            current_item: None,
+            current_item_affixes: vec![],
+            entry_bases: vec![],
+            goal: GoalSpec {
+                allowed_bases: vec![1],
+                required: vec![
+                    ModRequirement {
+                        mod_group: 10,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                    ModRequirement {
+                        mod_group: 20,
+                        min_tier: 1,
+                        max_tier: 1,
+                        min_roll_class: 0,
+                        max_roll_class: u8::MAX,
+                    },
+                ],
+                groups: vec![],
+            },
+            greater_magic_min_ilvl: 44,
+            perfect_magic_min_ilvl: 70,
+            greater_exalt_min_ilvl: 35,
+            perfect_exalt_min_ilvl: 50,
+            allow_homogenising: false,
+            allow_whittling: false,
+            allow_fracturing: false,
+            allow_desecration: false,
+            rule_profile: RuleProfile::Patch05,
+            allow_hinekora_lock: false,
+            allow_catalysing: true,
+            catalyst_weight_mult: 5.0,
+            base_max_quality: 20,
+            starting_quality: 0,
+            starting_catalyst: None,
+            allow_legacy_omens: false,
+            allow_lich_omens: false,
+            has_rerollable_implicit: true,
+            allow_astrids_creativity: false,
+            allow_putrefaction: false,
+            allow_sanctification: false,
+            allow_vaal: false,
+            sanctify_targets: vec![],
+            keep_base: true,
+        }
+    }
+
+    fn make_raw_ring_affixes() -> (Vec<AffixDef>, AffixId, AffixId, AffixId, AffixId) {
+        let caster_tag = CatalystKind::Caster.tag_bit();
+        let fire_tag = CatalystKind::Fire.tag_bit();
+        let mut defs = vec![AffixDef::EMPTY];
+        let push_def = |defs: &mut Vec<AffixDef>,
+                        slot: AffixSlot,
+                        mod_group: u16,
+                        tag_mask: u64,
+                        provenance: Provenance|
+         -> AffixId {
+            let id = AffixId::new(defs.len() as u32).unwrap();
+            defs.push(AffixDef {
+                id,
+                slot,
+                mod_group,
+                tier: 1,
+                roll_class: 0,
+                ilvl: 1,
+                tag_mask,
+                provenance,
+                locked: false,
+                is_crafted: false,
+                special: AffixSpecial::None,
+            });
+            id
+        };
+        let p_spell = push_def(
+            &mut defs,
+            AffixSlot::Prefix,
+            10,
+            caster_tag,
+            Provenance::Normal,
+        );
+        let p_life = push_def(&mut defs, AffixSlot::Prefix, 11, 0, Provenance::Normal);
+        let s_cast = push_def(
+            &mut defs,
+            AffixSlot::Suffix,
+            20,
+            caster_tag,
+            Provenance::Normal,
+        );
+        let s_fire = push_def(
+            &mut defs,
+            AffixSlot::Suffix,
+            21,
+            fire_tag,
+            Provenance::Normal,
+        );
+        (defs, p_spell, p_life, s_cast, s_fire)
+    }
+
+    fn find_state_action(built: &BuiltWandGraph, sid: u32, action_id: &str) -> Option<usize> {
+        let (a_start, a_end) = built.graph.state_action_range(sid as usize);
+        ((a_start as usize)..(a_end as usize))
+            .find(|&a_idx| built.action_id(a_idx) == Some(action_id))
+    }
+
+    #[test]
+    fn catalyst_starting_quality_preserved_after_annul_and_pays_zero_catalysts() {
+        let mut pool = catalyst_test_ring_pool();
+        let (defs, p_spell, p_life, _, s_fire) = make_raw_ring_affixes();
+        // Start with [Spell(P), Life(P), FireRes(S)] and 20% Caster quality.
+        // Even with Caster catalyst market price = 0.0, pre-catalyzed 0-extra-unit slam works!
+        pool.prices.catalysts[CatalystKind::Caster as usize] = 0.0;
+        pool.starting_quality = 20;
+        pool.starting_catalyst = Some(CatalystKind::Caster);
+        pool.current_item = Some(ItemKey::new(
+            [p_spell, p_life, AffixId::EMPTY],
+            [s_fire, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        ));
+        pool.current_item_affixes = defs.clone();
+
+        let cfg = CraftSolveConfig {
+            max_states: 512,
+            mc_rollouts: 0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+
+        // After Annul removes Life(P), item [Spell(P), FireRes(S)] MUST still be in layer `true`!
+        let after_annul_raw = ItemKey::new(
+            [p_spell, AffixId::EMPTY, AffixId::EMPTY],
+            [s_fire, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let sid_init = built
+            .lookup_canonical_state_with_quality(after_annul_raw, &defs, true)
+            .expect("post-annul state must exist in initial-quality layer");
+        assert!(built.is_init_quality_state(sid_init));
+
+        let cat_act = find_state_action(&built, sid_init, "catalysing_sibilant_catalyst_exalt")
+            .expect("catalysing_sibilant_catalyst_exalt must be emitted with 0 extra catalysts");
+        let cid = built.graph.actions[cat_act].currency_id.as_usize();
+        let comps = built.currency_components(cid);
+        assert!(
+            !comps
+                .iter()
+                .any(|(c, q)| matches!(c, CraftCurrency::Catalyst(_)) && *q > 0.0),
+            "post-annul pre-catalyzed slam must spend 0 catalysts, got {comps:?}"
+        );
+        assert!(
+            (built.currency_monetary_cost(cid)
+                - (pool.prices.omen_catalysing_exalt + pool.prices.exalted))
+                .abs()
+                < 1e-9,
+            "cost must be omen + exalt only, got {}",
+            built.currency_monetary_cost(cid)
+        );
+        let (_, name_ru) = built.action_names(cat_act).unwrap();
+        assert!(
+            name_ru.contains("катализованного") && name_ru.contains("уже на предмете"),
+            "RU label must use live Steam DB spelling & existing-quality note, got {name_ru}"
+        );
+    }
+
+    #[test]
+    fn catalyst_consumed_on_slam_charges_full_20_after_cycling_back_to_same_key() {
+        let mut pool = catalyst_test_ring_pool();
+        let (defs, p_spell, p_life, _, _) = make_raw_ring_affixes();
+        // Start with [Spell(P)] and 20% Caster quality.
+        // Catalysing Exalt from [Spell(P)] can miss onto [Spell(P), Life(P)] (layer `false`),
+        // then Annul removes Life(P) returning to [Spell(P)] in layer `false` -> MUST pay 20!
+        let start_raw = ItemKey::new(
+            [p_spell, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        pool.starting_quality = 20;
+        pool.starting_catalyst = Some(CatalystKind::Caster);
+        pool.current_item = Some(start_raw);
+        pool.current_item_affixes = defs.clone();
+
+        let cfg = CraftSolveConfig {
+            max_states: 512,
+            mc_rollouts: 0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+
+        let sid_init = built
+            .lookup_canonical_state_with_quality(start_raw, &defs, true)
+            .expect("start item must exist in initial-quality layer");
+        let sid_consumed = built
+            .lookup_canonical_state_with_quality(start_raw, &defs, false)
+            .expect("cycled-back same ItemKey must exist in consumed layer");
+        assert_ne!(
+            sid_init, sid_consumed,
+            "initial-quality and consumed layers must be distinct states for identical ItemKey"
+        );
+
+        let act_init = find_state_action(&built, sid_init, "catalysing_sibilant_catalyst_exalt")
+            .expect("init-layer catalysing exalt must exist");
+        let cid_init = built.graph.actions[act_init].currency_id.as_usize();
+        assert!(
+            !built
+                .currency_components(cid_init)
+                .iter()
+                .any(|(c, q)| matches!(c, CraftCurrency::Catalyst(_)) && *q > 0.0),
+            "init-layer catalysing slam must spend 0 catalysts"
+        );
+        // Every non-GOAL outcome of init-layer catalysing slam must land in layer `false`!
+        let miss_raw = ItemKey::new(
+            [p_spell, p_life, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        let miss_consumed_sid = built
+            .lookup_canonical_state_with_quality(miss_raw, &defs, false)
+            .expect("catalysing miss must exist in consumed layer");
+        assert!(
+            built
+                .graph
+                .action_outcomes(&built.graph.actions[act_init])
+                .iter()
+                .all(|o| o.next_state == GOAL_STATE || !built.is_init_quality_state(o.next_state)),
+            "catalysing slam must transition ALL non-GOAL outcomes to layer false"
+        );
+        assert!(
+            built
+                .graph
+                .action_outcomes(&built.graph.actions[act_init])
+                .iter()
+                .any(|o| o.next_state == miss_consumed_sid),
+            "catalysing miss must point to consumed-layer miss state"
+        );
+
+        let act_consumed =
+            find_state_action(&built, sid_consumed, "catalysing_sibilant_catalyst_exalt")
+                .expect("consumed-layer catalysing exalt must exist");
+        let cid_consumed = built.graph.actions[act_consumed].currency_id.as_usize();
+        let cat_qty: f64 = built
+            .currency_components(cid_consumed)
+            .iter()
+            .filter_map(|&(c, q)| (c == CraftCurrency::Catalyst(CatalystKind::Caster)).then_some(q))
+            .sum();
+        assert!(
+            (cat_qty - 20.0).abs() < 1e-9,
+            "consumed-layer catalysing slam must pay full 20 catalysts, got {cat_qty}"
+        );
+
+        // Verify persisted round-trip preserves `init_quality_key_to_state`.
+        let (meta, act_meta_idx, k2s_pairs, exp_states) = built.export_persisted_parts();
+        let init_pairs = built.init_quality_key_to_state_pairs();
+        assert_ne!(init_pairs.len(), 0);
+        let restored = BuiltWandGraph::from_persisted_parts_with_init_quality(
+            built.graph.clone(),
+            built.affix_defs.clone(),
+            exp_states.to_vec(),
+            &act_meta_idx,
+            &k2s_pairs,
+            &init_pairs,
+            meta,
+        )
+        .unwrap();
+        assert_eq!(
+            restored.lookup_canonical_state_with_quality(start_raw, &defs, true),
+            Some(sid_init)
+        );
+        assert_eq!(
+            restored.lookup_canonical_state_with_quality(start_raw, &defs, false),
+            Some(sid_consumed)
+        );
+    }
+
+    #[test]
+    fn catalyst_switching_kind_pays_full_target_quality() {
+        let mut pool = catalyst_test_ring_pool();
+        let (defs, p_spell, _, _, _) = make_raw_ring_affixes();
+        let start_raw = ItemKey::new(
+            [p_spell, AffixId::EMPTY, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        pool.base_max_quality = 40;
+        pool.starting_quality = 20;
+        pool.starting_catalyst = Some(CatalystKind::Fire);
+        pool.current_item = Some(start_raw);
+        pool.current_item_affixes = defs.clone();
+
+        let cfg = CraftSolveConfig {
+            max_states: 512,
+            mc_rollouts: 0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let sid_init = built
+            .lookup_canonical_state_with_quality(start_raw, &defs, true)
+            .expect("start item must exist in initial-quality layer");
+
+        for (act_id, expected_units) in [
+            ("catalysing_sibilant_catalyst_exalt", 20.0),
+            ("catalysing_sibilant_catalyst_exalt_q40", 40.0),
+        ] {
+            let act_idx = find_state_action(&built, sid_init, act_id).unwrap_or_else(|| {
+                panic!("expected action {act_id} when switching Fire -> Caster")
+            });
+            let cid = built.graph.actions[act_idx].currency_id.as_usize();
+            let qty: f64 = built
+                .currency_components(cid)
+                .iter()
+                .filter_map(|&(c, q)| {
+                    (c == CraftCurrency::Catalyst(CatalystKind::Caster)).then_some(q)
+                })
+                .sum();
+            assert!(
+                (qty - expected_units).abs() < 1e-9,
+                "switching Fire -> Caster for {act_id} must pay full {expected_units}, got {qty}"
+            );
+        }
+    }
+
+    #[test]
+    fn breach_ring_refined_and_breach_essence_generate_multi_tier_qualities_and_preserve_essence() {
+        let cfg = CraftSolveConfig {
+            max_states: 1_024,
+            mc_rollouts: 0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let (mut defs, p_spell, _, _, _) = make_raw_ring_affixes();
+        let p_breach_id = AffixId::new(defs.len() as u32).unwrap();
+        defs.push(AffixDef {
+            id: p_breach_id,
+            slot: AffixSlot::Prefix,
+            mod_group: 90,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 1,
+            tag_mask: 0,
+            provenance: Provenance::Essence,
+            locked: false,
+            is_crafted: true,
+            special: AffixSpecial::None,
+        });
+
+        let add_breach_and_cheap_essences = |pool: &mut CraftPool| {
+            // EssenceBreach family (`weight == 0`, `max_quality_bonus == 20`) + cheaper pure junk
+            // essence on the same slot (`weight == 0`, `max_quality_bonus == 0`).
+            pool.families.push(ModFamilySpec {
+                mod_group: 90,
+                exclusion_groups: vec![90],
+                name_en: "Breach Max Quality".to_owned(),
+                name_ru: "Макс. качество Разлома".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                max_quality_bonus: 20,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 0.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            });
+            pool.families.push(ModFamilySpec {
+                mod_group: 91,
+                exclusion_groups: vec![91],
+                name_en: "Cheap Pure Junk Essence Mod".to_owned(),
+                name_ru: "Дешёвый мусор сущности".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                max_quality_bonus: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 0.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: LichTarget::None,
+                }],
+            });
+            pool.essences = vec![
+                EssenceSpec {
+                    id: "cheap_junk_essence".to_owned(),
+                    name_en: "Cheap Junk Essence".to_owned(),
+                    name_ru: "Дешёвая сущность".to_owned(),
+                    mode: EssenceMode::ReplaceOnRare,
+                    target_mod_group: 91,
+                    target_tier: 1,
+                    alt_targets: vec![],
+                    target_roll_class: None,
+                    is_abyss_mark: false,
+                    max_quality_bonus: 0,
+                    price: 1.0,
+                },
+                EssenceSpec {
+                    id: "essence-of-the-breach".to_owned(),
+                    name_en: "Essence of the Breach".to_owned(),
+                    name_ru: "Сущность Разлома".to_owned(),
+                    mode: EssenceMode::ReplaceOnRare,
+                    target_mod_group: 90,
+                    target_tier: 1,
+                    alt_targets: vec![],
+                    target_roll_class: None,
+                    is_abyss_mark: false,
+                    max_quality_bonus: 20,
+                    price: 50.0,
+                },
+            ];
+        };
+
+        for (base_max_q, base_tier_id, boosted_tier_id, boosted_q) in [
+            (
+                40u8,
+                "catalysing_sibilant_catalyst_exalt_q40",
+                "catalysing_sibilant_catalyst_exalt_q60",
+                60u8,
+            ),
+            (
+                45u8,
+                "catalysing_sibilant_catalyst_exalt_q45",
+                "catalysing_sibilant_catalyst_exalt_q65",
+                65u8,
+            ),
+        ] {
+            let mut pool = catalyst_test_ring_pool();
+            pool.base_max_quality = base_max_q;
+            // Make Greater Exaltation competitive so LAO* expands Pass 2 `broad_batch`.
+            pool.prices.exalted = 20.0;
+            pool.prices.omen_greater_exalt = 0.5;
+            add_breach_and_cheap_essences(&mut pool);
+            let start_plain = ItemKey::new(
+                [p_spell, AffixId::EMPTY, AffixId::EMPTY],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Rare),
+            );
+            pool.current_item = Some(start_plain);
+            pool.current_item_affixes = defs.clone();
+
+            let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+            let sid_plain = built
+                .lookup_canonical_state(start_plain, &defs)
+                .expect("plain state must exist");
+            // Base ring generates legacy 20% + base_max_q (40% or 45%) AND Pass 2 Greater tier!
+            assert!(
+                find_state_action(&built, sid_plain, "catalysing_sibilant_catalyst_exalt")
+                    .is_some()
+            );
+            let base_hi_act =
+                find_state_action(&built, sid_plain, base_tier_id).unwrap_or_else(|| {
+                    panic!("expected {base_tier_id} on base_max_quality={base_max_q}")
+                });
+            assert!(
+                find_state_action(
+                    &built,
+                    sid_plain,
+                    &format!("catalysing_greater_exaltation_sibilant_catalyst_exalt_q{base_max_q}")
+                )
+                .is_some(),
+                "Pass 2 Catalysing + Greater Exaltation must also emit _q{base_max_q}"
+            );
+            // Essence of the Breach MUST NOT be collapsed into the cheaper pure junk essence!
+            assert!(
+                find_state_action(&built, sid_plain, "essence_essence-of-the-breach").is_some(),
+                "Essence of the Breach must not be deduped into cheaper pure junk essence"
+            );
+
+            // Verify exact weight multiplier at `base_max_q` vs `20%`:
+            // Open pool on [Spell(P)]: Life(P, w=400, no tag), CastSpeed(S, w=100, Caster -> GOAL),
+            // FireRes(S, w=400, Fire). P(GOAL) = (100 * mult) / (100 * mult + 800).
+            let expected_mult_base =
+                catalyst_weight_multiplier(pool.catalyst_weight_mult, base_max_q);
+            let expected_p_goal_base =
+                (100.0 * expected_mult_base) / (100.0 * expected_mult_base + 800.0);
+            let actual_p_goal_base: f64 = built
+                .graph
+                .action_outcomes(&built.graph.actions[base_hi_act])
+                .iter()
+                .filter(|o| o.next_state == GOAL_STATE)
+                .map(|o| o.weight)
+                .sum();
+            assert!(
+                (actual_p_goal_base - expected_p_goal_base).abs() < 1e-9,
+                "P(GOAL) at q={base_max_q}: expected {expected_p_goal_base}, got {actual_p_goal_base}"
+            );
+
+            // Now start with [Spell(P), BreachMaxQuality(P)] -> effective max quality is 60% / 65%!
+            let mut pool_boosted = catalyst_test_ring_pool();
+            pool_boosted.base_max_quality = base_max_q;
+            add_breach_and_cheap_essences(&mut pool_boosted);
+            let start_boosted = ItemKey::new(
+                [p_spell, p_breach_id, AffixId::EMPTY],
+                [AffixId::EMPTY; 3],
+                ItemFlags::with_rarity(Rarity::Rare),
+            );
+            pool_boosted.current_item = Some(start_boosted);
+            pool_boosted.current_item_affixes = defs.clone();
+
+            let built_boosted = build_wand_craft_graph(&pool_boosted, &cfg).unwrap();
+            let sid_boosted = built_boosted
+                .lookup_canonical_state(start_boosted, &defs)
+                .expect("boosted state must preserve Breach mod and not collapse to junk");
+            assert!(
+                find_state_action(
+                    &built_boosted,
+                    sid_boosted,
+                    "catalysing_sibilant_catalyst_exalt"
+                )
+                .is_some()
+            );
+            let boosted_act = find_state_action(&built_boosted, sid_boosted, boosted_tier_id)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected {boosted_tier_id} with Breach Essence +20% on base={base_max_q}"
+                    )
+                });
+            let expected_mult_hi =
+                catalyst_weight_multiplier(pool_boosted.catalyst_weight_mult, boosted_q);
+            let expected_p_goal_hi =
+                (100.0 * expected_mult_hi) / (100.0 * expected_mult_hi + 800.0);
+            let actual_p_goal_hi: f64 = built_boosted
+                .graph
+                .action_outcomes(&built_boosted.graph.actions[boosted_act])
+                .iter()
+                .filter(|o| o.next_state == GOAL_STATE)
+                .map(|o| o.weight)
+                .sum();
+            assert!(
+                (actual_p_goal_hi - expected_p_goal_hi).abs() < 1e-9,
+                "P(GOAL) at q={boosted_q}: expected {expected_p_goal_hi}, got {actual_p_goal_hi}"
+            );
+        }
+    }
+
+    #[test]
+    fn hinekora_lock_forbids_catalysing_spending_catalysts_and_allows_zero_extra_catalysts() {
+        assert!(!is_hinekora_previewable_action(
+            "catalysing_sibilant_catalyst_exalt",
+            &[
+                (CraftCurrency::OmenCatalysingExalt, 1.0),
+                (CraftCurrency::Catalyst(CatalystKind::Caster), 20.0),
+                (CraftCurrency::Exalted, 1.0),
+            ],
+        ));
+        assert!(is_hinekora_previewable_action(
+            "catalysing_sibilant_catalyst_exalt",
+            &[
+                (CraftCurrency::OmenCatalysingExalt, 1.0),
+                (CraftCurrency::Exalted, 1.0),
+            ],
+        ));
+
+        // Build a high-value 4-mod Rare Ring (2 useful goal mods + 2 filler mods -> lock-eligible)
+        // with 3 goal mods required so Exalt / Catalysing Exalt have >= 2 outcomes (GOAL vs miss).
+        let caster_tag = CatalystKind::Caster.tag_bit();
+        let mut pool = catalyst_test_ring_pool();
+        pool.allow_hinekora_lock = true;
+        pool.has_rerollable_implicit = true;
+        // Price Lock cheaply relative to Exalt/Annul so LAO* expands Lock previews on the 4-mod ring.
+        pool.prices.hinekoras_lock = 1.0;
+        pool.prices.blessed_orb = 0.1;
+        pool.prices.exalted = 25.0;
+        pool.prices.annul = 50.0;
+        pool.prices.omen_sinistral_annul = 50.0;
+        pool.prices.omen_dextral_annul = 50.0;
+        pool.families.push(ModFamilySpec {
+            mod_group: 12,
+            exclusion_groups: vec![12],
+            name_en: "Mana".to_owned(),
+            name_ru: "Мана".to_owned(),
+            slot: AffixSlot::Prefix,
+            tag_mask: caster_tag,
+            max_quality_bonus: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::None,
+            }],
+        });
+        pool.families.push(ModFamilySpec {
+            mod_group: 22,
+            exclusion_groups: vec![22],
+            name_en: "Cold Resistance".to_owned(),
+            name_ru: "Сопротивление холоду".to_owned(),
+            slot: AffixSlot::Suffix,
+            tag_mask: 0,
+            max_quality_bonus: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 400.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::None,
+            }],
+        });
+        pool.goal.required.push(ModRequirement {
+            mod_group: 12,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        });
+
+        let (mut defs, p_spell, p_life, s_cast, s_fire) = make_raw_ring_affixes();
+        let _ = defs.len();
+        let start_4mod = ItemKey::new(
+            [p_spell, p_life, AffixId::EMPTY],
+            [s_cast, s_fire, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        pool.current_item = Some(start_4mod);
+        pool.current_item_affixes = defs.clone();
+
+        let cfg = CraftSolveConfig {
+            max_states: 1_024,
+            mc_rollouts: 0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+
+        // Case A: starting_quality == 0 -> Catalysing Exalt spends 20 catalysts -> NOT previewable!
+        let built_no_q = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let sid_no_q = built_no_q
+            .lookup_canonical_state(start_4mod, &defs)
+            .expect("4-mod ring must exist");
+        assert!(
+            find_state_action(&built_no_q, sid_no_q, "catalysing_sibilant_catalyst_exalt")
+                .is_some(),
+            "catalysing action must exist on 4-mod ring"
+        );
+        assert!(
+            find_state_action(&built_no_q, sid_no_q, "hinekora_lock_exalt").is_some(),
+            "Hinekora's Lock must preview regular exalt on high-value 4-mod ring"
+        );
+        assert!(
+            find_state_action(
+                &built_no_q,
+                sid_no_q,
+                "hinekora_lock_catalysing_sibilant_catalyst_exalt"
+            )
+            .is_none(),
+            "Hinekora's Lock MUST NOT preview catalysing action that spends catalysts"
+        );
+
+        // Case B: starting 20% Caster quality -> Catalysing Exalt spends 0 extra catalysts -> PREVIEWABLE!
+        let mut pool_pre_q = pool;
+        pool_pre_q.starting_quality = 20;
+        pool_pre_q.starting_catalyst = Some(CatalystKind::Caster);
+        let built_pre_q = build_wand_craft_graph(&pool_pre_q, &cfg).unwrap();
+        let sid_pre_q = built_pre_q
+            .lookup_canonical_state_with_quality(start_4mod, &defs, true)
+            .expect("pre-catalyzed 4-mod ring must exist in init-quality layer");
+        assert!(
+            find_state_action(
+                &built_pre_q,
+                sid_pre_q,
+                "hinekora_lock_catalysing_sibilant_catalyst_exalt"
+            )
+            .is_some(),
+            "Hinekora's Lock MUST preview catalysing action with 0 extra catalysts"
+        );
+        defs.clear();
+    }
+
+    #[test]
+    fn scratch_mode_starting_catalyst_free_on_first_slam_and_full_20_after_hub_restart() {
+        let life_tag = CatalystKind::Life.tag_bit();
+        let mut pool = catalyst_test_ring_pool();
+        pool.keep_base = false;
+        pool.current_item = None;
+        pool.current_item_affixes.clear();
+        pool.starting_quality = 20;
+        pool.starting_catalyst = Some(CatalystKind::Life);
+        pool.prices.catalysts[CatalystKind::Life as usize] = 4.0;
+        pool.prices.transmute = 0.5;
+        pool.prices.augment = 0.5;
+        pool.prices.regal = 1.0;
+        pool.prices.alchemy = 1.5;
+        // Tag Flat Life (mod_group 11) with Life and require [Spell Damage, Flat Life] so
+        // `CatalystKind::Life` (`flesh-catalyst`) is active and valuable.
+        pool.families[1].tag_mask = life_tag;
+        pool.families[1].tiers[0].weight = 100.0;
+        pool.goal.required = vec![
+            ModRequirement {
+                mod_group: 10,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            },
+            ModRequirement {
+                mod_group: 11,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_class: 0,
+                max_roll_class: u8::MAX,
+            },
+        ];
+        pool.entry_bases = vec![EntryBaseOffer {
+            id: "white_base".to_owned(),
+            name_en: "Normal Ring".to_owned(),
+            name_ru: "Обычное кольцо".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: vec![],
+            price: 5.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        }];
+
+        let cfg = CraftSolveConfig {
+            max_states: 2_048,
+            mc_rollouts: 0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+
+        let white_key = ItemKey::new(
+            [AffixId::EMPTY; 3],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Normal)
+                .with_augment_socket_state(AugmentSocketState::CanAddSocket),
+        );
+        let white_init = built
+            .lookup_canonical_state_with_quality(white_key, &[], true)
+            .expect("Scratch mode must register initial-quality white base");
+        let white_consumed = built
+            .lookup_canonical_state_with_quality(white_key, &[], false)
+            .expect("Scratch mode must register consumed white base for HUB restarts");
+        assert_ne!(white_init, white_consumed);
+        assert!(built.is_init_quality_state(white_init));
+        assert!(!built.is_init_quality_state(white_consumed));
+
+        // START_STATE has one-shot `buy_white_base` -> `white_init` at exact base price (5.0),
+        // while HUB_MARKET_STATE `buy_white_base` -> `white_consumed` (NEVER layer `true`!).
+        let start_buy = find_state_action(&built, START_STATE, "buy_white_base")
+            .expect("START_STATE must have one-shot buy_white_base into init-quality layer");
+        assert_eq!(
+            built.graph.action_outcomes(&built.graph.actions[start_buy])[0].next_state,
+            white_init
+        );
+        assert!(
+            (built.currency_monetary_cost(built.graph.actions[start_buy].currency_id.as_usize())
+                - 5.0)
+                .abs()
+                < 1e-9
+        );
+        let hub_buy = find_state_action(&built, HUB_MARKET_STATE, "buy_white_base")
+            .expect("HUB_MARKET_STATE must have repeatable buy_white_base into consumed layer");
+        assert_eq!(
+            built.graph.action_outcomes(&built.graph.actions[hub_buy])[0].next_state,
+            white_consumed
+        );
+
+        // Verify HUB_MARKET_STATE can NEVER reach ANY initial-quality state!
+        let n = built.graph.num_states();
+        let mut reachable_from_hub = vec![false; n];
+        let mut queue = std::collections::VecDeque::new();
+        reachable_from_hub[HUB_MARKET_STATE as usize] = true;
+        queue.push_back(HUB_MARKET_STATE);
+        while let Some(u) = queue.pop_front() {
+            assert!(
+                !built.is_init_quality_state(u),
+                "HUB_MARKET_STATE must NEVER reach init-quality state {u}"
+            );
+            let (a0, a1) = built.graph.state_action_range(u as usize);
+            for a_idx in a0..a1 {
+                for o in built
+                    .graph
+                    .action_outcomes(&built.graph.actions[a_idx as usize])
+                {
+                    let ns = o.next_state;
+                    if o.weight > 0.0 && !reachable_from_hub[ns as usize] {
+                        reachable_from_hub[ns as usize] = true;
+                        queue.push_back(ns);
+                    }
+                }
+            }
+        }
+
+        // Compare the exact same 2-mod Rare item `[Spell(P), FireRes(S)]` in layer `true` vs `false`:
+        let (mut defs, p_spell, _, _, s_fire) = make_raw_ring_affixes();
+        defs[2].tag_mask = life_tag;
+        let rare_2mod = ItemKey::new(
+            [p_spell, AffixId::EMPTY, AffixId::EMPTY],
+            [s_fire, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare)
+                .with_augment_socket_state(AugmentSocketState::CanAddSocket),
+        );
+        let rare_init = built
+            .lookup_canonical_state_with_quality(rare_2mod, &defs, true)
+            .expect("Rare 2-mod reached from pre-catalyzed white base must stay in init layer");
+        let rare_consumed = built
+            .lookup_canonical_state_with_quality(rare_2mod, &defs, false)
+            .expect("Rare 2-mod reached after HUB restart must exist in consumed layer");
+        assert!(built.is_init_quality_state(rare_init));
+        assert!(!built.is_init_quality_state(rare_consumed));
+
+        let cat_init = find_state_action(&built, rare_init, "catalysing_flesh_catalyst_exalt")
+            .expect("init-layer catalysing_flesh_catalyst_exalt must exist");
+        let init_cat_qty: f64 = built
+            .currency_components(built.graph.actions[cat_init].currency_id.as_usize())
+            .iter()
+            .filter_map(|&(c, q)| (c == CraftCurrency::Catalyst(CatalystKind::Life)).then_some(q))
+            .sum();
+        assert!(
+            init_cat_qty.abs() < 1e-9,
+            "first Catalysing Exalt on pre-catalyzed Scratch base must spend 0 Life catalysts, got {init_cat_qty}"
+        );
+        assert!(
+            built
+                .graph
+                .action_outcomes(&built.graph.actions[cat_init])
+                .iter()
+                .all(|o| o.next_state == GOAL_STATE || !built.is_init_quality_state(o.next_state)),
+            "Catalysing Exalt must consume initial quality on all non-GOAL outcomes"
+        );
+
+        let cat_consumed =
+            find_state_action(&built, rare_consumed, "catalysing_flesh_catalyst_exalt")
+                .expect("consumed-layer catalysing_flesh_catalyst_exalt must exist");
+        let consumed_cat_qty: f64 = built
+            .currency_components(built.graph.actions[cat_consumed].currency_id.as_usize())
+            .iter()
+            .filter_map(|&(c, q)| (c == CraftCurrency::Catalyst(CatalystKind::Life)).then_some(q))
+            .sum();
+        assert!(
+            (consumed_cat_qty - 20.0).abs() < 1e-9,
+            "post-restart Catalysing Exalt must pay full 20 Life catalysts, got {consumed_cat_qty}"
+        );
+
+        // Solve SSP: START_STATE must be strictly cheaper than HUB_MARKET_STATE (uses free
+        // starting catalysts once) and strictly greater than white base cost (5.0).
+        let mut scratch = SolverScratch::for_graph(&built.graph, 0);
+        let sol = solve_ssp(&built.graph, 0.0, SspConfig::default(), &mut scratch).unwrap();
+        let vals = scratch.values(built.graph.num_states());
+        let v_start = vals[START_STATE as usize];
+        let v_hub = vals[HUB_MARKET_STATE as usize];
+        assert!(
+            sol.expected_cost > 5.0 && v_start < v_hub - 1e-6,
+            "Scratch START ({v_start}) must include base cost (>5) and beat 0%-quality HUB ({v_hub})"
+        );
+
+        // Persisted round-trip preserves both Scratch layers for Copilot / wizard lookup.
+        let (meta, act_meta_idx, k2s_pairs, exp_states) = built.export_persisted_parts();
+        let init_pairs = built.init_quality_key_to_state_pairs();
+        let restored = BuiltWandGraph::from_persisted_parts_with_init_quality(
+            built.graph.clone(),
+            built.affix_defs.clone(),
+            exp_states.to_vec(),
+            &act_meta_idx,
+            &k2s_pairs,
+            &init_pairs,
+            meta,
+        )
+        .unwrap();
+        assert_eq!(
+            restored.lookup_canonical_state_with_quality(white_key, &[], true),
+            Some(white_init)
+        );
+        assert_eq!(
+            restored.lookup_canonical_state_with_quality(white_key, &[], false),
+            Some(white_consumed)
+        );
+    }
+
+    #[test]
+    fn copilot_outcome_next_initial_quality_available_exact_after_hinekora_lock_accept_and_reject()
+    {
+        let caster_tag = CatalystKind::Caster.tag_bit();
+        let mut pool = catalyst_test_ring_pool();
+        pool.allow_hinekora_lock = true;
+        pool.has_rerollable_implicit = true;
+        pool.starting_quality = 20;
+        pool.starting_catalyst = Some(CatalystKind::Caster);
+        // Make Hinekora's Lock + Blessed Orb cheap, while Exalt & Annul are very expensive, and
+        // Omen of Catalysing Exalt is cheap so the optimal policy at the 4-mod pre-catalyzed ring
+        // is `hinekora_lock_catalysing_sibilant_catalyst_exalt`:
+        // - Accept hitting Mana (non-GOAL progress -> layer `false` -> `next_initial_quality_available == false`)
+        // - Reject hitting Cold Resistance (junk -> Blessed Orb reset to `curr_sid` in layer `true` -> `next_initial_quality_available == true`)
+        pool.prices.hinekoras_lock = 1.0;
+        pool.prices.blessed_orb = 0.1;
+        pool.prices.omen_catalysing_exalt = 0.5;
+        pool.prices.exalted = 80.0;
+        pool.prices.greater_exalted = 5_000.0;
+        pool.prices.perfect_exalted = 5_000.0;
+        pool.prices.annul = 500.0;
+        pool.prices.omen_sinistral_annul = 500.0;
+        pool.prices.omen_dextral_annul = 500.0;
+        pool.prices.omen_sinistral_exalt = 500.0;
+        pool.prices.omen_dextral_exalt = 500.0;
+        pool.prices.omen_greater_exalt = 500.0;
+        pool.prices.catalysts[CatalystKind::Caster as usize] = 50.0;
+        pool.families.push(ModFamilySpec {
+            mod_group: 12,
+            exclusion_groups: vec![12],
+            name_en: "Mana".to_owned(),
+            name_ru: "Мана".to_owned(),
+            slot: AffixSlot::Prefix,
+            tag_mask: caster_tag,
+            max_quality_bonus: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::None,
+            }],
+        });
+        pool.families.push(ModFamilySpec {
+            mod_group: 22,
+            exclusion_groups: vec![22],
+            name_en: "Spell Crit".to_owned(),
+            name_ru: "Крит чар".to_owned(),
+            slot: AffixSlot::Suffix,
+            tag_mask: caster_tag,
+            max_quality_bonus: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::None,
+            }],
+        });
+        pool.families.push(ModFamilySpec {
+            mod_group: 23,
+            exclusion_groups: vec![23],
+            name_en: "Cold Resistance".to_owned(),
+            name_ru: "Сопротивление холоду".to_owned(),
+            slot: AffixSlot::Suffix,
+            tag_mask: 0,
+            max_quality_bonus: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 2_000.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::None,
+            }],
+        });
+        // Goal requires Spell(10) + CastSpeed(20) + Mana(12) + SpellCrit(22) so hitting Mana(12)
+        // from 4-mod [Spell, Life, CastSpeed, FireRes] advances to a 5-mod non-GOAL state!
+        pool.goal.required.push(ModRequirement {
+            mod_group: 12,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        });
+        pool.goal.required.push(ModRequirement {
+            mod_group: 22,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        });
+
+        let (defs, p_spell, p_life, s_cast, s_fire) = make_raw_ring_affixes();
+        let start_4mod = ItemKey::new(
+            [p_spell, p_life, AffixId::EMPTY],
+            [s_cast, s_fire, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare),
+        );
+        pool.current_item = Some(start_4mod);
+        pool.current_item_affixes = defs;
+
+        let cfg = CraftSolveConfig {
+            max_states: 1_024,
+            mc_rollouts: 0,
+            use_neural_guide: false,
+            ..CraftSolveConfig::default()
+        };
+        let eval = solve_copilot_recommendation(&pool, &cfg, &[]).unwrap();
+        assert_eq!(
+            eval.action_id.as_deref(),
+            Some("hinekora_lock_catalysing_sibilant_catalyst_exalt"),
+            "expected Hinekora's Lock previewing pre-catalyzed Catalysing Exalt, got {:?}",
+            eval.action_id
+        );
+
+        let accepted: Vec<&CopilotOutcomeRaw> = eval
+            .outcomes
+            .iter()
+            .filter(|o| o.summary_en.contains("→ Accept"))
+            .collect();
+        let rejected: Vec<&CopilotOutcomeRaw> = eval
+            .outcomes
+            .iter()
+            .filter(|o| o.summary_en.contains("→ Reject"))
+            .collect();
+        assert_ne!(
+            accepted.len(),
+            0,
+            "expected at least one accepted Lock preview outcome, got {:?}",
+            eval.outcomes
+        );
+        assert_ne!(
+            rejected.len(),
+            0,
+            "expected at least one rejected Lock preview outcome, got {:?}",
+            eval.outcomes
+        );
+        assert!(
+            accepted.iter().any(|o| !o.is_goal),
+            "expected a non-GOAL accepted outcome to verify consumed layer flag directly"
+        );
+        for o in &accepted {
+            assert!(
+                !o.next_initial_quality_available,
+                "accepting pre-catalyzed Catalysing Exalt must consume initial quality: {o:?}"
+            );
+        }
+        for o in &rejected {
+            assert!(
+                o.next_initial_quality_available,
+                "rejecting Lock preview via Blessed Orb must preserve initial quality: {o:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn break_even_and_hidden_snipe_exclude_init_quality_layer() {
+        let caster_tag = CatalystKind::Caster.tag_bit();
+        let mut pool = catalyst_test_ring_pool();
+        pool.keep_base = false;
+        pool.starting_quality = 20;
+        pool.starting_catalyst = Some(CatalystKind::Caster);
+        pool.base_max_quality = 20;
+        pool.prices.transmute = 0.5;
+        pool.prices.augment = 0.5;
+        pool.prices.regal = 1.0;
+        pool.prices.alchemy = 500.0;
+        pool.prices.exalted = 15.0;
+        pool.prices.annul = 500.0;
+        pool.prices.omen_catalysing_exalt = 1.0;
+        pool.prices.omen_sinistral_exalt = 500.0;
+        pool.prices.omen_dextral_exalt = 500.0;
+        pool.prices.omen_greater_exalt = 500.0;
+        pool.prices.catalysts[CatalystKind::Caster as usize] = 2.5;
+        pool.prices.catalysts[CatalystKind::Fire as usize] = 2.5;
+
+        // Heavy non-Caster fillers (enough to fill all prefix/suffix slots and brick) so
+        // Catalysing Exalt dominates on the 2-mod Rare states, creating a large free-catalyst
+        // cost gap between layer `true` and layer `false`.
+        pool.families[1].tiers[0].weight = 1_200.0; // Flat Life (non-Caster Prefix)
+        pool.families[3].tiers[0].weight = 1_200.0; // Fire Resistance (non-Caster Suffix)
+        pool.families.push(ModFamilySpec {
+            mod_group: 12,
+            exclusion_groups: vec![12],
+            name_en: "Mana".to_owned(),
+            name_ru: "Мана".to_owned(),
+            slot: AffixSlot::Prefix,
+            tag_mask: caster_tag,
+            max_quality_bonus: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 100.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::None,
+            }],
+        });
+        pool.families.push(ModFamilySpec {
+            mod_group: 13,
+            exclusion_groups: vec![13],
+            name_en: "Armour".to_owned(),
+            name_ru: "Броня".to_owned(),
+            slot: AffixSlot::Prefix,
+            tag_mask: 0,
+            max_quality_bonus: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 1_200.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::None,
+            }],
+        });
+        pool.families.push(ModFamilySpec {
+            mod_group: 22,
+            exclusion_groups: vec![22],
+            name_en: "Cold Resistance".to_owned(),
+            name_ru: "Сопротивление холоду".to_owned(),
+            slot: AffixSlot::Suffix,
+            tag_mask: 0,
+            max_quality_bonus: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 1_200.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::None,
+            }],
+        });
+        pool.families.push(ModFamilySpec {
+            mod_group: 23,
+            exclusion_groups: vec![23],
+            name_en: "Lightning Resistance".to_owned(),
+            name_ru: "Сопротивление молнии".to_owned(),
+            slot: AffixSlot::Suffix,
+            tag_mask: 0,
+            max_quality_bonus: 0,
+            tiers: vec![ModTierSpec {
+                tier: 1,
+                ilvl_req: 1,
+                weight: 1_200.0,
+                desecration_weight: 0.0,
+                roll_class_weights: vec![],
+                lich_target: LichTarget::None,
+            }],
+        });
+
+        // 3-mod Caster goal: Spell Damage (10) + Mana (12) + Cast Speed (20).
+        pool.goal.required.push(ModRequirement {
+            mod_group: 12,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_class: 0,
+            max_roll_class: u8::MAX,
+        });
+
+        let sym_offer_id = "sym_rare_spell_mana";
+        pool.entry_bases = vec![
+            EntryBaseOffer {
+                id: "white_ring".to_owned(),
+                name_en: "Normal Ring".to_owned(),
+                name_ru: "Обычное кольцо".to_owned(),
+                kind: EntryBaseKind::WhiteBase,
+                rarity: Rarity::Normal,
+                affixes: vec![],
+                price: 120.0,
+                repeatable: true,
+                requires_trade: false,
+                symbolic_only: false,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            },
+            // Symbolic PartialBase [Spell(10), Mana(12)]: exists in BOTH init_quality and
+            // consumed layers; `compute_entry_break_evens` MUST use layer `false` only.
+            EntryBaseOffer {
+                id: sym_offer_id.to_owned(),
+                name_en: "Rare Spell + Mana".to_owned(),
+                name_ru: "Редкое: Урон от чар + Мана".to_owned(),
+                kind: EntryBaseKind::PartialBase,
+                rarity: Rarity::Rare,
+                affixes: vec![
+                    StartingAffixSpec {
+                        mod_group: 10,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                    StartingAffixSpec {
+                        mod_group: 12,
+                        tier: 1,
+                        roll_class: 0,
+                        provenance: Provenance::Normal,
+                        is_crafted: false,
+                    },
+                ],
+                price: 0.0,
+                repeatable: false,
+                requires_trade: false,
+                symbolic_only: true,
+                augment_socket_state: AugmentSocketState::CanAddSocket,
+            },
+        ];
+
+        let cfg = CraftSolveConfig {
+            max_states: 2_048,
+            mc_rollouts: 0,
+            use_neural_guide: false,
+            trade_time_penalty: 0.0,
+            ..CraftSolveConfig::default()
+        };
+
+        // Solve graph directly to extract exact `V*(s)` on both layers for both 2-mod states.
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let mut scratch = SolverScratch::for_graph(&built.graph, 0);
+        let _ = solve_ssp(&built.graph, 0.0, cfg.ssp_config, &mut scratch).unwrap();
+        let vals = scratch.values(built.graph.num_states());
+        let v_start = vals[START_STATE as usize];
+        let v_hub = vals[HUB_MARKET_STATE as usize];
+
+        let (mut raw_defs, p_spell, _, s_cast, _) = make_raw_ring_affixes();
+        let p_mana = AffixId::new(raw_defs.len() as u32).unwrap();
+        raw_defs.push(AffixDef {
+            id: p_mana,
+            slot: AffixSlot::Prefix,
+            mod_group: 12,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 1,
+            tag_mask: caster_tag,
+            provenance: Provenance::Normal,
+            locked: false,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        });
+
+        let rare_spell_mana = ItemKey::new(
+            [p_spell, p_mana, AffixId::EMPTY],
+            [AffixId::EMPTY; 3],
+            ItemFlags::with_rarity(Rarity::Rare)
+                .with_augment_socket_state(AugmentSocketState::CanAddSocket),
+        );
+        let rare_spell_cast = ItemKey::new(
+            [p_spell, AffixId::EMPTY, AffixId::EMPTY],
+            [s_cast, AffixId::EMPTY, AffixId::EMPTY],
+            ItemFlags::with_rarity(Rarity::Rare)
+                .with_augment_socket_state(AugmentSocketState::CanAddSocket),
+        );
+
+        let sym_init = built
+            .lookup_canonical_state_with_quality(rare_spell_mana, &raw_defs, true)
+            .expect("Rare [Spell, Mana] must exist in init_quality layer");
+        let sym_consumed = built
+            .lookup_canonical_state_with_quality(rare_spell_mana, &raw_defs, false)
+            .expect("Rare [Spell, Mana] must exist in consumed layer");
+        assert!(built.is_init_quality_state(sym_init));
+        assert!(!built.is_init_quality_state(sym_consumed));
+
+        let snipe_init = built
+            .lookup_canonical_state_with_quality(rare_spell_cast, &raw_defs, true)
+            .expect("Rare [Spell, CastSpeed] must exist in init_quality layer");
+        let snipe_consumed = built
+            .lookup_canonical_state_with_quality(rare_spell_cast, &raw_defs, false)
+            .expect("Rare [Spell, CastSpeed] must exist in consumed layer");
+        assert!(built.is_init_quality_state(snipe_init));
+        assert!(!built.is_init_quality_state(snipe_consumed));
+
+        let v_sym_init = vals[sym_init as usize];
+        let v_sym_consumed = vals[sym_consumed as usize];
+        let v_snipe_init = vals[snipe_init as usize];
+        let v_snipe_consumed = vals[snipe_consumed as usize];
+        assert!(
+            v_sym_init + 10.0 < v_sym_consumed,
+            "expected large free-catalyst discount on [Spell, Mana]: init={v_sym_init}, consumed={v_sym_consumed}"
+        );
+        assert!(
+            v_snipe_init + 10.0 < v_snipe_consumed,
+            "expected large free-catalyst discount on [Spell, CastSpeed]: init={v_snipe_init}, consumed={v_snipe_consumed}"
+        );
+
+        let report = solve_wand_craft(&pool, &cfg).unwrap();
+
+        // 1. Symbolic EntryBreakEven MUST use `v_sym_consumed`, NOT `v_sym_init`.
+        let be = report
+            .entry_break_evens
+            .iter()
+            .find(|b| b.offer_id == sym_offer_id)
+            .expect("symbolic entry break-even must be present");
+        let expected_one_shot = v_start - v_sym_consumed;
+        let expected_repeatable = v_hub - v_sym_consumed;
+        let inflated_one_shot = v_start - v_sym_init;
+        assert!(
+            (be.one_shot_max_price.unwrap() - expected_one_shot).abs() < 1e-6,
+            "symbolic break-even one_shot must use consumed layer ({expected_one_shot}), got {:?} (init layer would give {inflated_one_shot})",
+            be.one_shot_max_price
+        );
+        assert!(
+            (be.repeatable_max_price.unwrap() - expected_repeatable).abs() < 1e-6,
+            "symbolic break-even repeatable must use consumed layer ({expected_repeatable}), got {:?}",
+            be.repeatable_max_price
+        );
+
+        // 2. Hidden Snipe Base for unlisted Rare [Spell, CastSpeed] MUST use `v_snipe_consumed`, NOT `v_snipe_init`.
+        let snipe = report
+            .hidden_snipe_bases
+            .iter()
+            .find(|s| {
+                s.rarity == Rarity::Rare
+                    && s.affix_labels_en.len() == 2
+                    && s.affix_labels_en.iter().any(|l| l.contains("Spell Damage"))
+                    && s.affix_labels_en.iter().any(|l| l.contains("Cast Speed"))
+            })
+            .expect("expected Rare [Spell Damage, Cast Speed] in hidden_snipe_bases");
+        let expected_snipe_buy = ((v_start - v_snipe_consumed) * 10.0).floor() / 10.0;
+        let inflated_snipe_buy = ((v_start - v_snipe_init) * 10.0).floor() / 10.0;
+        assert!(
+            (snipe.finish_cost_ex - v_snipe_consumed).abs() < 1e-6,
+            "hidden snipe finish_cost_ex must use consumed layer ({v_snipe_consumed}), got {} (init={v_snipe_init})",
+            snipe.finish_cost_ex
+        );
+        assert!(
+            (snipe.max_buy_price_ex - expected_snipe_buy).abs() < 1e-9,
+            "hidden snipe max_buy_price_ex must use consumed layer ({expected_snipe_buy}), got {} (init={inflated_snipe_buy})",
+            snipe.max_buy_price_ex
         );
     }
 }

@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::item::{AffixSlot, Rarity};
+use crate::item::{AffixSlot, CatalystKind, Rarity};
 
 /// Classification of a parsed modifier line from `PoE` 2 `Ctrl+C` clipboard text.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
@@ -47,6 +47,12 @@ pub struct ParsedClipboardItem {
     pub base_type: String,
     pub item_level: Option<u8>,
     pub stack_size: Option<(u32, u32)>,
+    #[serde(default)]
+    pub quality: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalyst_type: Option<CatalystKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_quality_type: Option<String>,
     pub corrupted: bool,
     pub mirrored: bool,
     pub unidentified: bool,
@@ -141,6 +147,7 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
 
     let mut item_level = None;
     let mut stack_size = None;
+    let mut quality_info = (0u8, None, None);
     let mut augment_sockets = 0u8;
     let mut has_socket_bound_augment = false;
     let mut corrupted = false;
@@ -155,32 +162,17 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
         if let Some(ilvl) = extract_item_level(section) {
             item_level = Some(ilvl);
         }
+        if let Some(info) = extract_quality(section) {
+            quality_info = info;
+        }
         if let Some(sockets) = extract_augment_sockets(section) {
             augment_sockets = augment_sockets.max(sockets);
         }
         if section.iter().any(|&line| is_socket_bound_line(line)) {
             has_socket_bound_augment = true;
         }
-        if section.len() == 1 {
-            match section[0] {
-                "Corrupted" | "Осквернено" | "Sanctified" | "Освящено" => {
-                    corrupted = true;
-                    continue;
-                }
-                "Mirrored" | "Отражено" => {
-                    mirrored = true;
-                    continue;
-                }
-                "Unidentified" | "Неопознано" => {
-                    unidentified = true;
-                    continue;
-                }
-                "Fractured Item" | "Расколотый предмет" | "Split" | "Разделён" =>
-                {
-                    continue;
-                }
-                _ => {}
-            }
+        if apply_status_section(section, &mut corrupted, &mut mirrored, &mut unidentified) {
+            continue;
         }
 
         if is_currency || is_metadata_section(section) {
@@ -195,6 +187,7 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
     let has_any_rune_mod = mods.iter().any(|m| m.kind == ModLineKind::Rune);
     let has_open_augment_socket =
         augment_sockets > 0 && !has_any_rune_mod && !has_socket_bound_augment;
+    let (quality, catalyst_type, raw_quality_type) = quality_info;
 
     Ok(ParsedClipboardItem {
         item_class,
@@ -204,6 +197,9 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
         base_type,
         item_level,
         stack_size,
+        quality,
+        catalyst_type,
+        raw_quality_type,
         corrupted,
         mirrored,
         unidentified,
@@ -212,6 +208,35 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
         has_open_augment_socket,
         mods,
     })
+}
+
+fn apply_status_section(
+    section: &[&str],
+    corrupted: &mut bool,
+    mirrored: &mut bool,
+    unidentified: &mut bool,
+) -> bool {
+    let [only] = *section else {
+        return false;
+    };
+    match only {
+        "Corrupted" | "Осквернено" | "Sanctified" | "Освящено" => {
+            *corrupted = true;
+            true
+        }
+        "Mirrored" | "Отражено" => {
+            *mirrored = true;
+            true
+        }
+        "Unidentified" | "Неопознано" => {
+            *unidentified = true;
+            true
+        }
+        "Fractured Item" | "Расколотый предмет" | "Split" | "Разделён" => {
+            true
+        }
+        _ => false,
+    }
 }
 
 struct ParsedModHeader {
@@ -394,6 +419,59 @@ fn extract_item_level(section: &[&str]) -> Option<u8> {
     None
 }
 
+fn is_quality_header_line(line: &str) -> bool {
+    line.starts_with("Quality:")
+        || line.starts_with("Quality (")
+        || line.starts_with("Качество:")
+        || line.starts_with("Качество (")
+}
+
+fn parse_quality_line(line: &str) -> Option<(u8, Option<CatalystKind>, Option<String>)> {
+    let (label, rest) = if let Some(after) = line
+        .strip_prefix("Quality:")
+        .or_else(|| line.strip_prefix("Качество:"))
+    {
+        (None, after)
+    } else {
+        let after = line
+            .strip_prefix("Quality (")
+            .or_else(|| line.strip_prefix("Качество ("))?;
+        let (lbl, rest) = after.split_once("):")?;
+        let lbl = lbl.trim();
+        if lbl.is_empty() {
+            return None;
+        }
+        (Some(lbl), rest)
+    };
+
+    let rest = rest.trim();
+    let rest = rest.strip_prefix('+').unwrap_or(rest);
+    let (digits, after_pct) = rest.split_once('%')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trailing = after_pct.trim();
+    if !trailing.is_empty()
+        && !trailing.eq_ignore_ascii_case("(augmented)")
+        && trailing.to_lowercase() != "(улучшено)"
+    {
+        return None;
+    }
+    let quality = digits.parse::<u16>().ok()?.min(100) as u8;
+    let (catalyst_type, raw_quality_type) = match label {
+        None => (None, None),
+        Some(lbl) => match CatalystKind::from_clipboard_label(lbl) {
+            Some(kind) => (Some(kind), None),
+            None => (None, Some(lbl.to_owned())),
+        },
+    };
+    Some((quality, catalyst_type, raw_quality_type))
+}
+
+fn extract_quality(section: &[&str]) -> Option<(u8, Option<CatalystKind>, Option<String>)> {
+    section.iter().find_map(|&line| parse_quality_line(line))
+}
+
 /// Returns `true` iff a rune modifier line belongs to `Astrid's Creativity` (EN or RU).
 #[must_use]
 pub fn is_astrids_creativity_rune_line(text: &str) -> bool {
@@ -495,8 +573,7 @@ fn is_metadata_section(section: &[&str]) -> bool {
         return true;
     };
     is_unusable_warning(first)
-        || first.starts_with("Quality:")
-        || first.starts_with("Качество:")
+        || is_quality_header_line(first)
         || first.starts_with("Requirements:")
         || first.starts_with("Требования:")
         || first.starts_with("Item Level:")
@@ -551,8 +628,7 @@ fn is_non_mod_line(line: &str) -> bool {
     is_unusable_warning(line)
         || line.starts_with("Item Level:")
         || line.starts_with("Уровень предмета:")
-        || line.starts_with("Quality:")
-        || line.starts_with("Качество:")
+        || is_quality_header_line(line)
         || line.starts_with("Sockets:")
         || line.starts_with("Гнёзда:")
         || line.starts_with("Spirit:")
@@ -686,6 +762,9 @@ Corrupted\r\n";
         assert_eq!(parsed.base_type, "Siphoning Wand");
         assert_eq!(parsed.item_level, Some(82));
         assert_eq!(parsed.stack_size, None);
+        assert_eq!(parsed.quality, 20);
+        assert_eq!(parsed.catalyst_type, None);
+        assert_eq!(parsed.raw_quality_type, None);
         assert!(parsed.corrupted);
         assert!(!parsed.mirrored);
         assert!(parsed.has_open_augment_socket);
@@ -1059,5 +1138,115 @@ Item Level: 82
         assert!(parsed_ru.mods[0].is_crafted);
         assert_eq!(parsed_ru.mods[1].kind, ModLineKind::Fractured);
         assert!(parsed_ru.mods[1].is_crafted);
+    }
+
+    #[test]
+    fn parses_all_26_en_and_ru_catalyst_quality_headers() {
+        for kind in CatalystKind::ALL {
+            let ring_en = format!(
+                "Item Class: Rings\r\nRarity: Rare\r\nTest Coil\r\nBreach Ring\r\n--------\r\nQuality ({}): +40% (augmented)\r\n--------\r\nItem Level: 82\r\n--------\r\n+50 to maximum Life\r\n",
+                kind.clipboard_label_en()
+            );
+            let parsed_en = parse_clipboard_item(&ring_en).unwrap();
+            assert_eq!(parsed_en.quality, 40, "EN {kind:?}");
+            assert_eq!(parsed_en.catalyst_type, Some(kind), "EN {kind:?}");
+            assert_eq!(parsed_en.raw_quality_type, None, "EN {kind:?}");
+            assert_eq!(
+                parsed_en.mods.len(),
+                1,
+                "EN {kind:?} must not leak header into mods"
+            );
+
+            let ring_ru = format!(
+                "Класс предмета: Кольца\nРедкость: Редкий\nТест\nКольцо Разлома\n--------\nКачество ({}): +20% (улучшено)\n--------\nУровень предмета: 82\n--------\n+50 к максимуму здоровья\n",
+                kind.clipboard_label_ru()
+            );
+            let parsed_ru = parse_clipboard_item(&ring_ru).unwrap();
+            assert_eq!(parsed_ru.quality, 20, "RU {kind:?}");
+            assert_eq!(parsed_ru.catalyst_type, Some(kind), "RU {kind:?}");
+            assert_eq!(parsed_ru.raw_quality_type, None, "RU {kind:?}");
+            assert_eq!(
+                parsed_ru.mods.len(),
+                1,
+                "RU {kind:?} must not leak header into mods"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_standard_missing_suffix_unknown_quality_and_ignores_max_quality_mod() {
+        let ru_plain = "\
+Класс предмета: Жезлы
+Редкость: Редкий
+Шпиль
+Вытягивающий жезл
+--------
+Качество: +20% (улучшено)
+--------
+Уровень предмета: 82
+--------
+84% увеличение урона от чар
+";
+        let parsed_ru = parse_clipboard_item(ru_plain).unwrap();
+        assert_eq!(parsed_ru.quality, 20);
+        assert_eq!(parsed_ru.catalyst_type, None);
+        assert_eq!(parsed_ru.raw_quality_type, None);
+
+        let no_suffix = "\
+Item Class: Rings\r\n\
+Rarity: Rare\r\n\
+Iron Band\r\n\
+Breach Ring\r\n\
+--------\r\n\
+Quality (Defence Modifiers): +40%\r\n\
+--------\r\n\
+Item Level: 82\r\n\
+--------\r\n\
++30 to Energy Shield\r\n";
+        let parsed_no_suffix = parse_clipboard_item(no_suffix).unwrap();
+        assert_eq!(parsed_no_suffix.quality, 40);
+        assert_eq!(parsed_no_suffix.catalyst_type, Some(CatalystKind::Defences));
+        assert_eq!(parsed_no_suffix.raw_quality_type, None);
+        assert_eq!(parsed_no_suffix.mods.len(), 1);
+
+        let unknown_type = "\
+Item Class: Rings
+Rarity: Rare
+Odd Band
+Breach Ring
+--------
+Quality (Mysterious Modifiers): +20%
+--------
+Item Level: 82
+--------
++30 to maximum Mana
+";
+        let parsed_unknown = parse_clipboard_item(unknown_type).unwrap();
+        assert_eq!(parsed_unknown.quality, 20);
+        assert_eq!(parsed_unknown.catalyst_type, None);
+        assert_eq!(
+            parsed_unknown.raw_quality_type.as_deref(),
+            Some("Mysterious Modifiers")
+        );
+        assert_eq!(parsed_unknown.mods.len(), 1);
+
+        let fractured_max_quality = "\
+Item Class: Rings
+Rarity: Rare
+Breach Coil
+Gold Ring
+--------
+Item Level: 82
+--------
++20% to Maximum Quality (fractured)
++50 to maximum Mana
+";
+        let parsed_frac = parse_clipboard_item(fractured_max_quality).unwrap();
+        assert_eq!(parsed_frac.quality, 0);
+        assert_eq!(parsed_frac.catalyst_type, None);
+        assert_eq!(parsed_frac.raw_quality_type, None);
+        assert_eq!(parsed_frac.mods.len(), 2);
+        assert_eq!(parsed_frac.mods[0].text, "+20% to Maximum Quality");
+        assert_eq!(parsed_frac.mods[0].kind, ModLineKind::Fractured);
     }
 }

@@ -10,13 +10,13 @@ import {
   formatScaledRollBounds,
   formatScaledStatValue,
   getPrimaryStatTransform,
-  tierRollMax,
-  tierRollMin,
 } from './modSearch';
+import { getBaseMaxQuality, getEffectiveAffixRollBounds, isCatalystKind } from './types';
 import type {
   AffixSlot,
   AffixSpecial,
   BoneTier,
+  CatalystKind,
   ClipboardMatchResponse,
   CraftEditorDraft,
   CraftHistoryEntryDto,
@@ -89,13 +89,22 @@ type CatalogWithWeightsHash = WandCatalogDto & {
 };
 
 /**
- * Computes a structural catalog fingerprint covering bases (`base_id:id`) and
- * `(slot, family_key, mod_group, tier:mod_id)` without spawn weights.
+ * Computes a structural catalog fingerprint covering bases (`base_id:id`, plus `:max_quality` only
+ * when a base overrides its class default quality cap) and `(slot, family_key, mod_group, tier:mod_id)`
+ * without spawn weights.
  */
 export function computeCatalogStructureSig(catalog: WandCatalogDto | null | undefined): string {
   if (!catalog) return '';
   const cls = catalog.item_class_id ?? 'Wand';
-  const basesSig = catalog.bases.map((b) => `${b.base_id}:${b.id}`).join('|');
+  const defaultClassMaxQuality = cls === 'Belt' || cls === 'Quiver' ? 0 : 20;
+  const basesSig = catalog.bases
+    .map((b) => {
+      const maxQ = getBaseMaxQuality(b, cls);
+      return maxQ === defaultClassMaxQuality
+        ? `${b.base_id}:${b.id}`
+        : `${b.base_id}:${b.id}:${maxQ}`;
+    })
+    .join('|');
   const parts: string[] = [cls, basesSig];
   let tierTotal = 0;
   for (const fam of catalog.families) {
@@ -237,6 +246,12 @@ export function computeDesecFormSig(slots: readonly WizardDesecSlotDraft[]): str
   return slots.map((s) => `${s.mod_group}:${s.tier}:${s.rollText.trim()}`).join('|');
 }
 
+export function normalizeQuality(val: unknown): number {
+  const num = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round(num)));
+}
+
 /**
  * Deterministic signature of a live Wizard item used to verify whether a restored `step_resp`
  * still matches `live_item` (or if F5 occurred mid-`fetchStep` and a fresh step fetch is needed).
@@ -252,7 +267,9 @@ export function computeLiveItemSig(item: CurrentItemInput | null | undefined): s
       return `${a.mod_group}:${a.tier}:${a.roll_class}:${a.provenance}:${a.rolled_value ?? ''}:${a.is_crafted ? 1 : 0}:${spec}:${a.slot ?? ''}`;
     })
     .join(';');
-  return `${item.rarity}|${item.base_id ?? ''}|${item.ilvl ?? ''}|${item.corrupted ? 1 : 0}|${item.mirrored ? 1 : 0}|${item.astrid_socketed ? 1 : 0}|${item.has_open_augment_socket ? 1 : 0}|${item.can_add_augment_socket === false ? 0 : 1}|${affs}`;
+  const q = normalizeQuality(item.quality);
+  const cat = q > 0 && isCatalystKind(item.catalyst_type) ? item.catalyst_type : '';
+  return `${item.rarity}|${item.base_id ?? ''}|${item.ilvl ?? ''}|q:${q}:${cat}|${item.corrupted ? 1 : 0}|${item.mirrored ? 1 : 0}|${item.astrid_socketed ? 1 : 0}|${item.has_open_augment_socket ? 1 : 0}|${item.can_add_augment_socket === false ? 0 : 1}|${affs}`;
 }
 
 export function encodePersistedModRef(
@@ -275,24 +292,23 @@ export function encodePersistedModRef(
   };
 }
 
-// Rust `f64::round` rounds half away from zero (JS `Math.round` rounds half up).
-function roundHalfAway(x: number): number {
-  return Math.sign(x) * Math.round(Math.abs(x));
-}
+export { getEffectiveAffixRollBounds };
 
-/** Mirrors Rust `validate_current_item_roll_bounds` (Sanctification widening on corrupted, non-fractured mods). */
+/** Mirrors Rust `validate_current_item_roll_bounds` (Sanctification + optional catalyst scaling). */
 export function startAffixRollBounds(
   t: WandModTierDto,
   corrupted: boolean,
   provenance: Provenance,
+  fam?: WandModFamilyDto | null,
+  quality?: number,
+  catalystType?: CatalystKind | null,
 ): [number, number] {
-  const lo = Math.min(tierRollMin(t), tierRollMax(t));
-  const hi = Math.max(tierRollMin(t), tierRollMax(t));
-  if (!corrupted || provenance === 'Fractured') return [lo, hi];
-  return [
-    Math.min(lo, roundHalfAway(lo * 0.78), roundHalfAway(lo * 1.22)),
-    Math.max(hi, roundHalfAway(hi * 0.78), roundHalfAway(hi * 1.22)),
-  ];
+  return getEffectiveAffixRollBounds(
+    t,
+    fam,
+    { corrupted, quality, catalyst_type: catalystType },
+    provenance,
+  );
 }
 
 export function isPendingDesecrateSpecial(special: AffixSpecial | undefined): boolean {
@@ -376,10 +392,15 @@ export function encodePersistedStartItem(
 }
 
 export function stripStartItemMetadata(item: CurrentItemInput): CurrentItemInput {
+  const quality = normalizeQuality(item.quality);
+  const catalystType: CatalystKind | null =
+    quality > 0 && isCatalystKind(item.catalyst_type) ? item.catalyst_type : null;
   return {
     rarity: item.rarity,
     base_id: item.base_id ?? null,
     ilvl: item.ilvl ?? null,
+    ...(quality > 0 ? { quality } : {}),
+    ...(catalystType ? { catalyst_type: catalystType } : {}),
     affixes: (item.affixes ?? []).map((a) => ({
       mod_group: a.mod_group,
       tier: a.tier,
@@ -585,6 +606,17 @@ export function revalidatePersistedClipboard(
   let rebuiltStartItem: CurrentItemInput | null = null;
   if (clip.starting_item) {
     const corrupted = Boolean(clip.starting_item.corrupted || clip.parsed.corrupted);
+    const clipQuality = normalizeQuality(clip.starting_item.quality ?? clip.parsed.quality);
+    const clipCatalyst: CatalystKind | null = isCatalystKind(
+      clip.starting_item.catalyst_type ?? clip.parsed.catalyst_type,
+    )
+      ? ((clip.starting_item.catalyst_type ?? clip.parsed.catalyst_type) as CatalystKind)
+      : null;
+    const clipBoundsItem = {
+      corrupted,
+      quality: clipQuality,
+      catalyst_type: clipQuality > 0 ? clipCatalyst : null,
+    };
     const usedMatchedIndices = new Set<number>();
     const nextStartAffixes: CurrentAffixInput[] = [];
     for (const a of clip.starting_item.affixes ?? []) {
@@ -613,7 +645,12 @@ export function revalidatePersistedClipboard(
       }
       let rolledValue = a.rolled_value ?? null;
       if (rolledValue !== null) {
-        const [lo, hi] = startAffixRollBounds(hit.tier, corrupted, a.provenance);
+        const [lo, hi] = getEffectiveAffixRollBounds(
+          hit.tier,
+          hit.fam,
+          clipBoundsItem,
+          a.provenance,
+        );
         if (!Number.isInteger(rolledValue) || rolledValue < lo || rolledValue > hi) {
           staleAffix = true;
           rolledValue = null;
@@ -636,6 +673,8 @@ export function revalidatePersistedClipboard(
       base_id: resolvedBase?.base_id ?? null,
       base_key: resolvedBase?.id ?? (ambiguousBase ? null : rawBaseKey || null),
       ilvl: validIlvl,
+      quality: clipQuality,
+      catalyst_type: clipQuality > 0 ? clipCatalyst : null,
       corrupted,
       mirrored,
       affixes: nextStartAffixes,
@@ -742,6 +781,18 @@ export function sanitizePersistedStartItem(
   const mirrored = Boolean(item.mirrored);
   const astridSocketed = supportsAstrid && Boolean(item.astrid_socketed);
 
+  const classId = catalog.item_class_id ?? '';
+  const classNoQuality = classId === 'Belt' || classId === 'Quiver';
+  const classSupportsCatalyst = classId === 'Ring' || classId === 'Amulet';
+  const quality = classNoQuality ? 0 : normalizeQuality(item.quality);
+  const catalystType: CatalystKind | null =
+    classSupportsCatalyst && isCatalystKind(item.catalyst_type) ? item.catalyst_type : null;
+  const sanitizeBoundsItem = {
+    corrupted,
+    quality,
+    catalyst_type: quality > 0 ? catalystType : null,
+  };
+
   let droppedAffixes = 0;
   const affixes: CurrentAffixInput[] = [];
   const seenGroups = new Set<number>();
@@ -837,7 +888,7 @@ export function sanitizePersistedStartItem(
         Number.isFinite(raw.rolled_value) &&
         Number.isInteger(raw.rolled_value)
       ) {
-        const [lo, hi] = startAffixRollBounds(tierObj, corrupted, provenance);
+        const [lo, hi] = getEffectiveAffixRollBounds(tierObj, fam, sanitizeBoundsItem, provenance);
         if (raw.rolled_value >= lo && raw.rolled_value <= hi) {
           rolledValue = raw.rolled_value;
         }
@@ -876,6 +927,8 @@ export function sanitizePersistedStartItem(
       base_id: baseObj?.base_id ?? null,
       base_key: baseObj?.id ?? (rawBaseKey || null),
       ilvl,
+      quality,
+      catalyst_type: catalystType,
       affixes,
       corrupted,
       mirrored,
@@ -1050,7 +1103,7 @@ export function validateStartItem(
       if (!Number.isInteger(a.rolled_value)) {
         errors.push(`Ролл «${label}» должен быть целым числом.`);
       } else {
-        const [lo, hi] = startAffixRollBounds(tierObj, item.corrupted, a.provenance);
+        const [lo, hi] = getEffectiveAffixRollBounds(tierObj, fam, item, a.provenance);
         if (a.rolled_value < lo || a.rolled_value > hi) {
           const statId = tierObj.stats[0]?.stat_id ?? fam.primary_stat_id;
           const tr = getPrimaryStatTransform(tierObj, statId);
@@ -1440,10 +1493,17 @@ export function buildInitialWizardProgress(
     !solveRequest.keep_base &&
     Boolean(primaryStep1 && !step1IsWhiteBase && step1IsMarketPurchase);
 
+  const startQuality = normalizeQuality(solveRequest.starting_quality);
+  const startCatalyst: CatalystKind | null =
+    startQuality > 0 && isCatalystKind(solveRequest.starting_catalyst)
+      ? solveRequest.starting_catalyst
+      : null;
   const makeWhiteBase = (): CurrentItemInput => ({
     rarity: 'Normal',
     base_id: solveResponse.best_base_id,
     ilvl: solveResponse.auto_ilvl_chosen ?? solveRequest.ilvl,
+    ...(startQuality > 0 ? { quality: startQuality } : {}),
+    ...(startCatalyst ? { catalyst_type: startCatalyst } : {}),
     affixes: [],
     corrupted: false,
     mirrored: false,

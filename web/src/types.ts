@@ -7,6 +7,474 @@ export type CraftSafetyMode = 'economic' | 'safe' | 'deterministic';
 export type StrategyKind = 'Cheapest' | 'Balanced' | 'Fastest' | 'RiskAverse' | 'BudgetSafe';
 export type TradeStatusOption = 'available' | 'securable' | 'online' | 'any';
 
+export type CatalystKind =
+  | 'attack'
+  | 'attribute'
+  | 'caster'
+  | 'chaos'
+  | 'cold'
+  | 'defences'
+  | 'fire'
+  | 'life'
+  | 'lightning'
+  | 'mana'
+  | 'minion'
+  | 'physical'
+  | 'speed';
+
+export interface CatalystOption {
+  id: CatalystKind;
+  slug: string;
+  nameEn: string;
+  nameRu: string;
+  shortNameEn: string;
+  shortNameRu: string;
+  tagEn: string;
+  tagRu: string;
+  clipboardEn: string;
+  clipboardRu: string;
+}
+
+export const CATALYST_OPTIONS: readonly CatalystOption[] = [
+  {
+    id: 'attack',
+    slug: 'reaver-catalyst',
+    nameEn: 'Reaver Catalyst',
+    nameRu: 'Разбойничий катализатор',
+    shortNameEn: 'Reaver',
+    shortNameRu: 'Разбойничий',
+    tagEn: 'Attack',
+    tagRu: 'Атака',
+    clipboardEn: 'Attack Modifiers',
+    clipboardRu: 'свойства атак',
+  },
+  {
+    id: 'attribute',
+    slug: 'adaptive-catalyst',
+    nameEn: 'Adaptive Catalyst',
+    nameRu: 'Адаптивный катализатор',
+    shortNameEn: 'Adaptive',
+    shortNameRu: 'Адаптивный',
+    tagEn: 'Attribute',
+    tagRu: 'Атрибуты',
+    clipboardEn: 'Attribute Modifiers',
+    clipboardRu: 'свойства характеристик',
+  },
+  {
+    id: 'caster',
+    slug: 'sibilant-catalyst',
+    nameEn: 'Sibilant Catalyst',
+    nameRu: 'Свистящий катализатор',
+    shortNameEn: 'Sibilant',
+    shortNameRu: 'Свистящий',
+    tagEn: 'Caster',
+    tagRu: 'Чары',
+    clipboardEn: 'Caster Modifiers',
+    clipboardRu: 'чародейские свойства',
+  },
+  {
+    id: 'chaos',
+    slug: 'chayulas-catalyst',
+    nameEn: "Chayula's Catalyst",
+    nameRu: 'Катализатор Чаюлы',
+    shortNameEn: "Chayula's",
+    shortNameRu: 'Чаюлы',
+    tagEn: 'Chaos',
+    tagRu: 'Хаос',
+    clipboardEn: 'Chaos Modifiers',
+    clipboardRu: 'свойства урона хаосом',
+  },
+  {
+    id: 'cold',
+    slug: 'tuls-catalyst',
+    nameEn: "Tul's Catalyst",
+    nameRu: 'Катализатор Тул',
+    shortNameEn: "Tul's",
+    shortNameRu: 'Тул',
+    tagEn: 'Cold',
+    tagRu: 'Холод',
+    clipboardEn: 'Cold Modifiers',
+    clipboardRu: 'свойства урона от холода',
+  },
+  {
+    id: 'defences',
+    slug: 'carapace-catalyst',
+    nameEn: 'Carapace Catalyst',
+    nameRu: 'Панцирный катализатор',
+    shortNameEn: 'Carapace',
+    shortNameRu: 'Панцирный',
+    tagEn: 'Defences',
+    tagRu: 'Защита',
+    clipboardEn: 'Defence Modifiers',
+    clipboardRu: 'защитные свойства',
+  },
+  {
+    id: 'fire',
+    slug: 'xophs-catalyst',
+    nameEn: "Xoph's Catalyst",
+    nameRu: 'Катализатор Ксофа',
+    shortNameEn: "Xoph's",
+    shortNameRu: 'Ксофа',
+    tagEn: 'Fire',
+    tagRu: 'Огонь',
+    clipboardEn: 'Fire Modifiers',
+    clipboardRu: 'свойства урона от огня',
+  },
+  {
+    id: 'life',
+    slug: 'flesh-catalyst',
+    nameEn: 'Flesh Catalyst',
+    nameRu: 'Плотский катализатор',
+    shortNameEn: 'Flesh',
+    shortNameRu: 'Плотский',
+    tagEn: 'Life',
+    tagRu: 'Здоровье',
+    clipboardEn: 'Life Modifiers',
+    clipboardRu: 'свойства здоровья',
+  },
+  {
+    id: 'lightning',
+    slug: 'eshs-catalyst',
+    nameEn: "Esh's Catalyst",
+    nameRu: 'Катализатор Иш',
+    shortNameEn: "Esh's",
+    shortNameRu: 'Иш',
+    tagEn: 'Lightning',
+    tagRu: 'Молния',
+    clipboardEn: 'Lightning Modifiers',
+    clipboardRu: 'свойства урона от молнии',
+  },
+  {
+    id: 'mana',
+    slug: 'neural-catalyst',
+    nameEn: 'Neural Catalyst',
+    nameRu: 'Невральный катализатор',
+    shortNameEn: 'Neural',
+    shortNameRu: 'Невральный',
+    tagEn: 'Mana',
+    tagRu: 'Мана',
+    clipboardEn: 'Mana Modifiers',
+    clipboardRu: 'свойства маны',
+  },
+  {
+    id: 'minion',
+    slug: 'necrotic-catalyst',
+    nameEn: 'Necrotic Catalyst',
+    nameRu: 'Некротический катализатор',
+    shortNameEn: 'Necrotic',
+    shortNameRu: 'Некротический',
+    tagEn: 'Minion',
+    tagRu: 'Приспешники',
+    clipboardEn: 'Minion Modifiers',
+    clipboardRu: 'свойства приспешников',
+  },
+  {
+    id: 'physical',
+    slug: 'uul-netols-catalyst',
+    nameEn: "Uul-Netol's Catalyst",
+    nameRu: 'Катализатор Уул-Нетол',
+    shortNameEn: "Uul-Netol's",
+    shortNameRu: 'Уул-Нетол',
+    tagEn: 'Physical',
+    tagRu: 'Физ.',
+    clipboardEn: 'Physical Modifiers',
+    clipboardRu: 'физические свойства',
+  },
+  {
+    id: 'speed',
+    slug: 'skittering-catalyst',
+    nameEn: 'Skittering Catalyst',
+    nameRu: 'Шуршащий катализатор',
+    shortNameEn: 'Skittering',
+    shortNameRu: 'Шуршащий',
+    tagEn: 'Speed',
+    tagRu: 'Скорость',
+    clipboardEn: 'Speed Modifiers',
+    clipboardRu: 'свойства скорости',
+  },
+] as const;
+
+const CATALYST_BY_ID = new Map<string, CatalystOption>(
+  CATALYST_OPTIONS.map((opt) => [opt.id, opt]),
+);
+
+export function isCatalystKind(val: unknown): val is CatalystKind {
+  return typeof val === 'string' && CATALYST_BY_ID.has(val);
+}
+
+export function getCatalystOption(kind: CatalystKind | null | undefined): CatalystOption | undefined {
+  return kind ? CATALYST_BY_ID.get(kind) : undefined;
+}
+
+/** Piecewise linear Omen of Catalysing Exaltation weight multiplier (×5.0 @ 20%, ×7.4 @ 40%, ×8.0 @ 45%). */
+export function catalystWeightMultiplier(quality: number): number {
+  if (!Number.isFinite(quality) || quality <= 0) return 1.0;
+  const q = Math.max(0, quality);
+  return 1 + 0.2 * Math.min(q, 20) + 0.12 * Math.max(q - 20, 0);
+}
+
+export function getBaseMaxQuality(
+  base: WandBaseDto | null | undefined,
+  classId?: string | null,
+): number {
+  if (classId === 'Belt' || classId === 'Quiver') return 0;
+  if (
+    base &&
+    typeof base.max_quality === 'number' &&
+    Number.isFinite(base.max_quality) &&
+    base.max_quality >= 0
+  ) {
+    return Math.round(base.max_quality);
+  }
+  if (base?.implicit_mods_en?.length) {
+    for (const line of base.implicit_mods_en) {
+      const m = line.match(/\+(\d+)%\s*to\s*Maximum\s*Quality/i);
+      if (m) {
+        const bonus = Number(m[1]);
+        if (Number.isFinite(bonus) && bonus >= 0) {
+          return 20 + Math.round(bonus);
+        }
+      }
+    }
+  }
+  return 20;
+}
+
+const CATALYST_TAG_BIT: Record<CatalystKind, number> = {
+  caster: 1 << 0,
+  lightning: 1 << 3,
+  cold: 1 << 4,
+  fire: 1 << 5,
+  chaos: 1 << 6,
+  speed: 1 << 7,
+  mana: 1 << 9,
+  attribute: 1 << 10,
+  physical: 1 << 12,
+  minion: 1 << 13,
+  life: 1 << 14,
+  defences: 1 << 15,
+  attack: 1 << 16,
+};
+
+/** Mirrors backend `infer_stat_tag_mask` (`catalog_bridge.rs`) for catalyst tag matching. */
+function inferFamilyTagMask(fam: WandModFamilyDto): number {
+  let mask = 0;
+  for (const t of fam.tags ?? []) {
+    switch (t) {
+      case 'caster':
+        mask |= 1 << 0;
+        break;
+      case 'damage':
+        mask |= 1 << 1;
+        break;
+      case 'elemental':
+        mask |= 1 << 2;
+        break;
+      case 'lightning':
+        mask |= 1 << 3;
+        break;
+      case 'cold':
+        mask |= 1 << 4;
+        break;
+      case 'fire':
+        mask |= 1 << 5;
+        break;
+      case 'chaos':
+        mask |= 1 << 6;
+        break;
+      case 'speed':
+        mask |= 1 << 7;
+        break;
+      case 'critical':
+        mask |= 1 << 8;
+        break;
+      case 'mana':
+        mask |= 1 << 9;
+        break;
+      case 'attribute':
+        mask |= 1 << 10;
+        break;
+      case 'gem':
+        mask |= 1 << 11;
+        break;
+      case 'physical':
+        mask |= 1 << 12;
+        break;
+      case 'minion':
+        mask |= 1 << 13;
+        break;
+      case 'life':
+        mask |= 1 << 14;
+        break;
+      case 'defences':
+        mask |= 1 << 15;
+        break;
+      case 'attack':
+        mask |= 1 << 16;
+        break;
+    }
+  }
+  const scanStr = (raw: string | undefined) => {
+    if (!raw) return;
+    const s = raw.toLowerCase();
+    if (s.includes('spell_') || s.includes('cast_speed') || s.includes('curse_effect')) {
+      mask |= 1 << 0;
+    }
+    if (
+      s.includes('_damage') ||
+      s.includes('damage_') ||
+      s.includes('decay_inflicted') ||
+      s.includes('withered_magnitude') ||
+      s.includes('ailment_effect') ||
+      s.includes('impale_magnitude')
+    ) {
+      mask |= 1 << 1;
+    }
+    if (s.includes('all_elements') || s.includes('elemental_') || s.includes('exposure_effect')) {
+      mask |= (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
+    }
+    if (s.includes('lightning')) mask |= (1 << 2) | (1 << 3);
+    if (s.includes('cold')) mask |= (1 << 2) | (1 << 4);
+    const isProjectileFireVerb =
+      s.includes('to_fire_') ||
+      s.includes('_fire_1_additional') ||
+      s.includes('_fire_2_additional') ||
+      s.includes('_fire_additional');
+    if (s.includes('fire') && !isProjectileFireVerb) mask |= (1 << 2) | (1 << 5);
+    if (s.includes('chaos') || s.includes('withered') || s.includes('decay_inflicted')) {
+      mask |= 1 << 6;
+    }
+    if (
+      s.includes('_speed') ||
+      s.includes('attack_speed') ||
+      s.includes('cast_speed') ||
+      s.includes('movement_velocity') ||
+      s.includes('skill_speed')
+    ) {
+      mask |= 1 << 7;
+    }
+    if (s.includes('critical_strike') || s.includes('crit_')) mask |= 1 << 8;
+    if (s.includes('_mana') || s.includes('mana_')) mask |= 1 << 9;
+    if (
+      s.includes('strength') ||
+      s.includes('dexterity') ||
+      s.includes('intelligence') ||
+      s.includes('all_attributes')
+    ) {
+      mask |= 1 << 10;
+    }
+    if (s.includes('skill_gem_level') || s.includes('gem_level')) mask |= 1 << 11;
+    if (s.includes('physical')) mask |= 1 << 12;
+    if (s.includes('minion')) mask |= 1 << 13;
+    if (s.includes('_life') || s.includes('life_')) mask |= 1 << 14;
+    if (
+      s.includes('armour') ||
+      s.includes('evasion') ||
+      s.includes('energy_shield') ||
+      s.includes('physical_damage_reduction')
+    ) {
+      mask |= 1 << 15;
+    }
+    if (s.includes('attack_') || s.includes('accuracy_rating') || s.includes('leech')) {
+      mask |= 1 << 16;
+    }
+  };
+  scanStr(fam.primary_stat_id);
+  const firstTier = fam.tiers?.[0];
+  if (firstTier?.stats) {
+    for (const st of firstTier.stats) scanStr(st.stat_id);
+  }
+  return mask;
+}
+
+export function familyMatchesCatalyst(
+  fam: WandModFamilyDto | null | undefined,
+  catalyst: CatalystKind | null | undefined,
+): boolean {
+  if (!fam || !catalyst || !isCatalystKind(catalyst)) return false;
+  return (inferFamilyTagMask(fam) & CATALYST_TAG_BIT[catalyst]) !== 0;
+}
+
+// Rust `f64::round` rounds half away from zero (JS `Math.round` rounds half up).
+function roundHalfAwayFromZero(x: number): number {
+  return Math.sign(x) * Math.round(Math.abs(x));
+}
+
+/**
+ * Mirrors backend `validate_current_item_roll_bounds` (`catalog_bridge.rs`):
+ * widens base tier `[min, max]` by Sanctification (`×0.78..×1.22` when corrupted & not fractured)
+ * and by active Breach Catalyst quality (`×(1 + quality/100)` with `±1` rounding tolerance)
+ * whenever the family matches `item.catalyst_type`.
+ */
+export function getEffectiveAffixRollBounds(
+  tier: WandModTierDto,
+  fam: WandModFamilyDto | null | undefined,
+  item: Pick<CurrentItemInput, 'corrupted' | 'quality' | 'catalyst_type'> | null | undefined,
+  provenance: Provenance = 'Normal',
+): [number, number] {
+  const hasPrimary =
+    Number.isFinite(tier.primary_roll_min) &&
+    Number.isFinite(tier.primary_roll_max) &&
+    (tier.primary_roll_min !== 0 || tier.primary_roll_max !== 0);
+  const rawMin = hasPrimary ? tier.primary_roll_min : (tier.stats[0]?.min ?? 0);
+  const rawMax = hasPrimary ? tier.primary_roll_max : (tier.stats[0]?.max ?? 0);
+  let lo = Math.min(rawMin, rawMax);
+  let hi = Math.max(rawMin, rawMax);
+
+  if (item?.corrupted && provenance !== 'Fractured') {
+    lo = Math.min(lo, roundHalfAwayFromZero(lo * 0.78), roundHalfAwayFromZero(lo * 1.22));
+    hi = Math.max(hi, roundHalfAwayFromZero(hi * 0.78), roundHalfAwayFromZero(hi * 1.22));
+  }
+
+  const rawQ = typeof item?.quality === 'number' ? item.quality : Number(item?.quality);
+  const quality = Number.isFinite(rawQ) && rawQ > 0 ? Math.min(100, Math.round(rawQ)) : 0;
+  const cat = isCatalystKind(item?.catalyst_type) ? item.catalyst_type : null;
+  if (quality > 0 && cat && familyMatchesCatalyst(fam, cat)) {
+    const scale = 1 + quality / 100;
+    const a = roundHalfAwayFromZero(lo * scale);
+    const b = roundHalfAwayFromZero(hi * scale);
+    lo = Math.min(lo, Math.min(a, b) - 1);
+    hi = Math.max(hi, Math.max(a, b) + 1);
+  }
+  return [lo, hi];
+}
+
+/** Sums `+X% to Maximum Quality` bonuses from explicit affixes (e.g. `EssenceBreach` +20%). */
+export function getItemAffixMaxQualityBonus(
+  item: CurrentItemInput | null | undefined,
+  catalog: WandCatalogDto | null | undefined,
+): number {
+  if (!item?.affixes?.length || !catalog?.families?.length) return 0;
+  let bonus = 0;
+  for (const a of item.affixes) {
+    const fam = catalog.families.find((f) => f.mod_group === a.mod_group);
+    if (!fam) continue;
+    const tierObj = fam.tiers.find((t) => t.tier === a.tier) ?? fam.tiers[0];
+    let affixBonus = 0;
+    if (tierObj?.stats?.length) {
+      for (let i = 0; i < tierObj.stats.length; i += 1) {
+        const st = tierObj.stats[i];
+        if (st.stat_id !== 'local_maximum_quality_+') continue;
+        const val =
+          i === 0 && a.rolled_value != null && Number.isFinite(a.rolled_value) && a.rolled_value > 0
+            ? Math.round(a.rolled_value)
+            : Math.round(Math.max(st.min, st.max));
+        if (val > affixBonus) affixBonus = val;
+      }
+    }
+    if (affixBonus === 0) {
+      const text = tierObj?.stat_text_en || fam.label_en || '';
+      const m = text.match(/\+(\d+)%\s*to\s*Maximum\s*Quality/i);
+      if (m) {
+        const parsed = Number(m[1]);
+        if (Number.isFinite(parsed) && parsed > 0) affixBonus = Math.round(parsed);
+      }
+    }
+    bonus += affixBonus;
+  }
+  return bonus;
+}
+
 export interface WeightsSyncResponse {
   synced: boolean;
   source: string;
@@ -224,6 +692,7 @@ export interface WandBaseDto {
   implicit_mods_ru: string[];
   restrictions_en: string[];
   restrictions_ru: string[];
+  max_quality?: number;
 }
 
 export interface ModStatBound {
@@ -366,6 +835,8 @@ export interface CurrentItemInput {
   /** Optional catalog-refresh restoration metadata (stripped before API solve calls). */
   base_key?: string | null;
   ilvl?: number | null;
+  quality?: number;
+  catalyst_type?: CatalystKind | null;
   affixes: CurrentAffixInput[];
   corrupted: boolean;
   mirrored: boolean;
@@ -452,6 +923,8 @@ export interface SolveRequest {
   allowed_base_keys?: string[];
   allowed_base_ids: number[];
   ilvl: number;
+  starting_quality?: number;
+  starting_catalyst?: CatalystKind | null;
   required: SolveModReqInput[];
   groups: SolveGroupReqInput[];
   current_item: CurrentItemInput | null;
@@ -796,21 +1269,26 @@ export interface AmbiguousClipboardMod {
   candidate_labels: string[];
 }
 
+export interface ParsedClipboardItem {
+  item_class: string;
+  rarity: Rarity | null;
+  raw_rarity: string;
+  name: string | null;
+  base_type: string;
+  item_level: number | null;
+  quality?: number;
+  catalyst_type?: CatalystKind | null;
+  raw_quality_type?: string | null;
+  corrupted: boolean;
+  mirrored: boolean;
+  unidentified: boolean;
+  augment_sockets?: number;
+  has_socket_bound_augment?: boolean;
+  has_open_augment_socket?: boolean;
+}
+
 export interface ClipboardMatchResponse {
-  parsed: {
-    item_class: string;
-    rarity: Rarity | null;
-    raw_rarity: string;
-    name: string | null;
-    base_type: string;
-    item_level: number | null;
-    corrupted: boolean;
-    mirrored: boolean;
-    unidentified: boolean;
-    augment_sockets?: number;
-    has_socket_bound_augment?: boolean;
-    has_open_augment_socket?: boolean;
-  };
+  parsed: ParsedClipboardItem;
   is_wand: boolean;
   detected_item_class?: string | null;
   is_craftable_class?: boolean;
@@ -931,6 +1409,8 @@ export interface CraftEditorDraft {
   auto_ilvl: boolean;
   selected_base_keys: string[];
   ilvl: number;
+  starting_quality?: number;
+  starting_catalyst?: CatalystKind | null;
   required: PersistedModRef[];
   groups: PersistedGroupRef[];
   check_trade_bases: boolean;

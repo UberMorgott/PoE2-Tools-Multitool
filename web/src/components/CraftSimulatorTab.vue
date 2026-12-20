@@ -7,9 +7,11 @@ import {
   type CurrencyTooltipInfo,
 } from '../currencyTooltips';
 import { deduplicateStrategies } from '../modSearch';
-import { findEntryOfferById, isMarketPurchaseStep, isWhiteBasePlanStep } from '../sessionPersistence';
+import { findEntryOfferById, isMarketPurchaseStep, isWhiteBasePlanStep, normalizeQuality } from '../sessionPersistence';
+import { getCatalystOption, isCatalystKind } from '../types';
 import type {
   AffixSpecial,
+  CatalystKind,
   CurrentItemInput,
   CustomEntryOfferInput,
   ModLangMode,
@@ -326,11 +328,20 @@ function defaultIlvl(): number {
   return Math.max(1, Math.min(100, Math.round(candidate)));
 }
 
-function makeCleanWhiteItem(baseId: number, ilvl: number): CurrentItemInput {
+function makeCleanWhiteItem(
+  baseId: number,
+  ilvl: number,
+  quality?: number,
+  catalystType?: CatalystKind | null,
+): CurrentItemInput {
+  const q = normalizeQuality(quality);
+  const cat = q > 0 && isCatalystKind(catalystType) ? catalystType : null;
   return {
     rarity: 'Normal',
     base_id: baseId,
     ilvl,
+    ...(q > 0 ? { quality: q } : {}),
+    ...(cat ? { catalyst_type: cat } : {}),
     affixes: [],
     corrupted: false,
     mirrored: false,
@@ -373,6 +384,18 @@ const sandboxBaseDto = computed(() => baseById(selectedBaseId.value));
 const sandboxSortedAffixes = computed(() => sortedAffixes(affixLines.value));
 const sandboxPrefixCount = computed(() => countBySlot(affixLines.value, 'Prefix'));
 const sandboxSuffixCount = computed(() => countBySlot(affixLines.value, 'Suffix'));
+const sandboxQualityBadge = computed(() => {
+  const q = normalizeQuality(currentItem.value.quality);
+  if (q <= 0) return '';
+  const cat = isCatalystKind(currentItem.value.catalyst_type)
+    ? getCatalystOption(currentItem.value.catalyst_type)
+    : undefined;
+  if (cat) {
+    const tag = props.lang === 'en' ? cat.tagEn : cat.tagRu;
+    return `Кач. +${q}% (${tag})`;
+  }
+  return `Кач. +${q}%`;
+});
 
 const currencyTooltipOpts = computed(() => ({
   currencies: props.catalog.currencies,
@@ -588,6 +611,13 @@ async function executeSandboxStep(
       ...resp.next_item,
       base_id: nextBaseId,
       ilvl: nextIlvl,
+      ...(resp.next_item.quality === undefined && currentItem.value.quality !== undefined
+        ? { quality: currentItem.value.quality }
+        : {}),
+      ...(resp.next_item.catalyst_type === undefined &&
+      currentItem.value.catalyst_type !== undefined
+        ? { catalyst_type: currentItem.value.catalyst_type }
+        : {}),
     };
     affixLines.value = resp.affix_lines;
     sandboxGoalAchieved.value = resp.goal_achieved;
@@ -752,7 +782,12 @@ function handleCopyGoalStart(): void {
       can_add_augment_socket: offer.can_add_augment_socket ?? true,
     };
   } else {
-    currentItem.value = makeCleanWhiteItem(selectedBaseId.value, selectedIlvl.value);
+    currentItem.value = makeCleanWhiteItem(
+      selectedBaseId.value,
+      selectedIlvl.value,
+      sr.starting_quality,
+      sr.starting_catalyst,
+    );
   }
   void refreshSandboxActions();
 }
@@ -1177,6 +1212,7 @@ onBeforeUnmount(() => {
                   Суффиксы: <strong class="mono">{{ sandboxSuffixCount }}/3</strong>
                 </div>
                 <div class="row-wrap" style="gap: 4px; margin-top: 3px">
+                  <span v-if="sandboxQualityBadge" class="badge badge-quality">{{ sandboxQualityBadge }}</span>
                   <span v-if="currentItem.corrupted" class="badge badge-danger">Осквернён</span>
                   <span v-if="currentItem.mirrored" class="badge badge-warn">Отражён</span>
                   <span v-if="currentItem.astrid_socketed" class="badge badge-ok">Астрид</span>
@@ -3171,5 +3207,10 @@ onBeforeUnmount(() => {
   .sim-batch-bottom-grid {
     grid-template-columns: 1fr;
   }
+}
+.badge-quality {
+  border-color: rgba(136, 170, 255, 0.48);
+  background: rgba(136, 170, 255, 0.14);
+  color: #9ec0ff;
 }
 </style>

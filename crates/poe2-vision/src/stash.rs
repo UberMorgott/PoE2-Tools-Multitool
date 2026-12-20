@@ -7,10 +7,9 @@ use rayon::prelude::*;
 use crate::game_view::{NormalizedView, crop_rgba, normalize_to_1440};
 use crate::ritual::{
     ALL_SLOT_SIZES, GridMaps, IconMatch, IconMatchConfig, NOMINAL_CELL_PX_1440, PreparedIcon,
-    PreparedIconBank, SHIFT_PAD, SlotMatchOutcome, SlotTint, TieredCurrencyInfo, TieredItemFamily,
+    PreparedIconBank, SlotMatchOutcome, SlotTint, TieredCurrencyInfo, TieredItemFamily,
     VisualConfidence, compute_cell_stats, compute_grid_maps, estimate_empty_reference, frame_px,
-    match_padded_patch_outcome, normalized_template_dims, patch_l1_diff,
-    resample_padded_from_frame, score_seam_line,
+    match_slot_icon_in_frame_with_bank_outcome, patch_l1_diff, score_seam_line,
 };
 use crate::win_ocr::{
     StackOcrReading, StackRead, TierNumeralRead, pixel_luma, read_stack_count_detailed,
@@ -2041,23 +2040,13 @@ where
         return None;
     }
 
-    let (tw, th) = normalized_template_dims(slot_size);
-    let padded = resample_padded_from_frame(norm_1440, ref_rect, tw, th, SHIFT_PAD);
-    let shortlist = bank.shortlist_candidates(&padded, tw, th, slot_size);
-    if shortlist.is_empty() {
-        return None;
-    }
-
-    let outcome = match_padded_patch_outcome(
-        &padded,
-        tw,
-        th,
+    let outcome = match_slot_icon_in_frame_with_bank_outcome(
+        norm_1440,
+        ref_rect,
         slot_size,
-        bank.templates(),
-        Some(shortlist.as_ref()),
+        bank,
         match_cfg,
         SlotTint::Unknown,
-        Some(bank.omen_index()),
     );
 
     match outcome {

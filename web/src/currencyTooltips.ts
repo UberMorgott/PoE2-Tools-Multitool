@@ -1,6 +1,11 @@
 import { formatCost, formatLabel } from './api';
 import { formatTierStatText } from './modSearch';
+import { CATALYST_OPTIONS } from './types';
 import type { CatalogCurrencyDto, ModLangMode, WandModFamilyDto, WandModTierDto } from './types';
+
+const CATALYST_KIND_TO_SLUG = new Map<string, string>(
+  CATALYST_OPTIONS.map((opt) => [opt.id, opt.slug]),
+);
 
 export interface CurrencyTooltipInfo {
   title: string;
@@ -198,9 +203,9 @@ const CURRENCY_META: Record<string, CurrencyMeta> = {
   },
   'omen-of-catalysing-exaltation': {
     en: 'Omen of Catalysing Exaltation',
-    ru: 'Предзнаменование катализируемого возвышения',
-    descRu: 'Поглощает качество Катализатора на кольце/амулете, повышая шанс выпадения модов совпадающего тега при следующей Сфере возвышения.',
-    descEn: 'Consumes Catalyst quality on a Ring/Amulet to boost the chance of rolling matching-tag modifiers on the next Exalted Orb.',
+    ru: 'Предзнаменование катализованного возвышения',
+    descRu: 'Поглощает качество Катализатора на кольце/амулете, повышая шанс выпадения модов совпадающего тега при следующей Сфере возвышения (~×5 при 20%, ~×7.4 при 40% на Кольце Разлома, ~×8.0 при 45% на Очищенном кольце Разлома).',
+    descEn: 'Consumes Catalyst quality on a Ring/Amulet to boost the chance of rolling matching-tag modifiers on the next Exalted Orb (~×5 at 20%, ~×7.4 at 40% on Breach Ring, ~×8.0 at 45% on Refined Breach Ring).',
   },
   'omen-of-sinistral-coronation': {
     en: 'Omen of Sinistral Coronation',
@@ -478,80 +483,80 @@ const CURRENCY_META: Record<string, CurrencyMeta> = {
   'reaver-catalyst': {
     en: 'Reaver Catalyst',
     ru: 'Разбойничий катализатор',
-    descRu: 'Качество (Атака) на кольце/амулете (+до 20% к модам Атаки). С Предзнаменованием катализируемого возвышения усиливает вес тега Attack.',
-    descEn: 'Attack quality on Rings/Amulets (up to +20%). With Omen of Catalysing Exaltation, boosts Attack-tag roll weight.',
+    descRu: 'Качество (Атака) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С Предзнаменованием катализованного возвышения усиливает вес тега Attack (~×5 / ~×7.4 / ~×8.0).',
+    descEn: 'Attack quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Omen of Catalysing Exaltation, boosts Attack-tag roll weight.',
   },
   'adaptive-catalyst': {
     en: 'Adaptive Catalyst',
     ru: 'Адаптивный катализатор',
-    descRu: 'Качество (Атрибуты) на кольце/амулете (+до 20% к модам Атрибутов). С катализируемым возвышением усиливает вес тега Attribute.',
-    descEn: 'Attribute quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Attribute-tag roll weight.',
+    descRu: 'Качество (Атрибуты) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Attribute.',
+    descEn: 'Attribute quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Attribute-tag roll weight.',
   },
   'sibilant-catalyst': {
     en: 'Sibilant Catalyst',
     ru: 'Свистящий катализатор',
-    descRu: 'Качество (Чары) на кольце/амулете (+до 20% к модам Чар). С катализируемым возвышением усиливает вес тега Caster.',
-    descEn: 'Caster quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Caster-tag roll weight.',
+    descRu: 'Качество (Чары) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Caster.',
+    descEn: 'Caster quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Caster-tag roll weight.',
   },
   'chayulas-catalyst': {
     en: "Chayula's Catalyst",
     ru: 'Катализатор Чаюлы',
-    descRu: 'Качество (Хаос) на кольце/амулете (+до 20% к модам Хаоса). С катализируемым возвышением усиливает вес тега Chaos.',
-    descEn: 'Chaos quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Chaos-tag roll weight.',
+    descRu: 'Качество (Хаос) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Chaos.',
+    descEn: 'Chaos quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Chaos-tag roll weight.',
   },
   'tuls-catalyst': {
     en: "Tul's Catalyst",
     ru: 'Катализатор Тул',
-    descRu: 'Качество (Холод) на кольце/амулете (+до 20% к модам Холода). С катализируемым возвышением усиливает вес тега Cold.',
-    descEn: 'Cold quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Cold-tag roll weight.',
+    descRu: 'Качество (Холод) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Cold.',
+    descEn: 'Cold quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Cold-tag roll weight.',
   },
   'carapace-catalyst': {
     en: 'Carapace Catalyst',
     ru: 'Панцирный катализатор',
-    descRu: 'Качество (Защита) на кольце/амулете (+до 20% к модам Защиты). С катализируемым возвышением усиливает вес тега Defences.',
-    descEn: 'Defences quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Defences-tag roll weight.',
+    descRu: 'Качество (Защита) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Defences.',
+    descEn: 'Defences quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Defences-tag roll weight.',
   },
   'xophs-catalyst': {
     en: "Xoph's Catalyst",
     ru: 'Катализатор Ксофа',
-    descRu: 'Качество (Огонь) на кольце/амулете (+до 20% к модам Огня). С катализируемым возвышением усиливает вес тега Fire.',
-    descEn: 'Fire quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Fire-tag roll weight.',
+    descRu: 'Качество (Огонь) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Fire.',
+    descEn: 'Fire quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Fire-tag roll weight.',
   },
   'flesh-catalyst': {
     en: 'Flesh Catalyst',
     ru: 'Плотский катализатор',
-    descRu: 'Качество (Здоровье) на кольце/амулете (+до 20% к модам Здоровья). С катализируемым возвышением усиливает вес тега Life.',
-    descEn: 'Life quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Life-tag roll weight.',
+    descRu: 'Качество (Здоровье) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Life.',
+    descEn: 'Life quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Life-tag roll weight.',
   },
   'eshs-catalyst': {
     en: "Esh's Catalyst",
     ru: 'Катализатор Иш',
-    descRu: 'Качество (Молния) на кольце/амулете (+до 20% к модам Молнии). С катализируемым возвышением усиливает вес тега Lightning.',
-    descEn: 'Lightning quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Lightning-tag roll weight.',
+    descRu: 'Качество (Молния) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Lightning.',
+    descEn: 'Lightning quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Lightning-tag roll weight.',
   },
   'neural-catalyst': {
     en: 'Neural Catalyst',
     ru: 'Невральный катализатор',
-    descRu: 'Качество (Мана) на кольце/амулете (+до 20% к модам Маны). С катализируемым возвышением усиливает вес тега Mana.',
-    descEn: 'Mana quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Mana-tag roll weight.',
+    descRu: 'Качество (Мана) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Mana.',
+    descEn: 'Mana quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Mana-tag roll weight.',
   },
   'necrotic-catalyst': {
     en: 'Necrotic Catalyst',
     ru: 'Некротический катализатор',
-    descRu: 'Качество (Приспешники) на кольце/амулете (+до 20% к модам Приспешников). С катализируемым возвышением усиливает вес тега Minion.',
-    descEn: 'Minion quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Minion-tag roll weight.',
+    descRu: 'Качество (Приспешники) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Minion.',
+    descEn: 'Minion quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Minion-tag roll weight.',
   },
   'uul-netols-catalyst': {
     en: "Uul-Netol's Catalyst",
     ru: 'Катализатор Уул-Нетол',
-    descRu: 'Качество (Физ.) на кольце/амулете (+до 20% к физ. модам). С катализируемым возвышением усиливает вес тега Physical.',
-    descEn: 'Physical quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Physical-tag roll weight.',
+    descRu: 'Качество (Физ.) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Physical.',
+    descEn: 'Physical quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Physical-tag roll weight.',
   },
   'skittering-catalyst': {
     en: 'Skittering Catalyst',
     ru: 'Шуршащий катализатор',
-    descRu: 'Качество (Скорость) на кольце/амулете (+до 20% к модам Скорости). С катализируемым возвышением усиливает вес тега Speed.',
-    descEn: 'Speed quality on Rings/Amulets (up to +20%). With Catalysing Exaltation, boosts Speed-tag roll weight.',
+    descRu: 'Качество (Скорость) на кольце/амулете (+до 20%, до 40%/45% на Кольцах Разлома). С катализованным возвышением усиливает вес тега Speed.',
+    descEn: 'Speed quality on Rings/Amulets (up to +20%, +40%/45% on Breach Rings). With Catalysing Exaltation, boosts Speed-tag roll weight.',
   },
 };
 
@@ -945,7 +950,7 @@ export function resolveActionSlugs(actionId: string, itemClassId?: string): stri
   }
   if (id.startsWith('catalysing_')) {
     pushUnique(out, 'omen-of-catalysing-exaltation');
-    let rest = id.slice('catalysing_'.length);
+    let rest = id.slice('catalysing_'.length).replace(/_q\d+$/, '');
     if (rest.startsWith('greater_exaltation_')) {
       pushUnique(out, 'omen-of-greater-exaltation');
       rest = rest.slice('greater_exaltation_'.length);
@@ -963,7 +968,7 @@ export function resolveActionSlugs(actionId: string, itemClassId?: string): stri
     const orb = exaltOrbSlug(rest);
     const catRaw = rest.replace(/_(perfect_exalt|greater_exalt|exalt)$/, '');
     if (catRaw && catRaw !== rest) {
-      pushUnique(out, catRaw.replace(/_/g, '-'));
+      pushUnique(out, CATALYST_KIND_TO_SLUG.get(catRaw) ?? catRaw.replace(/_/g, '-'));
     }
     pushUnique(out, orb);
     return out;

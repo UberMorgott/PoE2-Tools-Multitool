@@ -130,6 +130,7 @@ fn mk_family(
         name_ru: name.to_owned(),
         slot,
         tag_mask,
+        max_quality_bonus: 0,
         tiers,
     }
 }
@@ -198,6 +199,9 @@ fn base_pool(prices: CurrencyPriceTable) -> CraftPool {
         allow_hinekora_lock: false,
         allow_catalysing: false,
         catalyst_weight_mult: 5.0,
+        base_max_quality: 20,
+        starting_quality: 0,
+        starting_catalyst: None,
         allow_legacy_omens: false,
         allow_lich_omens: true,
         has_rerollable_implicit: true,
@@ -805,6 +809,7 @@ fn pool_astrid_dual_alloy() -> CraftPool {
             alt_targets: Vec::new(),
             target_roll_class: None,
             is_abyss_mark: false,
+            max_quality_bonus: 0,
             price: 12.0,
         },
         EssenceSpec {
@@ -817,6 +822,7 @@ fn pool_astrid_dual_alloy() -> CraftPool {
             alt_targets: Vec::new(),
             target_roll_class: None,
             is_abyss_mark: false,
+            max_quality_bonus: 0,
             price: 12.0,
         },
     ];
@@ -2448,6 +2454,8 @@ fn craft_net_v2_actively_guides_search_and_predicts_all_new_mechanics() {
         rule_profile: RuleProfile::Patch05,
         allow_hinekora_lock: false,
         allow_catalysing: false,
+        starting_quality: 0,
+        starting_catalyst: None,
         allow_legacy_omens: false,
         allow_astrids_creativity: true,
         allow_putrefaction: false,

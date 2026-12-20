@@ -46,10 +46,10 @@ import {
   isPendingDesecrateSpecial,
   isSpecialAffix,
   normalizeCatalogSig,
+  normalizeQuality,
   pendingDesecrateBone,
   remapPersistedGoal,
   sanitizePersistedStartItem,
-  startAffixRollBounds,
   strategyStartsWithMarketPurchase,
   stripStartItemMetadata,
   validateStartItem as validateStartItemState,
@@ -58,9 +58,21 @@ import {
   type SanitizedStartItemResult,
   type StartItemValidation,
 } from '../sessionPersistence';
+import {
+  CATALYST_OPTIONS,
+  catalystWeightMultiplier,
+  familyMatchesCatalyst,
+  getBaseMaxQuality,
+  getCatalystOption,
+  getEffectiveAffixRollBounds,
+  getItemAffixMaxQualityBonus,
+  isCatalystKind,
+} from '../types';
 import type {
   AffixSlot,
   BranchSummary,
+  CatalystKind,
+  CatalystOption,
   ClipboardMatchResponse,
   CraftEditorDraft,
   CraftHistoryEntryDto,
@@ -164,9 +176,10 @@ const itemCardEl = ref<HTMLElement | null>(null);
 const focusedWizardStep = ref<PlanStep | null>(null);
 const activeGraphStateId = ref<number | null>(null);
 
-// Base & ilvl selection
+// Base, ilvl & Quality/Catalyst selection
 const autoBase = ref(true);
 const autoIlvl = ref(true);
+const showMultiBaseDrawer = ref(false);
 const selectedBaseKeys = ref<string[]>([]);
 const selectedBaseIds = computed<number[]>(() => {
   const bases = props.catalog?.bases ?? [];
@@ -175,6 +188,8 @@ const selectedBaseIds = computed<number[]>(() => {
     .filter((id): id is number => id !== undefined);
 });
 const ilvl = ref(82);
+const startingQuality = ref<number>(0);
+const startingCatalyst = ref<CatalystKind | null>(null);
 
 function normalizeIlvl(val: unknown, fallback = 82): number {
   const num = typeof val === 'number' ? val : Number(val);
@@ -342,9 +357,306 @@ const isWandClass = computed(() => activeClassId.value === 'Wand');
 const isJewelleryCatalystClass = computed(
   () => activeClassId.value === 'Ring' || activeClassId.value === 'Amulet',
 );
+const classSupportsQuality = computed(
+  () => activeClassId.value !== 'Belt' && activeClassId.value !== 'Quiver',
+);
+const isCasterWeaponClass = computed(() =>
+  ['Wand', 'Staff', 'Sceptre'].includes(activeClassId.value),
+);
+const isWeaponQualityClass = computed(() =>
+  [
+    'Wand',
+    'Staff',
+    'Sceptre',
+    'Bow',
+    'Crossbow',
+    'Warstaff',
+    'Quarterstaff',
+    'OneHandSword',
+    'TwoHandSword',
+    'OneHandAxe',
+    'TwoHandAxe',
+    'OneHandMace',
+    'TwoHandMace',
+    'Spear',
+    'Flail',
+    'Claw',
+    'Dagger',
+    'Talisman',
+  ].includes(activeClassId.value),
+);
 const isAstridSocketableClass = computed(() =>
   ASTRID_SOCKETABLE_CLASSES.has(activeClassId.value),
 );
+
+function formatBaseOptionLabel(b: WandBaseDto): string {
+  const name = formatLabel(b.name_en, b.name_ru, props.modLang);
+  const maxQ = getBaseMaxQuality(b, activeClassId.value);
+  return maxQ > 20 ? `${name} (до ${maxQ}% кач.)` : name;
+}
+
+function formatCatalystOptionLabel(opt: CatalystOption): string {
+  if (props.modLang === 'en') return `${opt.tagEn} (${opt.shortNameEn})`;
+  if (props.modLang === 'both') return `${opt.tagRu} / ${opt.tagEn}`;
+  return `${opt.tagRu} (${opt.shortNameRu})`;
+}
+
+const stripBaseSelectValue = computed<string>(() => {
+  if (autoBase.value) return '__auto__';
+  if (showMultiBaseDrawer.value || selectedBaseKeys.value.length !== 1) return '__multi__';
+  return selectedBaseKeys.value[0];
+});
+
+function onStripBaseChange(ev: Event): void {
+  const val = (ev.target as HTMLSelectElement).value;
+  if (val === '__auto__') {
+    autoBase.value = true;
+    showMultiBaseDrawer.value = false;
+  } else if (val === '__multi__') {
+    autoBase.value = false;
+    showMultiBaseDrawer.value = true;
+  } else if (val) {
+    autoBase.value = false;
+    showMultiBaseDrawer.value = false;
+    selectedBaseKeys.value = [val];
+  }
+}
+
+function onStripScratchIlvlSlide(ev: Event): void {
+  const raw = Number((ev.target as HTMLInputElement).value);
+  if (Number.isFinite(raw)) {
+    autoIlvl.value = false;
+    ilvl.value = Math.max(1, Math.min(100, Math.round(raw)));
+  }
+}
+
+function onStripScratchIlvlInput(ev: Event): void {
+  autoIlvl.value = false;
+  onManualIlvlInput(ev);
+}
+
+const clipboardMatchedSameClass = computed(
+  () =>
+    props.liveClipboard != null &&
+    (!props.liveClipboard.detected_item_class ||
+      props.liveClipboard.detected_item_class === activeClassId.value),
+);
+
+const clipboardBaseLabel = computed(() => {
+  if (!clipboardMatchedSameClass.value || !props.liveClipboard) return '';
+  const clip = props.liveClipboard;
+  if (clip.matched_base_name_en || clip.matched_base_name_ru) {
+    return formatLabel(
+      clip.matched_base_name_en || clip.parsed.base_type,
+      clip.matched_base_name_ru || clip.matched_base_name_en || clip.parsed.base_type,
+      props.modLang,
+    );
+  }
+  return clip.parsed.base_type || '';
+});
+
+const selectedConcreteBaseMaxQuality = computed<number>(() => {
+  if (!classSupportsQuality.value) return 0;
+  const bases = props.catalog?.bases ?? [];
+  if (craftMode.value === 'continue') {
+    if (continueSource.value === 'manual') {
+      const base = bases.find((b) => b.base_id === manualStartItem.value?.base_id) ?? null;
+      const baseCap = getBaseMaxQuality(base, activeClassId.value);
+      return baseCap > 0
+        ? baseCap + getItemAffixMaxQualityBonus(manualStartItem.value, props.catalog)
+        : 0;
+    }
+    const base =
+      bases.find((b) => b.base_id === props.liveClipboard?.matched_base_id) ?? null;
+    const baseCap = getBaseMaxQuality(base, activeClassId.value);
+    return baseCap > 0
+      ? baseCap + getItemAffixMaxQualityBonus(props.liveClipboard?.starting_item, props.catalog)
+      : 0;
+  }
+  if (autoBase.value) {
+    let best = activeClassId.value === 'Ring' ? 45 : 20;
+    for (const b of bases) {
+      const mq = getBaseMaxQuality(b, activeClassId.value);
+      if (mq > best) best = mq;
+    }
+    return best;
+  }
+  const picked = bases.filter((b) => selectedBaseKeys.value.includes(b.id));
+  if (!picked.length) return 20;
+  let best = 0;
+  for (const b of picked) {
+    const mq = getBaseMaxQuality(b, activeClassId.value);
+    if (mq > best) best = mq;
+  }
+  return best || 20;
+});
+
+const activeEditableQuality = computed<number>(() =>
+  craftMode.value === 'continue' && continueSource.value === 'manual'
+    ? normalizeQuality(manualStartItem.value?.quality)
+    : normalizeQuality(startingQuality.value),
+);
+
+const activeEditableCatalyst = computed<CatalystKind | null>(() => {
+  if (!isJewelleryCatalystClass.value) return null;
+  const raw =
+    craftMode.value === 'continue' && continueSource.value === 'manual'
+      ? manualStartItem.value?.catalyst_type
+      : startingCatalyst.value;
+  return isCatalystKind(raw) ? raw : null;
+});
+
+const qualityInputMax = computed<number>(() =>
+  Math.max(selectedConcreteBaseMaxQuality.value, activeEditableQuality.value),
+);
+
+const defaultCatalystAutoFillQuality = computed<number>(() => {
+  if (craftMode.value === 'scratch' && autoBase.value) return 20;
+  return Math.max(20, selectedConcreteBaseMaxQuality.value);
+});
+
+const qualityExceedsBaseWarning = computed<string>(() => {
+  if (!classSupportsQuality.value) return '';
+  const hasConcreteBase =
+    (craftMode.value === 'scratch' && !autoBase.value) ||
+    (craftMode.value === 'continue' && continueSource.value === 'manual');
+  if (!hasConcreteBase) return '';
+  const q = activeEditableQuality.value;
+  const cap = selectedConcreteBaseMaxQuality.value;
+  if (q <= cap) return '';
+  if (activeClassId.value === 'Ring' && cap <= 20) {
+    return `Выбранная база ограничена +${cap}% качеством (40–45% доступно только на Кольцах Разлома). Значение +${q}% сохранено — переключите базу на «Авто» или Кольцо Разлома.`;
+  }
+  return `Выбранная база ограничена +${cap}% качеством (сейчас +${q}%).`;
+});
+
+const catalystHelpTooltip = computed(
+  () =>
+    'Задаёт фактическое стартовое качество предмета.\n\n' +
+    '1) «Предзнаменование катализованного возвышения» поглощает это качество при Сфере возвышения и умножает вес модов совпадающего тега (~×5.0 при 20%, ~×7.4 при 40% на Кольце Разлома, ~×8.0 при 45% на Очищенном кольце Разлома); уже нанесённое качество не оплачивается повторно.\n' +
+    '2) Даже при 0% стартового качества решатель всё равно оценивает автоматическое нанесение катализаторов (включая до 40%/45% на Кольцах Разлома), пока в «Механиках» включён Катализ.',
+);
+
+const nonCatalystQualityTooltip = computed(() => {
+  if (isCasterWeaponClass.value) {
+    return 'Стартовое качество предмета (до +20%): усиливает встроенное умение базы; не влияет на шансы выпадения модов.';
+  }
+  if (isWeaponQualityClass.value) {
+    return 'Стартовое качество оружия (до +20%, до +40% на Великом/Боевом луке): усиливает базовый физ. урон; не влияет на шансы выпадения модов.';
+  }
+  return 'Стартовое качество брони/щита/фокуса (до +20%): усиливает базовую защиту; не влияет на шансы выпадения модов.';
+});
+
+function setEditableQuality(nextVal: number): void {
+  const clamped = Math.max(0, Math.min(qualityInputMax.value, Math.round(nextVal)));
+  if (craftMode.value === 'continue' && continueSource.value === 'manual') {
+    const item = ensureManualStartItem();
+    item.quality = clamped;
+  } else {
+    startingQuality.value = clamped;
+  }
+}
+
+function onCatalystSelectChange(ev: Event): void {
+  const raw = (ev.target as HTMLSelectElement).value;
+  const nextCat: CatalystKind | null = isCatalystKind(raw) ? raw : null;
+  if (craftMode.value === 'continue' && continueSource.value === 'manual') {
+    const item = ensureManualStartItem();
+    item.catalyst_type = nextCat;
+    if (!nextCat) {
+      item.quality = 0;
+    } else if (normalizeQuality(item.quality) === 0) {
+      item.quality = defaultCatalystAutoFillQuality.value;
+    }
+  } else {
+    startingCatalyst.value = nextCat;
+    if (!nextCat) {
+      startingQuality.value = 0;
+    } else if (normalizeQuality(startingQuality.value) === 0) {
+      startingQuality.value = defaultCatalystAutoFillQuality.value;
+    }
+  }
+}
+
+function onQualityNumberInput(ev: Event): void {
+  const str = (ev.target as HTMLInputElement).value.trim();
+  if (str === '') {
+    setEditableQuality(0);
+    return;
+  }
+  const parsed = Number(str);
+  if (Number.isFinite(parsed)) {
+    setEditableQuality(parsed);
+  }
+}
+
+function onQualityNumberBlur(ev: Event): void {
+  const input = ev.target as HTMLInputElement;
+  const cur = activeEditableQuality.value;
+  input.value = String(cur);
+}
+
+const activeQualityForCard = computed<number>(() => {
+  if (craftMode.value === 'continue') {
+    if (continueSource.value === 'manual') {
+      return classSupportsQuality.value ? normalizeQuality(manualStartItem.value?.quality) : 0;
+    }
+    if (clipboardMatchedSameClass.value && props.liveClipboard) {
+      return normalizeQuality(
+        props.liveClipboard.starting_item?.quality ?? props.liveClipboard.parsed.quality,
+      );
+    }
+    return 0;
+  }
+  return classSupportsQuality.value ? normalizeQuality(startingQuality.value) : 0;
+});
+
+const activeCatalystForCard = computed<CatalystKind | null>(() => {
+  if (activeQualityForCard.value <= 0) return null;
+  if (craftMode.value === 'continue') {
+    if (continueSource.value === 'manual') {
+      const c = manualStartItem.value?.catalyst_type;
+      return isJewelleryCatalystClass.value && isCatalystKind(c) ? c : null;
+    }
+    if (clipboardMatchedSameClass.value && props.liveClipboard) {
+      const c =
+        props.liveClipboard.starting_item?.catalyst_type ??
+        props.liveClipboard.parsed.catalyst_type;
+      return isCatalystKind(c) ? c : null;
+    }
+    return null;
+  }
+  return isJewelleryCatalystClass.value && isCatalystKind(startingCatalyst.value)
+    ? startingCatalyst.value
+    : null;
+});
+
+const activeRawQualityTypeForCard = computed<string | null>(() => {
+  if (
+    craftMode.value === 'continue' &&
+    continueSource.value === 'clipboard' &&
+    clipboardMatchedSameClass.value &&
+    !activeCatalystForCard.value
+  ) {
+    return props.liveClipboard?.parsed.raw_quality_type ?? null;
+  }
+  return null;
+});
+
+const clipboardQualitySummary = computed<string>(() => {
+  if (!clipboardMatchedSameClass.value || !props.liveClipboard) return '';
+  const q = activeQualityForCard.value;
+  if (q <= 0) return 'Кач.: 0%';
+  if (activeCatalystForCard.value) {
+    const opt = getCatalystOption(activeCatalystForCard.value);
+    const tag = opt ? (props.modLang === 'en' ? opt.tagEn : opt.tagRu) : activeCatalystForCard.value;
+    return `Кач.: +${q}% (${tag})`;
+  }
+  if (activeRawQualityTypeForCard.value) {
+    return `Кач.: +${q}% (${activeRawQualityTypeForCard.value})`;
+  }
+  return `Кач.: +${q}%`;
+});
 
 // Clipboard & manual starting-base builder state
 const manualClipboardText = ref('');
@@ -866,6 +1178,15 @@ const minGoalIlvl = computed<number | null>(() => {
   return maxReq;
 });
 
+const scratchIlvlTooLow = computed(
+  () =>
+    craftMode.value === 'scratch' &&
+    !autoIlvl.value &&
+    minGoalIlvl.value !== null &&
+    minGoalIlvl.value > 0 &&
+    ilvl.value < minGoalIlvl.value,
+);
+
 function validateStartItem(
   item: CurrentItemInput | null,
   requireBase = false,
@@ -1003,14 +1324,6 @@ function switchContinueSource(src: 'clipboard' | 'manual'): void {
   } else {
     pendingSameClassClipboard.value = null;
   }
-}
-
-function onManualBuilderClassChange(ev: Event): void {
-  const selectEl = ev.target as HTMLSelectElement;
-  const nextClass = selectEl.value;
-  selectEl.value = props.selectedClassId;
-  pendingPresetToLoad.value = null;
-  emit('select-class', nextClass);
 }
 
 function onStripClassChange(ev: Event): void {
@@ -1227,6 +1540,12 @@ function openClipboardInManualBuilder(): void {
     if (draftItem.ilvl == null) {
       draftItem.ilvl = clip.parsed.item_level ?? null;
     }
+    if (draftItem.quality == null && clip.parsed.quality != null) {
+      draftItem.quality = normalizeQuality(clip.parsed.quality);
+    }
+    if (draftItem.catalyst_type == null && isCatalystKind(clip.parsed.catalyst_type)) {
+      draftItem.catalyst_type = clip.parsed.catalyst_type;
+    }
   } else {
     const rawRar = clip.parsed.rarity;
     const rarity: Rarity = isRawUnique
@@ -1243,6 +1562,8 @@ function openClipboardInManualBuilder(): void {
       base_id: clip.matched_base_id ?? null,
       base_key: clipBaseKey,
       ilvl: clip.parsed.item_level ?? null,
+      quality: normalizeQuality(clip.parsed.quality),
+      catalyst_type: isCatalystKind(clip.parsed.catalyst_type) ? clip.parsed.catalyst_type : null,
       affixes: clip.matched_affixes.map((m) => ({
         mod_group: m.mod_group,
         tier: m.tier,
@@ -1424,7 +1745,13 @@ function applyQuickStartPreset(entry: QuickStartGoalMod, kind: 'magic' | 'rare_f
     const lo = Math.min(tierRollMin(tierObj), tierRollMax(tierObj));
     const hi = Math.max(tierRollMin(tierObj), tierRollMax(tierObj));
     if (entry.req.min_roll_value >= lo && entry.req.min_roll_value <= hi) {
-      rolledVal = entry.req.min_roll_value;
+      const q = normalizeQuality(baseItem.quality);
+      const cat = isCatalystKind(baseItem.catalyst_type) ? baseItem.catalyst_type : null;
+      const baseRoll = entry.req.min_roll_value;
+      rolledVal =
+        q > 0 && cat && familyMatchesCatalyst(entry.fam, cat)
+          ? Math.sign(baseRoll) * Math.round(Math.abs(baseRoll) * (1 + q / 100))
+          : baseRoll;
     }
   }
 
@@ -1567,7 +1894,7 @@ function addManualStartAffix(): void {
   const rawRoll = manualAffixRollText.value.trim();
   let rolledValue: number | null = null;
   if (rawRoll !== '') {
-    const bounds = startAffixRollBounds(tierObj, item.corrupted, manualAffixProv.value);
+    const bounds = getEffectiveAffixRollBounds(tierObj, fam, item, manualAffixProv.value);
     const parsed = parseDisplayRollToRaw(rawRoll, tierObj, fam.primary_stat_id, bounds);
     if (!parsed.ok) {
       manualAffixError.value = parsed.error;
@@ -1774,7 +2101,10 @@ function resetCraftLab(): void {
   whiteBasePriceEx.value = null;
   autoBase.value = true;
   autoIlvl.value = true;
+  showMultiBaseDrawer.value = false;
   ilvl.value = 82;
+  startingQuality.value = 0;
+  startingCatalyst.value = null;
   const bases = props.catalog?.bases ?? [];
   const neutralBase = bases.find((b) => !b.tags.some((t) => t.startsWith('no_'))) ?? bases[0];
   selectedBaseKeys.value = neutralBase ? [neutralBase.id] : [];
@@ -2083,6 +2413,8 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
     auto_ilvl: autoIlvl.value,
     selected_base_keys: [...selectedBaseKeys.value],
     ilvl: normalizeIlvl(ilvl.value),
+    starting_quality: classSupportsQuality.value ? normalizeQuality(startingQuality.value) : 0,
+    starting_catalyst: isJewelleryCatalystClass.value ? startingCatalyst.value : null,
     required: required.value.map((r) => encodePersistedModRef(r, cat)),
     groups: groups.value.map((g) => ({
       required_count: g.required_count,
@@ -2140,7 +2472,16 @@ function applyEditorDraft(
   autoBase.value = typeof draft.auto_base === 'boolean' ? draft.auto_base : true;
   autoIlvl.value = typeof draft.auto_ilvl === 'boolean' ? draft.auto_ilvl : true;
   selectedBaseKeys.value = remapped.selectedBaseKeys;
+  showMultiBaseDrawer.value = !autoBase.value && remapped.selectedBaseKeys.length > 1;
   ilvl.value = Number.isFinite(draft.ilvl) ? Math.max(1, Math.min(100, Math.round(draft.ilvl))) : 82;
+  const draftClassId = cat.item_class_id || activeClassId.value;
+  const draftSupportsQuality = draftClassId !== 'Belt' && draftClassId !== 'Quiver';
+  const draftSupportsCatalyst = draftClassId === 'Ring' || draftClassId === 'Amulet';
+  startingQuality.value = draftSupportsQuality ? normalizeQuality(draft.starting_quality) : 0;
+  startingCatalyst.value =
+    draftSupportsCatalyst && isCatalystKind(draft.starting_catalyst)
+      ? draft.starting_catalyst
+      : null;
   whiteBasePriceEx.value = normalizeWhiteBasePrice(draft.white_base_price_ex);
   const classSupportsAstrid = ASTRID_SOCKETABLE_CLASSES.has(
     cat.item_class_id || activeClassId.value,
@@ -2551,6 +2892,9 @@ watch(
       orPickingTarget.value = null;
       workbenchView.value = 'editor';
       persistenceNotice.value = '';
+      showMultiBaseDrawer.value = false;
+      startingQuality.value = 0;
+      startingCatalyst.value = null;
       const importedFromClipboard =
         props.liveClipboard != null &&
         props.liveClipboard.detected_item_class === loadedClass;
@@ -2762,6 +3106,26 @@ watch(
   { deep: true },
 );
 
+watch(isJewelleryCatalystClass, (supported) => {
+  if (!supported) {
+    startingCatalyst.value = null;
+    if (manualStartItem.value) {
+      manualStartItem.value.catalyst_type = null;
+    }
+  }
+});
+
+watch(classSupportsQuality, (supported) => {
+  if (!supported) {
+    startingQuality.value = 0;
+    startingCatalyst.value = null;
+    if (manualStartItem.value) {
+      manualStartItem.value.quality = 0;
+      manualStartItem.value.catalyst_type = null;
+    }
+  }
+});
+
 watch(
   [
     craftMode,
@@ -2769,6 +3133,8 @@ watch(
     autoIlvl,
     selectedBaseKeys,
     ilvl,
+    startingQuality,
+    startingCatalyst,
     required,
     groups,
     checkTradeBases,
@@ -3184,6 +3550,8 @@ async function saveCurrentPreset(): Promise<void> {
       auto_base: autoBase.value,
       auto_ilvl: autoIlvl.value,
       ilvl: normalizeIlvl(ilvl.value),
+      starting_quality: classSupportsQuality.value ? normalizeQuality(startingQuality.value) : 0,
+      starting_catalyst: isJewelleryCatalystClass.value ? startingCatalyst.value : null,
       required: required.value.map(mapReqWithKey),
       groups: groups.value.map((g) => ({
         required_count: g.required_count,
@@ -3237,6 +3605,8 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
       auto_base?: boolean;
       auto_ilvl?: boolean;
       ilvl?: number;
+      starting_quality?: number;
+      starting_catalyst?: CatalystKind | null;
       required?: Array<
         SolveModReqInput & {
           family_key?: string | null;
@@ -3326,6 +3696,14 @@ function applyPresetToCurrentCatalog(g: SavedGoal): void {
     };
 
     if (parsed.ilvl != null) ilvl.value = normalizeIlvl(parsed.ilvl);
+    startingQuality.value = classSupportsQuality.value
+      ? normalizeQuality(parsed.starting_quality)
+      : 0;
+    startingCatalyst.value =
+      isJewelleryCatalystClass.value && isCatalystKind(parsed.starting_catalyst)
+        ? parsed.starting_catalyst
+        : null;
+    showMultiBaseDrawer.value = !autoBase.value && selectedBaseKeys.value.length > 1;
     let unresolved = 0;
     if (parsed.required) {
       const next: SolveModReqInput[] = [];
@@ -3443,11 +3821,23 @@ function buildSolveRequest(): SolveRequest {
       ? []
       : [...selectedBaseIds.value];
 
+  const scratchQuality =
+    !isContinue && classSupportsQuality.value ? normalizeQuality(startingQuality.value) : 0;
+  const scratchCatalyst: CatalystKind | null =
+    !isContinue &&
+    isJewelleryCatalystClass.value &&
+    scratchQuality > 0 &&
+    isCatalystKind(startingCatalyst.value)
+      ? startingCatalyst.value
+      : null;
+
   return {
     item_class: activeClassId.value,
     allowed_base_keys: allowedBaseKeys,
     allowed_base_ids: allowedBaseIds,
     ilvl: effectiveIlvl,
+    starting_quality: scratchQuality,
+    starting_catalyst: scratchCatalyst,
     required: required.value.map((r) => ({
       ...r,
       allow_essence_equivalents: Boolean(r.allow_essence_equivalents),
@@ -5139,6 +5529,210 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             {{ formatLabel(cls.name_en, cls.name_ru, modLang) }} ({{ cls.base_count }} б. · {{ cls.mod_count }} м.)
           </option>
         </select>
+
+        <!-- Base selector (Scratch / Continue manual / Continue clipboard) -->
+        <select
+          v-if="craftMode === 'scratch'"
+          :value="stripBaseSelectValue"
+          class="select strip-base-select"
+          title="База предмета (Авто, конкретная база или выбор нескольких баз)"
+          @change="onStripBaseChange"
+        >
+          <option value="__auto__">Авто (лучшая база)</option>
+          <option value="__multi__">
+            Несколько баз...{{ !autoBase && selectedBaseKeys.length > 1 ? ` (${selectedBaseKeys.length})` : '' }}
+          </option>
+          <option v-for="b in catalog?.bases ?? []" :key="b.id" :value="b.id">
+            {{ formatBaseOptionLabel(b) }}
+          </option>
+        </select>
+        <select
+          v-else-if="continueSource === 'manual'"
+          :value="manualStartItem?.base_id ?? ''"
+          class="select strip-base-select"
+          title="База стартового предмета"
+          @change="onManualStartBaseChange"
+        >
+          <option v-if="manualStartItem?.base_id == null" value="" disabled>
+            — выберите базу —
+          </option>
+          <option v-for="b in catalog?.bases ?? []" :key="b.id" :value="b.base_id">
+            {{ formatBaseOptionLabel(b) }}
+          </option>
+        </select>
+        <div v-else class="strip-inline-group strip-clip-group">
+          <span
+            class="strip-readonly-pill"
+            :title="clipboardBaseLabel || 'Скопируйте предмет в PoE 2 через Ctrl+C'"
+          >
+            {{ clipboardBaseLabel || 'База: Ctrl+C' }}
+          </span>
+          <button
+            type="button"
+            class="btn btn-sm strip-manual-btn"
+            title="Переключиться на ручной конструктор (с копией предмета из буфера)"
+            @click="liveClipboard ? openClipboardInManualBuilder() : switchContinueSource('manual')"
+          >
+            ✎ Вручную
+          </button>
+        </div>
+
+        <!-- Item Level control -->
+        <div
+          v-if="craftMode === 'scratch'"
+          class="strip-inline-group strip-ilvl-group"
+          :class="{ 'strip-ilvl-group--warn': scratchIlvlTooLow }"
+        >
+          <span class="strip-label">ilvl</span>
+          <button
+            type="button"
+            class="strip-auto-pill"
+            :class="{ active: autoIlvl }"
+            :aria-pressed="autoIlvl"
+            title="Автоматический подбор оптимального уровня предмета (решатель)"
+            @click="autoIlvl = !autoIlvl"
+          >
+            Авто
+          </button>
+          <input
+            type="range"
+            min="1"
+            max="100"
+            :value="ilvl"
+            class="strip-ilvl-range"
+            :class="{ 'strip-ilvl-range--muted': autoIlvl }"
+            :title="autoIlvl ? 'Передвиньте ползунок, чтобы задать ilvl вручную' : 'Уровень предмета (ilvl)'"
+            @input="onStripScratchIlvlSlide"
+          />
+          <input
+            :value="ilvl"
+            type="number"
+            min="1"
+            max="100"
+            class="input mono strip-ilvl-num"
+            :class="{ 'strip-ilvl-num--muted': autoIlvl }"
+            title="Уровень предмета (1–100)"
+            @input="onStripScratchIlvlInput"
+            @blur="onManualIlvlBlur"
+          />
+          <button
+            v-if="scratchIlvlTooLow && minGoalIlvl"
+            type="button"
+            class="strip-warn-pill mono"
+            :title="`Для естественного выпадения цели нужен ilvl ≥ ${minGoalIlvl}. Нажмите, чтобы установить ${minGoalIlvl}.`"
+            @click="ilvl = minGoalIlvl"
+          >
+            ≥{{ minGoalIlvl }}
+          </button>
+        </div>
+        <div v-else-if="continueSource === 'manual'" class="strip-inline-group strip-ilvl-group">
+          <span class="strip-label">ilvl</span>
+          <input
+            type="range"
+            min="1"
+            max="100"
+            :value="manualStartItem?.ilvl ?? 82"
+            class="strip-ilvl-range"
+            title="Уровень стартового предмета (ilvl)"
+            @input="onManualStartIlvlInput"
+          />
+          <input
+            :value="manualStartItem?.ilvl ?? ''"
+            type="number"
+            min="1"
+            max="100"
+            placeholder="—"
+            class="input mono strip-ilvl-num"
+            title="Уровень стартового предмета (1–100)"
+            @input="onManualStartIlvlInput"
+          />
+        </div>
+        <span
+          v-else
+          class="strip-readonly-pill mono"
+          title="Уровень предмета из буфера обмена (Ctrl+C)"
+        >
+          ilvl {{ clipboardMatchedSameClass && liveClipboard?.parsed.item_level ? liveClipboard.parsed.item_level : '—' }}
+        </span>
+
+        <!-- Quality & Ring/Amulet Catalyst control -->
+        <template v-if="classSupportsQuality">
+          <span
+            v-if="craftMode === 'continue' && continueSource === 'clipboard' && clipboardMatchedSameClass && liveClipboard"
+            class="strip-readonly-pill mono"
+            :class="{ 'strip-readonly-pill--quality': activeQualityForCard > 0 }"
+            :title="isJewelleryCatalystClass ? catalystHelpTooltip : nonCatalystQualityTooltip"
+          >
+            {{ clipboardQualitySummary }}
+          </span>
+          <div
+            v-else-if="!(craftMode === 'continue' && continueSource === 'clipboard') && isJewelleryCatalystClass"
+            class="strip-inline-group strip-quality-group"
+            :title="catalystHelpTooltip"
+          >
+            <select
+              :value="activeEditableCatalyst ?? ''"
+              class="select strip-catalyst-select"
+              :title="catalystHelpTooltip"
+              @change="onCatalystSelectChange"
+            >
+              <option value="">Без катал.</option>
+              <option v-for="opt in CATALYST_OPTIONS" :key="opt.id" :value="opt.id">
+                {{ formatCatalystOptionLabel(opt) }}
+              </option>
+            </select>
+            <input
+              :value="activeEditableQuality"
+              type="number"
+              min="0"
+              :max="qualityInputMax"
+              class="input mono strip-quality-num"
+              :title="catalystHelpTooltip"
+              @input="onQualityNumberInput"
+              @blur="onQualityNumberBlur"
+            />
+            <span class="strip-unit">%</span>
+            <span
+              v-if="activeEditableCatalyst && activeEditableQuality > 0"
+              class="strip-mult-badge mono"
+              :title="catalystHelpTooltip"
+            >
+              ×{{ catalystWeightMultiplier(activeEditableQuality).toFixed(1) }}
+            </span>
+            <span
+              v-if="qualityExceedsBaseWarning"
+              class="strip-warn-badge mono"
+              :title="qualityExceedsBaseWarning"
+            >
+              ⚠ ≤{{ selectedConcreteBaseMaxQuality }}%
+            </span>
+          </div>
+          <div
+            v-else-if="!(craftMode === 'continue' && continueSource === 'clipboard')"
+            class="strip-inline-group strip-quality-group"
+            :title="nonCatalystQualityTooltip"
+          >
+            <span class="strip-label">Кач.</span>
+            <input
+              :value="activeEditableQuality"
+              type="number"
+              min="0"
+              :max="qualityInputMax"
+              class="input mono strip-quality-num"
+              :title="nonCatalystQualityTooltip"
+              @input="onQualityNumberInput"
+              @blur="onQualityNumberBlur"
+            />
+            <span class="strip-unit">%</span>
+            <span
+              v-if="qualityExceedsBaseWarning"
+              class="strip-warn-badge mono"
+              :title="qualityExceedsBaseWarning"
+            >
+              ⚠ ≤{{ selectedConcreteBaseMaxQuality }}%
+            </span>
+          </div>
+        </template>
       </div>
 
       <div class="mode-strip-right">
@@ -5556,53 +6150,6 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 Подтвердить: я исправил моды вручную
               </button>
             </div>
-            <!-- Item Class + Base + ilvl -->
-            <div class="mb-top-grid" :class="{ 'mb-top-grid--with-class': itemClasses.length > 0 }">
-              <label v-if="itemClasses.length" class="mb-field">
-                <span class="field-label" style="margin-bottom: 2px">Тип предмета</span>
-                <select
-                  :value="selectedClassId"
-                  class="select mb-select"
-                  title="Класс предмета PoE 2"
-                  @change="onManualBuilderClassChange"
-                >
-                  <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
-                    {{ formatLabel(cls.name_en, cls.name_ru, modLang) }}
-                  </option>
-                </select>
-              </label>
-              <label class="mb-field">
-                <span class="field-label" style="margin-bottom: 2px">База предмета</span>
-                <select
-                  :value="manualStartItem.base_id ?? ''"
-                  class="select mb-select"
-                  @change="onManualStartBaseChange"
-                >
-                  <option v-if="manualStartItem.base_id == null" value="" disabled>
-                    — выберите базу —
-                  </option>
-                  <option
-                    v-for="b in catalog?.bases ?? []"
-                    :key="b.id"
-                    :value="b.base_id"
-                  >
-                    {{ formatLabel(b.name_en, b.name_ru, modLang) }} (ур. {{ b.drop_level }})
-                  </option>
-                </select>
-              </label>
-              <label class="mb-field mb-field--ilvl">
-                <span class="field-label" style="margin-bottom: 2px">ilvl</span>
-                <input
-                  :value="manualStartItem.ilvl ?? ''"
-                  type="number"
-                  min="1"
-                  max="100"
-                  placeholder="—"
-                  class="input mono mb-ilvl-input"
-                  @input="onManualStartIlvlInput"
-                />
-              </label>
-            </div>
 
             <!-- Rarity pills + Astrid & Corrupted flags -->
             <div class="mb-rarity-row">
@@ -5950,6 +6497,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             :auto-ilvl="craftMode === 'scratch' && autoIlvl"
             :resolved-ilvl="solveResult?.auto_ilvl_chosen ?? null"
             :min-goal-ilvl="minGoalIlvl"
+            :quality="activeQualityForCard"
+            :catalyst-type="activeCatalystForCard"
+            :raw-quality-type="activeRawQualityTypeForCard"
             :families="catalog?.families ?? []"
             :allow-essences="allowEssences"
             :allow-alloys="allowAlloys"
@@ -5978,34 +6528,37 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
         <!-- EDITOR MODE BELOW-CARD CONTROLS -->
         <section v-if="workbenchView === 'editor'" class="panel center-config-panel">
-          <!-- Auto-Base & Auto-ilvl Toggles -->
+          <!-- Multi-Base Drawer + minGoalIlvl Diagnostic + White-Base Price -->
           <div class="auto-settings-box">
-            <div class="auto-row">
-              <label class="toggle-line" :class="{ disabled: craftMode === 'continue' }">
-                <input
-                  v-model="autoBase"
-                  type="checkbox"
-                  :disabled="craftMode === 'continue'"
-                />
-                <span>
-                  <strong>Автоподбор лучшей базы</strong>
-                  <span class="muted"> (любая подходящая)</span>
+            <!-- Collapsible Multi-Base Chips with full PoE 2 Hover Tooltip -->
+            <div
+              v-if="craftMode === 'scratch' && !autoBase && (showMultiBaseDrawer || selectedBaseKeys.length > 1)"
+              class="base-picker-drawer base-picker-drawer--standalone"
+            >
+              <div class="row-between" style="gap: 6px; margin-bottom: 5px">
+                <span class="field-label" style="margin-bottom: 0">
+                  Базы {{ activeClassNameRu }} — выбрано {{ selectedBaseKeys.length }} (наведите для свойств)
                 </span>
-              </label>
-              <button
-                v-if="craftMode === 'scratch' && autoBase"
-                type="button"
-                class="link-btn"
-                @click="autoBase = false"
-              >
-                Выбрать конкретные базы
-              </button>
-            </div>
-
-            <!-- Manual Base Chips with full PoE 2 Hover Tooltip -->
-            <div v-if="craftMode === 'scratch' && !autoBase" class="base-picker-drawer">
-              <div class="field-label" style="margin-bottom: 5px">
-                Базы {{ activeClassNameRu }} (наведите для свойств и артов)
+                <div class="row-wrap" style="gap: 8px">
+                  <button
+                    type="button"
+                    class="link-btn"
+                    @click="
+                      autoBase = true;
+                      showMultiBaseDrawer = false;
+                    "
+                  >
+                    Автоподбор
+                  </button>
+                  <button
+                    v-if="selectedBaseKeys.length === 1"
+                    type="button"
+                    class="link-btn"
+                    @click="showMultiBaseDrawer = false"
+                  >
+                    Свернуть
+                  </button>
+                </div>
               </div>
               <div class="base-chips">
                 <button
@@ -6021,50 +6574,22 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   @blur="hideBaseTooltip"
                 >
                   <GameIcon :icon-file="b.icon_file" :alt="b.name_en" :size="20" kind="wand" />
-                  <span>{{ formatLabel(b.name_en, b.name_ru, modLang) }}</span>
+                  <span>{{ formatBaseOptionLabel(b) }}</span>
                 </button>
               </div>
             </div>
 
-            <div class="auto-row" style="margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(90, 70, 44, 0.25)">
-              <label class="toggle-line" :class="{ disabled: craftMode === 'continue' }">
-                <input
-                  v-model="autoIlvl"
-                  type="checkbox"
-                  :disabled="craftMode === 'continue'"
-                />
-                <span>
-                  <strong>Авто-оптимальный ilvl</strong>
-                  <span v-if="craftMode === 'continue'" class="muted">
-                    (зафиксирован: {{ effectiveManualIlvlForHint ?? '—' }})
-                  </span>
-                </span>
-              </label>
+            <div class="auto-row">
               <span
                 class="ilvl-hint-pill mono"
                 :class="{
                   'ilvl-hint-pill--bad':
-                    minGoalIlvl === null ||
-                    (craftMode === 'scratch' && !autoIlvl && minGoalIlvl > 0 && ilvl < minGoalIlvl),
+                    minGoalIlvl === null || scratchIlvlTooLow,
                 }"
-                :style="
-                  craftMode === 'scratch' &&
-                  !autoIlvl &&
-                  minGoalIlvl !== null &&
-                  minGoalIlvl > 0 &&
-                  ilvl < minGoalIlvl
-                    ? 'cursor: pointer'
-                    : undefined
-                "
+                :style="scratchIlvlTooLow ? 'cursor: pointer' : undefined"
                 title="Оценка минимального ilvl для естественного выпадения тиров с положительным весом (эссенции и Бездна могут обходить естественный ilvl; точный оптимум считает решатель)"
                 @click="
-                  if (
-                    craftMode === 'scratch' &&
-                    !autoIlvl &&
-                    minGoalIlvl !== null &&
-                    minGoalIlvl > 0 &&
-                    ilvl < minGoalIlvl
-                  ) {
+                  if (scratchIlvlTooLow && minGoalIlvl !== null) {
                     ilvl = minGoalIlvl;
                   }
                 "
@@ -6075,30 +6600,13 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <template v-else-if="minGoalIlvl === 0">
                   Источник: <strong>Эссенция / Бездна</strong>
                 </template>
-                <template v-else-if="craftMode === 'scratch' && !autoIlvl && ilvl < minGoalIlvl">
+                <template v-else-if="scratchIlvlTooLow">
                   Нужен ilvl ≥ <strong>{{ minGoalIlvl }}</strong> (нажмите, чтобы поставить)
                 </template>
                 <template v-else>
                   Ест. дроп ilvl ≥ <strong>{{ minGoalIlvl }}</strong>
                 </template>
               </span>
-            </div>
-
-            <div v-if="craftMode === 'scratch' && !autoIlvl" class="ilvl-manual-row">
-              <label class="muted" style="font-size: 0.8rem; white-space: nowrap">
-                ilvl: <strong class="mono" style="color: var(--text-gold)">{{ ilvl }}</strong>
-              </label>
-              <input v-model.number="ilvl" type="range" min="1" max="100" style="flex: 1" />
-              <input
-                :value="ilvl"
-                class="input mono"
-                type="number"
-                min="1"
-                max="100"
-                style="width: 62px; padding: 3px 6px"
-                @input="onManualIlvlInput"
-                @blur="onManualIlvlBlur"
-              />
             </div>
 
             <!-- Editable White-Base Price Override (Scratch mode) -->
@@ -6363,7 +6871,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 </label>
                 <label
                   v-if="isJewelleryCatalystClass"
-                  title="Omen of Catalysing Exaltation + 20% Breach Catalysts для колец и амулетов."
+                  title="Предзнаменование катализованного возвышения (Omen of Catalysing Exaltation) + Катализаторы Разлома (20%, до 40%/45% на Кольцах Разлома)."
                 >
                   <input v-model="allowCatalysing" type="checkbox" /> Катализ
                 </label>
@@ -8198,12 +8706,164 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 }
 
 .strip-class-select {
-  min-width: 190px;
+  min-width: 155px;
+  max-width: 225px;
   padding: 3px 7px;
-  font-size: 0.8rem;
+  font-size: 0.79rem;
   font-weight: 600;
   color: var(--text-gold);
   border-color: var(--border-bronze);
+}
+
+.strip-base-select {
+  min-width: 145px;
+  max-width: 225px;
+  padding: 3px 7px;
+  font-size: 0.78rem;
+  color: var(--text-main);
+  border-color: #4c3b25;
+}
+
+.strip-inline-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  background: rgba(16, 13, 10, 0.75);
+  border: 1px solid #3f3120;
+  min-height: 28px;
+}
+
+.strip-ilvl-group--warn {
+  border-color: #8f2d2d;
+  background: rgba(88, 22, 22, 0.25);
+}
+
+.strip-label {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.strip-auto-pill {
+  padding: 1px 6px;
+  border: 1px solid #4c3b25;
+  background: var(--bg-input);
+  color: var(--text-muted);
+  font-size: 0.72rem;
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.strip-auto-pill:hover {
+  color: var(--text-main);
+  border-color: var(--border-gold);
+}
+
+.strip-auto-pill.active {
+  border-color: var(--border-bright);
+  background: linear-gradient(180deg, #4b371b 0%, #2b1f10 100%);
+  color: #fff2d1;
+}
+
+.strip-ilvl-range {
+  width: 78px;
+  accent-color: var(--border-bright);
+  cursor: pointer;
+}
+
+.strip-ilvl-range--muted {
+  opacity: 0.52;
+}
+
+.strip-ilvl-num {
+  width: 48px;
+  padding: 2px 4px;
+  font-size: 0.76rem;
+  text-align: center;
+}
+
+.strip-ilvl-num--muted {
+  opacity: 0.65;
+}
+
+.strip-catalyst-select {
+  min-width: 120px;
+  max-width: 168px;
+  padding: 2px 5px;
+  font-size: 0.76rem;
+  border-color: #4c3b25;
+}
+
+.strip-quality-num {
+  width: 46px;
+  padding: 2px 4px;
+  font-size: 0.76rem;
+  text-align: center;
+}
+
+.strip-unit {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.strip-mult-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 1px 5px;
+  background: rgba(136, 170, 255, 0.14);
+  border: 1px solid rgba(136, 170, 255, 0.45);
+  color: #9ec0ff;
+  white-space: nowrap;
+}
+
+.strip-warn-pill {
+  padding: 1px 5px;
+  font-size: 0.71rem;
+  border: 1px solid #8f2d2d;
+  background: var(--crimson-bg);
+  color: #f6c2c0;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.strip-warn-badge {
+  padding: 1px 5px;
+  font-size: 0.71rem;
+  border: 1px solid #9e7328;
+  background: rgba(164, 120, 38, 0.18);
+  color: #f4d28b;
+  white-space: nowrap;
+  cursor: help;
+}
+
+.strip-readonly-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 7px;
+  min-height: 28px;
+  font-size: 0.76rem;
+  background: rgba(16, 13, 10, 0.72);
+  border: 1px solid #3f3120;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.strip-readonly-pill--quality {
+  border-color: rgba(136, 170, 255, 0.4);
+  color: #9ec0ff;
+}
+
+.strip-clip-group {
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+
+.strip-manual-btn {
+  padding: 3px 7px;
+  font-size: 0.74rem;
+  white-space: nowrap;
 }
 
 .preset-controls {
@@ -8440,17 +9100,19 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   color: #f6c2c0;
 }
 
-.ilvl-manual-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 8px;
-}
-
 .base-picker-drawer {
   margin-top: 9px;
   padding-top: 8px;
   border-top: 1px dashed rgba(107, 84, 53, 0.45);
+}
+
+.base-picker-drawer--standalone {
+  margin-top: 0;
+  margin-bottom: 8px;
+  padding-top: 0;
+  padding-bottom: 8px;
+  border-top: none;
+  border-bottom: 1px dashed rgba(107, 84, 53, 0.45);
 }
 
 .field-block {
@@ -9084,35 +9746,6 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   border-color: var(--border-bright);
   background: linear-gradient(180deg, rgba(184, 148, 86, 0.34), rgba(112, 84, 38, 0.3));
   color: #fff2d1;
-}
-
-.mb-top-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 74px;
-  gap: 7px;
-  align-items: end;
-}
-
-.mb-top-grid--with-class {
-  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr) 68px;
-}
-
-.mb-field {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.mb-select {
-  width: 100%;
-  padding: 4px 6px;
-  font-size: 0.78rem;
-}
-
-.mb-ilvl-input {
-  width: 100%;
-  padding: 4px 6px;
-  font-size: 0.78rem;
 }
 
 .mb-rarity-row {

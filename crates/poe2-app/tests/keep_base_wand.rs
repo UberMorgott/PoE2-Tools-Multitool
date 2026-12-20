@@ -408,6 +408,8 @@ fn keep_base_focus_4_plus_1_uses_continue_current_without_restarts()
         astrid_socketed: false,
         has_open_augment_socket: false,
         can_add_augment_socket: false,
+        quality: 0,
+        catalyst_type: None,
         lock_seed: None,
     });
     request.rule_profile = RuleProfile::Patch10;

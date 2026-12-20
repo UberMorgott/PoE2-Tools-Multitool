@@ -25,8 +25,9 @@ import {
   findEntryOfferById,
   isMarketPurchaseStep,
   isWhiteBasePlanStep,
-  startAffixRollBounds,
+  normalizeQuality,
 } from '../sessionPersistence';
+import { getEffectiveAffixRollBounds, isCatalystKind } from '../types';
 import type {
   AffixSlot,
   BoneTier,
@@ -422,11 +423,22 @@ function cloneItem(item: CurrentItemInput | null): CurrentItemInput | null {
   };
 }
 
-function makeFreshWhiteBase(): CurrentItemInput {
+function makeFreshWhiteBase(includeStartingQuality = false): CurrentItemInput {
+  const quality = includeStartingQuality
+    ? normalizeQuality(sessionSolveRequest.value.starting_quality)
+    : 0;
+  const catalystType =
+    includeStartingQuality &&
+    quality > 0 &&
+    isCatalystKind(sessionSolveRequest.value.starting_catalyst)
+      ? sessionSolveRequest.value.starting_catalyst
+      : null;
   return {
     rarity: 'Normal',
     base_id: sessionSolveResponse.value.best_base_id,
     ilvl: sessionSolveResponse.value.auto_ilvl_chosen ?? sessionSolveRequest.value.ilvl,
+    quality,
+    catalyst_type: catalystType,
     affixes: [],
     corrupted: false,
     mirrored: false,
@@ -449,6 +461,8 @@ function makeItemFromOffer(offer: CustomEntryOfferInput): CurrentItemInput {
     rarity: offer.rarity,
     base_id: matchedBase?.base_id ?? sessionSolveResponse.value.best_base_id,
     ilvl: offer.ilvl ?? sessionSolveResponse.value.auto_ilvl_chosen ?? sessionSolveRequest.value.ilvl,
+    quality: 0,
+    catalyst_type: null,
     affixes: offer.affixes.map((a) => ({ ...a })),
     corrupted: false,
     mirrored: false,
@@ -1250,7 +1264,7 @@ function initSession(emitChange = false): void {
 
     // Priority 3: Built-in white_base starts directly in crafting phase with clean white base in hand.
     phase.value = 'crafting';
-    setLiveItemAndBump(makeFreshWhiteBase());
+    setLiveItemAndBump(makeFreshWhiteBase(true));
     if (emitChange) emitProgressChanged(false);
     if (masterStrategy.value) void fetchStep();
   } finally {
@@ -1393,8 +1407,20 @@ function applyOutcome(outcome: CopilotOutcomeOption): void {
   }
 
   if (outcome.next_item) {
+    const actionId = stepResp.value.action_id ?? '';
+    const innerActionId = actionId.startsWith('lock_accept_')
+      ? actionId.slice('lock_accept_'.length)
+      : actionId;
+    const consumesQuality =
+      innerActionId.startsWith('catalysing_') ||
+      innerActionId.startsWith('buy_') ||
+      innerActionId === 'restart' ||
+      innerActionId === 'new_white_base';
+    const nextItem = consumesQuality
+      ? { ...outcome.next_item, quality: 0, catalyst_type: null }
+      : outcome.next_item;
     phase.value = 'crafting';
-    setLiveItemAndBump(outcome.next_item);
+    setLiveItemAndBump(nextItem);
     emitProgressChanged(false);
     void fetchStep();
   }
@@ -1626,7 +1652,7 @@ function addManualAffixToLiveItem(): void {
   if (rawRoll !== '') {
     const t = tierFor(fam.mod_group, clampedTier);
     const bounds = t
-      ? startAffixRollBounds(t, Boolean(liveItem.value.corrupted), manualModProv.value)
+      ? getEffectiveAffixRollBounds(t, fam, liveItem.value, manualModProv.value)
       : null;
     const parsed = parseDisplayRollToRaw(rawRoll, t, fam.primary_stat_id, bounds);
     if (!parsed.ok) {
@@ -1799,7 +1825,7 @@ watch(
         return;
       }
       phase.value = 'crafting';
-      setLiveItemAndBump(makeFreshWhiteBase());
+      setLiveItemAndBump(makeFreshWhiteBase(true));
       emitProgressChanged(false);
       void fetchStep();
       return;

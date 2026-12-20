@@ -8,7 +8,9 @@ import {
   getPrimaryStatTransform,
   matchesModQuery,
 } from '../modSearch';
+import { getCatalystOption } from '../types';
 import type {
+  CatalystKind,
   ClipboardMatchResponse,
   CurrentAffixInput,
   CurrentItemInput,
@@ -37,6 +39,9 @@ const props = defineProps<{
   autoIlvl?: boolean;
   resolvedIlvl?: number | null;
   minGoalIlvl?: number | null;
+  quality?: number;
+  catalystType?: CatalystKind | null;
+  rawQualityType?: string | null;
   families: WandModFamilyDto[];
   allowEssences?: boolean;
   allowAlloys?: boolean;
@@ -170,6 +175,26 @@ const displayIlvlLabel = computed(() => {
     return `Авто (≥ ${props.minGoalIlvl ?? 1})`;
   }
   return String(props.ilvl);
+});
+
+const effectiveQuality = computed(() => {
+  const raw = props.quality;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0;
+});
+
+const qualityLinePrefix = computed(() => {
+  if (props.catalystType) {
+    const opt = getCatalystOption(props.catalystType);
+    if (opt) {
+      const label = props.modLang === 'en' ? opt.clipboardEn : opt.clipboardRu;
+      return `Качество (${label})`;
+    }
+  }
+  const rawType = props.rawQualityType?.trim();
+  if (rawType) {
+    return `Качество (${rawType})`;
+  }
+  return 'Качество';
 });
 
 function familyOf(group: number): WandModFamilyDto | undefined {
@@ -337,7 +362,14 @@ function kOptionsFor(len: number): number[] {
         </div>
         <div class="tooltip-meta">
           <div>Класс: <strong>{{ classNameRu || 'Жезлы' }}</strong></div>
-          <div>ilvl: <strong class="mono">{{ displayIlvlLabel }}</strong></div>
+          <div
+            v-if="effectiveQuality > 0"
+            class="tooltip-quality-line"
+            :class="{ 'tooltip-quality-line--catalyst': Boolean(catalystType || rawQualityType) }"
+          >
+            {{ qualityLinePrefix }}: <strong class="mono tooltip-quality-val">+{{ effectiveQuality }}%</strong>
+          </div>
+          <div>Уровень предмета: <strong class="mono">{{ displayIlvlLabel }}</strong></div>
           <div v-if="mode === 'continue' && activeStartItem">
             Сейчас:
             <strong class="mono">{{ baseSlotCounts.prefixes }}/3 П</strong> ·
@@ -812,6 +844,18 @@ function kOptionsFor(len: number): number[] {
 
 .tooltip-meta strong {
   color: var(--text-main);
+}
+
+.tooltip-quality-line {
+  color: #8fb4ff;
+}
+
+.tooltip-quality-line--catalyst {
+  color: #d7b874;
+}
+
+.tooltip-meta .tooltip-quality-val {
+  color: #88aaff;
 }
 
 .slot-cap {

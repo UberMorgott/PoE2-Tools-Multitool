@@ -67,6 +67,124 @@ pub fn sanctify_min_roll(val: i32) -> i32 {
     lo.min(hi)
 }
 
+/// Scales an underlying base roll by Breach Catalyst quality (`quality > 0`).
+#[must_use]
+pub fn scale_catalysed_roll(base: f64, quality: u8) -> f64 {
+    if quality == 0 {
+        return base;
+    }
+    base * (1.0 + f64::from(quality) / 100.0)
+}
+
+/// Unscales a catalysed display roll back to the true underlying base roll, rounded to the
+/// nearest integer and clamped into `[min(base_lo, base_hi), max(base_lo, base_hi)]`.
+#[must_use]
+pub fn unscale_catalysed_roll(displayed: f64, quality: u8, base_lo: f64, base_hi: f64) -> f64 {
+    if quality == 0 {
+        return displayed;
+    }
+    let lo = base_lo.min(base_hi);
+    let hi = base_lo.max(base_hi);
+    let scale = 1.0 + f64::from(quality) / 100.0;
+    (displayed / scale).round().clamp(lo, hi)
+}
+
+/// Scales raw stat bounds `[lo, hi]` by `(1.0 + quality / 100.0)` using round-to-nearest with
+/// `±1` truncation/rounding tolerance (handling both positive and negative ranges).
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn scale_bounds_for_catalyst(lo: i32, hi: i32, quality: u8) -> (i32, i32) {
+    let raw_lo = lo.min(hi);
+    let raw_hi = lo.max(hi);
+    if quality == 0 {
+        return (raw_lo, raw_hi);
+    }
+    let a = scale_catalysed_roll(f64::from(raw_lo), quality).round() as i32;
+    let b = scale_catalysed_roll(f64::from(raw_hi), quality).round() as i32;
+    (a.min(b).saturating_sub(1), a.max(b).saturating_add(1))
+}
+
+/// Computes the unified display roll bounds `[lo, hi]` shared by both `catalog_bridge` and
+/// `simulator` validation (Sanctification `0.78..=1.22` rounded first, then Catalyst quality
+/// scaling with consistent rounding and `±1` tolerance).
+#[must_use]
+pub(crate) fn effective_roll_bounds(
+    raw_lo: i32,
+    raw_hi: i32,
+    corrupted_non_fractured: bool,
+    catalyst_quality: Option<u8>,
+) -> (i32, i32) {
+    let base_lo = raw_lo.min(raw_hi);
+    let base_hi = raw_lo.max(raw_hi);
+    let (mut lo, mut hi) = if corrupted_non_fractured {
+        (
+            base_lo.min(sanctify_min_roll(base_lo)),
+            base_hi.max(sanctify_max_roll(base_hi)),
+        )
+    } else {
+        (base_lo, base_hi)
+    };
+    if let Some(q) = catalyst_quality
+        && q > 0
+    {
+        let (slo, shi) = scale_bounds_for_catalyst(lo, hi, q);
+        lo = lo.min(slo);
+        hi = hi.max(shi);
+    }
+    (lo, hi)
+}
+
+/// Unscales an affix's displayed integer roll back to its underlying base roll when an active
+/// Breach Catalyst matches `tag_mask`. Returns `rolled` unchanged when `quality == 0`, no
+/// catalyst is present, or `tag_mask` does not match `catalyst.tag_bit()`.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn unscale_affix_roll_for_item(
+    rolled: i32,
+    tag_mask: u64,
+    corrupted_non_fractured: bool,
+    catalyst_type: Option<CatalystKind>,
+    quality: u8,
+    raw_bounds: Option<(i32, i32)>,
+) -> i32 {
+    let Some(cat) = catalyst_type else {
+        return rolled;
+    };
+    if quality == 0 || (tag_mask & cat.tag_bit()) == 0 {
+        return rolled;
+    }
+    let (base_lo, base_hi) = if let Some((rlo, rhi)) = raw_bounds {
+        let lo = rlo.min(rhi);
+        let hi = rlo.max(rhi);
+        if corrupted_non_fractured {
+            (lo.min(sanctify_min_roll(lo)), hi.max(sanctify_max_roll(hi)))
+        } else {
+            (lo, hi)
+        }
+    } else {
+        (i32::MIN, i32::MAX)
+    };
+    unscale_catalysed_roll(
+        f64::from(rolled),
+        quality,
+        f64::from(base_lo),
+        f64::from(base_hi),
+    ) as i32
+}
+
+/// Strips a trailing catalyst quality suffix (`_q<digits>`, e.g. `_q40`) from an action ID.
+#[must_use]
+pub(crate) fn strip_catalyst_quality_suffix(action_id: &str) -> &str {
+    if let Some((prefix, digits)) = action_id.rsplit_once("_q")
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        prefix
+    } else {
+        action_id
+    }
+}
+
 /// Realistic ilvl-tiered Exalted white-base defaults (calibrated at 120 Ex/Div baseline)
 /// when the user did not supply a custom price.
 #[must_use]
@@ -373,6 +491,12 @@ pub fn item_class_supports_astrid(class_id: &str) -> bool {
     item_class_max_augment_sockets(class_id) > 0
 }
 
+/// Whether `class_id` supports item Quality (`Belt` and `Quiver` cannot have Quality in `PoE` 2).
+#[must_use]
+pub fn item_class_supports_quality(class_id: &str) -> bool {
+    !matches!(class_id, "Belt" | "Quiver")
+}
+
 /// Whether `class_id` supports Breach Catalyst + `Omen of Catalysing Exaltation` (Rings & Amulets).
 #[must_use]
 pub fn item_class_supports_catalysing(class_id: &str) -> bool {
@@ -587,6 +711,10 @@ pub struct ItemClassSummaryDto {
     pub trade_category: String,
 }
 
+const fn default_base_max_quality() -> u8 {
+    20
+}
+
 /// Serialized Wand base item for UI selection and tooltip display.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WandBaseDto {
@@ -605,6 +733,8 @@ pub struct WandBaseDto {
     pub restrictions_en: Vec<String>,
     #[serde(default)]
     pub restrictions_ru: Vec<String>,
+    #[serde(default = "default_base_max_quality")]
+    pub max_quality: u8,
 }
 
 /// Serialized single tier of a Wand mod series with resolved weight provenance.
@@ -872,6 +1002,10 @@ pub struct CurrentItemInput {
     pub has_open_augment_socket: bool,
     #[serde(default = "default_true")]
     pub can_add_augment_socket: bool,
+    #[serde(default)]
+    pub quality: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalyst_type: Option<CatalystKind>,
     /// Optional deterministic Hinekora's Lock preview seed (manual simulator only; cleared on
     /// accept, reject, or any subsequent currency application).
     #[serde(
@@ -940,6 +1074,12 @@ pub struct SolveRequest {
     /// Allow `Omen of Catalysing Exaltation` + Breach Catalysts on Rings & Amulets (default `true`).
     #[serde(default = "default_true")]
     pub allow_catalysing: bool,
+    /// Optional starting item Quality (`0..=255`) in Scratch mode (e.g. pre-catalyzed Ring/Amulet).
+    #[serde(default)]
+    pub starting_quality: u8,
+    /// Optional starting Breach Catalyst type in Scratch mode (Rings & Amulets only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_catalyst: Option<CatalystKind>,
     /// Opt-in legacy Omens (`Omen of Greater Annulment`, `Omen of Sinistral/Dextral Alchemy`).
     #[serde(default)]
     pub allow_legacy_omens: bool,
@@ -2452,6 +2592,13 @@ pub fn build_item_catalog_dto(
                 (b.implicit_mods_en.clone(), ru_list)
             };
             let (restrictions_en, restrictions_ru) = wand_tag_restriction_labels(&b.tags);
+            let max_quality = if item_class_supports_quality(spec.id) {
+                20u8.saturating_add(poe2_core::parse_max_quality_bonus_from_implicit_mods(
+                    &implicit_mods_en,
+                ))
+            } else {
+                0
+            };
             WandBaseDto {
                 id: b.id.clone(),
                 base_id: (idx + 1) as u16,
@@ -2464,6 +2611,7 @@ pub fn build_item_catalog_dto(
                 implicit_mods_ru,
                 restrictions_en,
                 restrictions_ru,
+                max_quality,
             }
         })
         .collect();
@@ -3216,9 +3364,10 @@ fn regal_orb_slug(suffix: &str) -> &'static str {
 }
 
 fn exalt_orb_slug(suffix: &str) -> &'static str {
-    if suffix.ends_with("perfect_exalt") {
+    let clean = strip_catalyst_quality_suffix(suffix);
+    if clean.ends_with("perfect_exalt") {
         "perfect-exalted-orb"
-    } else if suffix.ends_with("greater_exalt") {
+    } else if clean.ends_with("greater_exalt") {
         "greater-exalted-orb"
     } else {
         "exalted-orb"
@@ -3499,7 +3648,7 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
         }
         id if id.starts_with("catalysing_") => {
             push_slug_icon(&mut out, currency_icons, "omen-of-catalysing-exaltation");
-            let mut rest = &id["catalysing_".len()..];
+            let mut rest = strip_catalyst_quality_suffix(&id["catalysing_".len()..]);
             if let Some(after) = rest
                 .strip_prefix("greater_exaltation_")
                 .or_else(|| rest.strip_prefix("greater_"))
@@ -4023,12 +4172,44 @@ pub fn resolve_target_bases(req: &SolveRequest, dto: &WandCatalogDto) -> Vec<u16
     };
     ids.sort_unstable();
     ids.dedup();
+    if req.starting_quality > 0 && item_class_supports_quality(&dto.item_class_id) {
+        let compat: Vec<u16> = ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                dto.bases
+                    .iter()
+                    .find(|b| b.base_id == *id)
+                    .is_some_and(|b| b.max_quality >= req.starting_quality)
+            })
+            .collect();
+        if !compat.is_empty() {
+            ids = compat;
+        }
+    }
     ids.truncate(4);
     if ids.is_empty() {
-        let fallback = dto
-            .bases
-            .iter()
-            .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+        let fallback =
+            if req.starting_quality > 0 && item_class_supports_quality(&dto.item_class_id) {
+                dto.bases
+                    .iter()
+                    .find(|b| {
+                        b.max_quality >= req.starting_quality
+                            && !b.tags.iter().any(|t| t.starts_with("no_"))
+                    })
+                    .or_else(|| {
+                        dto.bases
+                            .iter()
+                            .find(|b| b.max_quality >= req.starting_quality)
+                    })
+            } else {
+                None
+            }
+            .or_else(|| {
+                dto.bases
+                    .iter()
+                    .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+            })
             .or_else(|| dto.bases.first())
             .map_or(1, |b| b.base_id);
         ids.push(fallback);
@@ -4199,6 +4380,15 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
             split_families.insert(fam.mod_group);
         }
 
+        let max_quality_bonus = fam
+            .tiers
+            .iter()
+            .flat_map(|t| t.stats.iter())
+            .filter(|s| s.stat_id == "local_maximum_quality_+")
+            .map(|s| s.max.max(s.min).clamp(0, i32::from(u8::MAX)) as u8)
+            .max()
+            .unwrap_or(0);
+
         solver_families.push(ModFamilySpec {
             mod_group: fam.mod_group,
             exclusion_groups: fam.exclusion_groups.clone(),
@@ -4206,6 +4396,7 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
             name_ru: fam.label_ru.clone(),
             slot: fam.slot,
             tag_mask: infer_stat_tag_mask(fam),
+            max_quality_bonus,
             tiers,
         });
     }
@@ -4275,6 +4466,7 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
                     target_roll_class: None,
                     price,
                     is_abyss_mark: true,
+                    max_quality_bonus: 0,
                 });
             }
             continue;
@@ -4282,14 +4474,23 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
 
         let is_multi_outcome = candidate_mod_ids.len() > 1;
         let mut valid_targets: Vec<(u16, u8)> = Vec::new();
+        let mut ess_max_quality_bonus = 0u8;
         for mid in candidate_mod_ids {
             let Some(&(target_group, target_tier)) = mod_id_to_group_tier.get(mid) else {
                 continue;
             };
-            if let Some(&raw_mod) = mod_by_id.get(mid)
-                && is_essence_mod_banned_on_base(raw_mod, selected_base_tags, is_multi_outcome)
-            {
-                continue;
+            if let Some(&raw_mod) = mod_by_id.get(mid) {
+                if is_essence_mod_banned_on_base(raw_mod, selected_base_tags, is_multi_outcome) {
+                    continue;
+                }
+                let bonus = raw_mod
+                    .stats
+                    .iter()
+                    .filter(|s| s.stat_id == "local_maximum_quality_+")
+                    .map(|s| s.max.max(s.min).clamp(0, i32::from(u8::MAX)) as u8)
+                    .max()
+                    .unwrap_or(0);
+                ess_max_quality_bonus = ess_max_quality_bonus.max(bonus);
             }
             if !valid_targets.contains(&(target_group, target_tier)) {
                 valid_targets.push((target_group, target_tier));
@@ -4322,6 +4523,7 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
             target_roll_class: None,
             price,
             is_abyss_mark: false,
+            max_quality_bonus: ess_max_quality_bonus,
         });
     }
 
@@ -4360,6 +4562,7 @@ pub(crate) fn build_base_families_and_essences<S: std::hash::BuildHasher>(
                     target_roll_class: None,
                     price,
                     is_abyss_mark: true,
+                    max_quality_bonus: 0,
                 });
             }
         }
@@ -5108,6 +5311,27 @@ pub fn build_solve_inputs_for_base_at_ilvl(
     let effective_allow_sanctification =
         req.allow_sanctification || any_goal_requires_sanctification;
 
+    let base_max_quality = selected_base_dto
+        .map(|b| b.max_quality)
+        .filter(|&q| q > 0)
+        .unwrap_or(20);
+    let (raw_start_quality, raw_start_catalyst) = if let Some(ref cur) = req.current_item {
+        (cur.quality, cur.catalyst_type)
+    } else {
+        (req.starting_quality, req.starting_catalyst)
+    };
+    let starting_quality = if item_class_supports_quality(class_spec.id) {
+        raw_start_quality
+    } else {
+        0
+    };
+    let starting_catalyst = if item_class_supports_catalysing(class_spec.id) && starting_quality > 0
+    {
+        raw_start_catalyst
+    } else {
+        None
+    };
+
     let pool = CraftPool {
         item_ilvl: effective_ilvl,
         base_id: selected_base_id,
@@ -5138,6 +5362,9 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         keep_base: req.keep_base,
         allow_catalysing: req.allow_catalysing && item_class_supports_catalysing(class_spec.id),
         catalyst_weight_mult: 5.0,
+        base_max_quality,
+        starting_quality,
+        starting_catalyst,
         allow_legacy_omens: req.allow_legacy_omens,
         allow_lich_omens: item_class_supports_lich_omens(class_spec.id),
     };
@@ -5426,15 +5653,44 @@ fn validate_single_mod_req_on_base<S: std::hash::BuildHasher>(
     let max_t = r.max_tier.max(min_t);
 
     // Already satisfied on `current_item` -> allowed even if base wouldn't roll it anew.
-    // Match `encode_current_item` semantics: require explicit `rolled_value >= min_v` (never
-    // trust client-supplied `roll_class` when `rolled_value` is `None`).
+    // Match `encode_current_item` semantics: require explicit unscaled base `rolled_value >= min_v`
+    // (never trust client-supplied `roll_class` when `rolled_value` is `None`, and never treat a
+    // catalysed display roll as satisfying a base roll bound).
+    let fam_tag_mask = solver_families
+        .iter()
+        .find(|f| f.mod_group == r.mod_group)
+        .map_or_else(|| infer_stat_tag_mask(fam), |f| f.tag_mask);
     let already_on_item = req.current_item.as_ref().is_some_and(|cur| {
         cur.affixes.iter().any(|a| {
             a.mod_group == r.mod_group
                 && a.tier >= min_t
                 && a.tier <= max_t
-                && r.min_roll_value
-                    .is_none_or(|min_v| a.rolled_value.is_some_and(|v| v >= min_v))
+                && r.min_roll_value.is_none_or(|min_v| {
+                    a.rolled_value.is_some_and(|v| {
+                        let raw_bounds = fam
+                            .tiers
+                            .iter()
+                            .find(|t| t.tier == a.tier)
+                            .and_then(|t| t.stats.first())
+                            .map(|s| (s.min.min(s.max), s.min.max(s.max)));
+                        let eff_fractured = a.provenance == Provenance::Fractured
+                            || (req.rule_profile == RuleProfile::Patch10
+                                && fam
+                                    .tiers
+                                    .iter()
+                                    .find(|t| t.tier == a.tier)
+                                    .is_some_and(WandModTierDto::is_breach));
+                        let base_v = unscale_affix_roll_for_item(
+                            v,
+                            fam_tag_mask,
+                            cur.corrupted && !eff_fractured,
+                            cur.catalyst_type,
+                            cur.quality,
+                            raw_bounds,
+                        );
+                        base_v >= min_v
+                    })
+                })
         })
     });
     if already_on_item {
@@ -6582,8 +6838,11 @@ fn fnv1a_step(mut hash: u64, bytes: &[u8]) -> u64 {
 fn compute_base_archetype_signature(
     solver_families: &[ModFamilySpec],
     essences: &[EssenceSpec],
+    base_max_quality: u8,
 ) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv1a_step(h, b"|MAXQ|");
+    h = fnv1a_step(h, &[base_max_quality]);
     for fam in solver_families {
         let any_active = fam
             .tiers
@@ -6593,6 +6852,7 @@ fn compute_base_archetype_signature(
             continue;
         }
         h = fnv1a_step(h, &fam.mod_group.to_le_bytes());
+        h = fnv1a_step(h, &[fam.max_quality_bonus]);
         for t in &fam.tiers {
             if t.weight <= 0.0 && t.desecration_weight <= 0.0 {
                 continue;
@@ -6606,7 +6866,7 @@ fn compute_base_archetype_signature(
     for e in essences {
         h = fnv1a_step(h, e.id.as_bytes());
         h = fnv1a_step(h, &e.target_mod_group.to_le_bytes());
-        h = fnv1a_step(h, &[e.target_tier]);
+        h = fnv1a_step(h, &[e.target_tier, e.max_quality_bonus]);
         for &(mg, tier) in &e.alt_targets {
             h = fnv1a_step(h, &mg.to_le_bytes());
             h = fnv1a_step(h, &[tier]);
@@ -6906,7 +7166,7 @@ pub fn select_optimal_base_and_ilvl_with_progress(
     // 2. Explicit `allowed_base_keys` or `allowed_base_ids` -> restrict to those bases.
     // 3. Empty selection + `auto_base == true` -> evaluate ALL craftable bases of this class!
     // 4. Empty selection + `auto_base == false` -> fallback to first unrestricted base.
-    let candidate_bases: Vec<&WandBaseDto> = if let Some(ref cur) = req.current_item
+    let mut candidate_bases: Vec<&WandBaseDto> = if let Some(ref cur) = req.current_item
         && let Some(bid) = cur.base_id
         && let Some(b) = dto.bases.iter().find(|b| b.base_id == bid)
     {
@@ -6937,13 +7197,43 @@ pub fn select_optimal_base_and_ilvl_with_progress(
     } else if req.auto_base {
         dto.bases.iter().collect()
     } else {
-        dto.bases
-            .iter()
-            .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+        let compat_unrestricted =
+            if req.starting_quality > 0 && item_class_supports_quality(class_spec.id) {
+                dto.bases
+                    .iter()
+                    .find(|b| {
+                        b.max_quality >= req.starting_quality
+                            && !b.tags.iter().any(|t| t.starts_with("no_"))
+                    })
+                    .or_else(|| {
+                        dto.bases
+                            .iter()
+                            .find(|b| b.max_quality >= req.starting_quality)
+                    })
+            } else {
+                None
+            };
+        compat_unrestricted
+            .or_else(|| {
+                dto.bases
+                    .iter()
+                    .find(|b| !b.tags.iter().any(|t| t.starts_with("no_")))
+            })
             .or_else(|| dto.bases.first())
             .into_iter()
             .collect()
     };
+
+    if !has_current_item && req.starting_quality > 0 && item_class_supports_quality(class_spec.id) {
+        let compatible: Vec<&WandBaseDto> = candidate_bases
+            .iter()
+            .copied()
+            .filter(|b| b.max_quality >= req.starting_quality)
+            .collect();
+        if !compatible.is_empty() {
+            candidate_bases = compatible;
+        }
+    }
 
     if candidate_bases.is_empty() {
         return Err(AppError::BadRequest(format!(
@@ -6972,7 +7262,7 @@ pub fn select_optimal_base_and_ilvl_with_progress(
         } = build_base_families_and_essences(
             req, class_spec, &b.tags, catalog, weights, prices, dto, &mod_by_id,
         );
-        let mut sig = compute_base_archetype_signature(&fams, &ess);
+        let mut sig = compute_base_archetype_signature(&fams, &ess, b.max_quality);
         // Preserve distinct bases referenced by named `req.entry_offers` so cheaper offers are never dropped.
         for offer in &req.entry_offers {
             if let Some(ref bn) = offer.base_name
@@ -7644,6 +7934,7 @@ fn match_hybrid_mod_pair<'a>(
         ModHeaderHint::default(),
         false,
         strict_tiers,
+        None,
     ) {
         LineMatch::Matched(fam, tier, vals) => Some((fam, tier, vals.first().copied())),
         LineMatch::Unmatched | LineMatch::Ambiguous(_) => None,
@@ -7765,13 +8056,12 @@ fn hybrid_tier_matches_filter(
         return false;
     }
     match origin {
-        ModOriginFilter::Any => true,
+        ModOriginFilter::Any | ModOriginFilter::FracturedNatural => true,
         ModOriginFilter::Crafted => tier.is_essence_only,
         ModOriginFilter::Desecrated => {
             !tier.is_essence_only && (tier.is_desecrated || tier.can_desecrate)
         }
         ModOriginFilter::Natural => !tier.is_essence_only && !tier.is_desecrated,
-        ModOriginFilter::FracturedNatural => !tier.is_essence_only,
     }
 }
 
@@ -7881,10 +8171,13 @@ fn resolve_mod_candidates<'a>(
                     .cloned()
                     .collect();
                 if desec.is_empty() {
-                    return origin_mismatch_warning(&raw_candidates, false)
-                        .map_or(LineMatch::Unmatched, LineMatch::Ambiguous);
+                    raw_candidates
+                        .into_iter()
+                        .filter(|(_, t, _)| t.is_essence_only)
+                        .collect()
+                } else {
+                    desec
                 }
-                desec
             } else {
                 natural
             }
@@ -7959,6 +8252,15 @@ fn resolve_mod_candidates<'a>(
     }
 }
 
+/// Returns `Some(quality)` iff a Breach Catalyst is active (`quality > 0`) and `fam` carries its tag bit.
+fn family_catalyst_quality(
+    fam: &WandModFamilyDto,
+    catalyst: Option<(CatalystKind, u8)>,
+) -> Option<u8> {
+    let (cat, q) = catalyst?;
+    (q > 0 && (infer_stat_tag_mask(fam) & cat.tag_bit()) != 0).then_some(q)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn match_hybrid_mod_pair_filtered<'a>(
     line_a: &str,
@@ -7970,6 +8272,7 @@ fn match_hybrid_mod_pair_filtered<'a>(
     header: ModHeaderHint<'_>,
     enforce_ilvl: bool,
     strict_tiers: bool,
+    catalyst: Option<(CatalystKind, u8)>,
 ) -> LineMatch<'a> {
     let hints_a = infer_stat_ids_from_mod_line(line_a);
     let hints_b = infer_stat_ids_from_mod_line(line_b);
@@ -7983,6 +8286,7 @@ fn match_hybrid_mod_pair_filtered<'a>(
 
     let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Vec<i32>)> = Vec::new();
     for fam in &dto.families {
+        let cat_q = family_catalyst_quality(fam, catalyst);
         for tier in &fam.tiers {
             if tier.stats.len() != 2 || !family_and_tier_match_base(fam, tier, base_id) {
                 continue;
@@ -7996,8 +8300,16 @@ fn match_hybrid_mod_pair_filtered<'a>(
             let s0 = &tier.stats[0];
             let s1 = &tier.stats[1];
             let fits = |hints: &[&str], val: Option<i32>, st: &ModStatBound| -> bool {
-                hints.contains(&st.stat_id.as_str())
-                    && val.is_none_or(|v| v >= st.min && v <= st.max)
+                if !hints.contains(&st.stat_id.as_str()) {
+                    return false;
+                }
+                let raw_lo = st.min.min(st.max);
+                let raw_hi = st.min.max(st.max);
+                let (lo, hi) = match cat_q {
+                    Some(q) => scale_bounds_for_catalyst(raw_lo, raw_hi, q),
+                    None => (raw_lo, raw_hi),
+                };
+                val.is_none_or(|v| v >= lo && v <= hi)
             };
             if fits(hints_a, val_a, s0) && fits(hints_b, val_b, s1) {
                 let mut vals = Vec::new();
@@ -8205,6 +8517,7 @@ fn displayed_to_raw_stat(
     displayed: f64,
     tr: &StatDisplayTransform,
     st: &ModStatBound,
+    catalyst_quality: Option<u8>,
 ) -> Option<i32> {
     let mut v = displayed - f64::from(tr.offset);
     if tr.negated {
@@ -8228,8 +8541,12 @@ fn displayed_to_raw_stat(
     }
     #[allow(clippy::cast_possible_truncation)]
     let raw = raw_f.round() as i32;
-    let lo = st.min.min(st.max);
-    let hi = st.min.max(st.max);
+    let raw_lo = st.min.min(st.max);
+    let raw_hi = st.min.max(st.max);
+    let (lo, hi) = match catalyst_quality {
+        Some(q) if q > 0 => scale_bounds_for_catalyst(raw_lo, raw_hi, q),
+        _ => (raw_lo, raw_hi),
+    };
     let tol = if tr.scale_den > 100 {
         tr.scale_den / 200
     } else {
@@ -8269,6 +8586,7 @@ fn match_tier_against_csd_single(
     norm_line: &str,
     tier: &WandModTierDto,
     desc: &ModDisplayInfo,
+    catalyst_quality: Option<u8>,
 ) -> Option<Vec<i32>> {
     if desc.is_fallback || desc.template_en.contains(" / ") || desc.template_ru.contains(" / ") {
         return None;
@@ -8286,7 +8604,7 @@ fn match_tier_against_csd_single(
     }
     let mut raw_vals = Vec::with_capacity(captures.len());
     for (val, (st, tr)) in captures.into_iter().zip(visible.iter()) {
-        raw_vals.push(displayed_to_raw_stat(val, tr, st)?);
+        raw_vals.push(displayed_to_raw_stat(val, tr, st, catalyst_quality)?);
     }
     Some(raw_vals)
 }
@@ -8300,6 +8618,7 @@ fn match_single_mod_line_by_header_name<'a>(
     item_level: Option<u8>,
     header: ModHeaderHint<'_>,
     strict_tiers: bool,
+    catalyst: Option<(CatalystKind, u8)>,
 ) -> LineMatch<'a> {
     let Some(want_name) = header.name else {
         return LineMatch::Unmatched;
@@ -8311,6 +8630,15 @@ fn match_single_mod_line_by_header_name<'a>(
         if header.slot.is_some_and(|want| fam.slot != want) {
             continue;
         }
+        let cat_q = family_catalyst_quality(fam, catalyst);
+        let bounds_for = |st: &ModStatBound| -> (i32, i32) {
+            let raw_lo = st.min.min(st.max);
+            let raw_hi = st.min.max(st.max);
+            match cat_q {
+                Some(q) => scale_bounds_for_catalyst(raw_lo, raw_hi, q),
+                None => (raw_lo, raw_hi),
+            }
+        };
         for tier in &fam.tiers {
             if !family_and_tier_match_base(fam, tier, base_id)
                 || !tier_matches_header_name(tier, want_name)
@@ -8319,18 +8647,15 @@ fn match_single_mod_line_by_header_name<'a>(
                 continue;
             }
             if tier.stats.len() == 1 {
-                let st = &tier.stats[0];
-                let lo = st.min.min(st.max);
-                let hi = st.min.max(st.max);
+                let (lo, hi) = bounds_for(&tier.stats[0]);
                 if nums.first().is_none_or(|&v| v >= lo && v <= hi) {
                     candidates.push((fam, tier, nums.clone()));
                 }
             } else if nums.len() == tier.stats.len()
-                && tier
-                    .stats
-                    .iter()
-                    .zip(nums.iter())
-                    .all(|(st, &v)| v >= st.min.min(st.max) && v <= st.min.max(st.max))
+                && tier.stats.iter().zip(nums.iter()).all(|(st, &v)| {
+                    let (lo, hi) = bounds_for(st);
+                    v >= lo && v <= hi
+                })
             {
                 candidates.push((fam, tier, nums.clone()));
             }
@@ -8349,6 +8674,7 @@ fn match_single_mod_line_with_csd<'a>(
     item_level: Option<u8>,
     header: ModHeaderHint<'_>,
     strict_tiers: bool,
+    catalyst: Option<(CatalystKind, u8)>,
 ) -> LineMatch<'a> {
     if let Some(descs) = mod_descriptions
         && !descs.is_empty()
@@ -8356,12 +8682,14 @@ fn match_single_mod_line_with_csd<'a>(
         let norm_line = normalize_clipboard_line_for_match(line);
         let mut csd_candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Vec<i32>)> = Vec::new();
         for fam in &dto.families {
+            let cat_q = family_catalyst_quality(fam, catalyst);
             for tier in &fam.tiers {
                 if !family_and_tier_match_base(fam, tier, base_id) {
                     continue;
                 }
                 if let Some(desc) = descs.get(&tier.mod_id)
-                    && let Some(raw_vals) = match_tier_against_csd_single(&norm_line, tier, desc)
+                    && let Some(raw_vals) =
+                        match_tier_against_csd_single(&norm_line, tier, desc, cat_q)
                 {
                     csd_candidates.push((fam, tier, raw_vals));
                 }
@@ -8383,6 +8711,7 @@ fn match_single_mod_line_with_csd<'a>(
         item_level,
         header,
         strict_tiers,
+        catalyst,
     );
     if !matches!(fallback, LineMatch::Unmatched) {
         return fallback;
@@ -8395,6 +8724,7 @@ fn match_single_mod_line_with_csd<'a>(
         item_level,
         header,
         strict_tiers,
+        catalyst,
     )
 }
 
@@ -8410,6 +8740,7 @@ fn match_hybrid_mod_pair_with_csd<'a>(
     header: ModHeaderHint<'_>,
     enforce_ilvl: bool,
     strict_tiers: bool,
+    catalyst: Option<(CatalystKind, u8)>,
 ) -> LineMatch<'a> {
     if let Some(descs) = mod_descriptions
         && !descs.is_empty()
@@ -8418,6 +8749,7 @@ fn match_hybrid_mod_pair_with_csd<'a>(
         let norm_b = normalize_clipboard_line_for_match(line_b);
         let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Vec<i32>)> = Vec::new();
         for fam in &dto.families {
+            let cat_q = family_catalyst_quality(fam, catalyst);
             for tier in &fam.tiers {
                 if !family_and_tier_match_base(fam, tier, base_id) {
                     continue;
@@ -8459,7 +8791,7 @@ fn match_hybrid_mod_pair_with_csd<'a>(
                         let raw_vals: Option<Vec<i32>> = captures
                             .into_iter()
                             .zip(visible.iter())
-                            .map(|(v, (st, tr))| displayed_to_raw_stat(v, tr, st))
+                            .map(|(v, (st, tr))| displayed_to_raw_stat(v, tr, st, cat_q))
                             .collect();
                         if let Some(raw_vals) = raw_vals {
                             candidates.push((fam, tier, raw_vals));
@@ -8487,6 +8819,7 @@ fn match_hybrid_mod_pair_with_csd<'a>(
         header,
         enforce_ilvl,
         strict_tiers,
+        catalyst,
     )
 }
 
@@ -8499,6 +8832,7 @@ fn find_matching_hybrid_families_for_pair<'a>(
     base_id: Option<u16>,
     origin: ModOriginFilter,
     item_level: Option<u8>,
+    catalyst: Option<(CatalystKind, u8)>,
 ) -> Vec<&'a WandModFamilyDto> {
     let mut matched_families: Vec<&'a WandModFamilyDto> = Vec::new();
     let mut push_unique = |fam: &'a WandModFamilyDto| {
@@ -8520,6 +8854,7 @@ fn find_matching_hybrid_families_for_pair<'a>(
             if fam.mod_group == a.mod_group || fam.mod_group == b.mod_group {
                 continue;
             }
+            let cat_q = family_catalyst_quality(fam, catalyst);
             for tier in &fam.tiers {
                 if !hybrid_tier_matches_filter(fam, tier, base_id, origin, item_level) {
                     continue;
@@ -8558,7 +8893,9 @@ fn find_matching_hybrid_families_for_pair<'a>(
                             && captures
                                 .into_iter()
                                 .zip(visible.iter())
-                                .all(|(v, (st, tr))| displayed_to_raw_stat(v, tr, st).is_some())
+                                .all(|(v, (st, tr))| {
+                                    displayed_to_raw_stat(v, tr, st, cat_q).is_some()
+                                })
                     });
                 if matched_csd {
                     push_unique(fam);
@@ -8600,6 +8937,7 @@ fn find_matching_hybrid_families_for_pair<'a>(
                 if fam.mod_group == a.mod_group || fam.mod_group == b.mod_group {
                     continue;
                 }
+                let cat_q = family_catalyst_quality(fam, catalyst);
                 let matches_any_tier = fam.tiers.iter().any(|ht| {
                     if ht.stats.len() != expected.len()
                         || !hybrid_tier_matches_filter(fam, ht, base_id, origin, item_level)
@@ -8609,13 +8947,17 @@ fn find_matching_hybrid_families_for_pair<'a>(
                     let mut used = vec![false; ht.stats.len()];
                     expected.iter().all(|&(stat_id, val)| {
                         for (idx, hs) in ht.stats.iter().enumerate() {
-                            if !used[idx]
-                                && hs.stat_id == stat_id
-                                && val >= hs.min.min(hs.max)
-                                && val <= hs.min.max(hs.max)
-                            {
-                                used[idx] = true;
-                                return true;
+                            if !used[idx] && hs.stat_id == stat_id {
+                                let raw_lo = hs.min.min(hs.max);
+                                let raw_hi = hs.min.max(hs.max);
+                                let (lo, hi) = match cat_q {
+                                    Some(q) => scale_bounds_for_catalyst(raw_lo, raw_hi, q),
+                                    None => (raw_lo, raw_hi),
+                                };
+                                if val >= lo && val <= hi {
+                                    used[idx] = true;
+                                    return true;
+                                }
                             }
                         }
                         false
@@ -8644,9 +8986,11 @@ fn match_single_mod_line<'a>(
         None,
         ModHeaderHint::default(),
         strict_tiers,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_single_mod_line_filtered<'a>(
     line: &str,
     dto: &'a WandCatalogDto,
@@ -8655,6 +8999,7 @@ fn match_single_mod_line_filtered<'a>(
     item_level: Option<u8>,
     header: ModHeaderHint<'_>,
     strict_tiers: bool,
+    catalyst: Option<(CatalystKind, u8)>,
 ) -> LineMatch<'a> {
     let cleaned = strip_inline_roll_hints(line);
     let nums = extract_integers(&cleaned);
@@ -8668,13 +9013,18 @@ fn match_single_mod_line_filtered<'a>(
         if !stat_hints.contains(&fam.primary_stat_id.as_str()) {
             continue;
         }
+        let cat_q = family_catalyst_quality(fam, catalyst);
         for tier in &fam.tiers {
             if tier.stats.len() != 1 || !family_and_tier_match_base(fam, tier, base_id) {
                 continue;
             }
             if let Some(st) = tier.stats.first() {
-                let lo = st.min.min(st.max);
-                let hi = st.min.max(st.max);
+                let raw_lo = st.min.min(st.max);
+                let raw_hi = st.min.max(st.max);
+                let (lo, hi) = match cat_q {
+                    Some(q) => scale_bounds_for_catalyst(raw_lo, raw_hi, q),
+                    None => (raw_lo, raw_hi),
+                };
                 if let Some(&v) = nums.first() {
                     if v >= lo && v <= hi {
                         candidates.push((fam, tier, nums.clone()));
@@ -9083,6 +9433,8 @@ pub fn parse_trade_listing_to_offer(
         astrid_socketed: listing_astrid_socketed,
         has_open_augment_socket: listing_has_open_socket,
         can_add_augment_socket: listing_can_add_socket,
+        quality: 0,
+        catalyst_type: None,
         lock_seed: None,
     };
 
@@ -9247,23 +9599,31 @@ fn collect_roll_thresholds(req: &SolveRequest, dto: &WandCatalogDto) -> HashMap<
                 let Some(dto_fam) = dto.families.iter().find(|f| f.mod_group == a.mod_group) else {
                     continue;
                 };
-                let Some(stat) = dto_fam
-                    .tiers
-                    .iter()
-                    .find(|t| t.tier == a.tier)
-                    .and_then(|t| t.stats.first())
-                else {
+                let Some(dto_tier) = dto_fam.tiers.iter().find(|t| t.tier == a.tier) else {
+                    continue;
+                };
+                let Some(stat) = dto_tier.stats.first() else {
                     continue;
                 };
                 let tier_min = stat.min.min(stat.max);
                 let tier_max = stat.min.max(stat.max);
-                if rolled >= tier_min && rolled <= tier_max {
+                let eff_fractured = a.provenance == Provenance::Fractured
+                    || (req.rule_profile == RuleProfile::Patch10 && dto_tier.is_breach());
+                let base_rolled = unscale_affix_roll_for_item(
+                    rolled,
+                    infer_stat_tag_mask(dto_fam),
+                    cur.corrupted && !eff_fractured,
+                    cur.catalyst_type,
+                    cur.quality,
+                    Some((tier_min, tier_max)),
+                );
+                if base_rolled >= tier_min && base_rolled <= tier_max {
                     let entry = roll_thresholds.entry(a.mod_group).or_default();
-                    if rolled > tier_min {
-                        entry.push(rolled);
+                    if base_rolled > tier_min {
+                        entry.push(base_rolled);
                     }
-                    if rolled < tier_max {
-                        entry.push(rolled.saturating_add(1));
+                    if base_rolled < tier_max {
+                        entry.push(base_rolled.saturating_add(1));
                     }
                 }
             }
@@ -9354,7 +9714,23 @@ pub fn evaluate_copilot_step_cached(
         }));
     }
 
-    let Some(sid) = built.lookup_canonical_state(curr_raw, &curr_defs) else {
+    let cur = &copilot_req.live_item;
+    let has_init_layer =
+        pool.allow_catalysing && pool.starting_quality > 0 && pool.starting_catalyst.is_some();
+    let initial_quality_available = has_init_layer
+        && cur.quality == pool.starting_quality
+        && cur.catalyst_type == pool.starting_catalyst;
+    if item_class_supports_catalysing(class_spec.id)
+        && pool.allow_catalysing
+        && cur.quality > 0
+        && cur.catalyst_type.is_some()
+        && !initial_quality_available
+    {
+        return Ok(None);
+    }
+    let Some(sid) =
+        built.lookup_canonical_state_with_quality(curr_raw, &curr_defs, initial_quality_available)
+    else {
         return Ok(None);
     };
     let desec_specs = build_desecration_specs(&copilot_req.desecration_choices, &roll_thresholds);
@@ -9379,6 +9755,9 @@ pub fn evaluate_copilot_step_cached(
         div_rate.max(1.0),
         dto,
         &roll_thresholds,
+        has_init_layer,
+        pool.starting_quality,
+        pool.starting_catalyst,
     )))
 }
 
@@ -9461,6 +9840,9 @@ pub fn evaluate_copilot_step(
     let strategy_kind = copilot_req.strategy_kind.unwrap_or(StrategyKind::Cheapest);
     let eval = solve_copilot_recommendation_for_strategy(&pool, &cfg, strategy_kind, &desec_specs)?;
 
+    let has_init_layer =
+        pool.allow_catalysing && pool.starting_quality > 0 && pool.starting_catalyst.is_some();
+
     Ok(format_copilot_step_response(
         eval,
         copilot_req,
@@ -9470,6 +9852,9 @@ pub fn evaluate_copilot_step(
         div_rate,
         &dto,
         &roll_thresholds,
+        has_init_layer,
+        pool.starting_quality,
+        pool.starting_catalyst,
     ))
 }
 
@@ -9931,6 +10316,9 @@ fn format_copilot_step_response(
     div_rate: f64,
     dto: &WandCatalogDto,
     roll_thresholds: &HashMap<u16, Vec<i32>>,
+    has_initial_catalyst_layer: bool,
+    pool_starting_quality: u8,
+    pool_starting_catalyst: Option<CatalystKind>,
 ) -> CopilotStepResponse {
     if eval.done {
         return CopilotStepResponse {
@@ -9995,11 +10383,45 @@ fn format_copilot_step_response(
             .map_or(1, |t| t.tier)
     };
 
+    let replaces_base_action = eval.action_id.as_deref().is_some_and(|aid| {
+        let inner = aid.strip_prefix("lock_accept_").unwrap_or(aid);
+        inner.starts_with("buy_") || inner == "restart" || inner == "new_white_base"
+    });
+
     let raw_clickable_outcomes: Vec<(u32, u8, CopilotOutcomeOption)> = eval
         .outcomes
         .into_iter()
         .map(|o| {
             let next_state_id = o.next_state_id;
+            let (next_quality, next_catalyst_type) = if has_initial_catalyst_layer {
+                if o.next_initial_quality_available {
+                    let q = if copilot_req.live_item.quality > 0
+                        && copilot_req.live_item.catalyst_type.is_some()
+                    {
+                        copilot_req.live_item.quality
+                    } else {
+                        pool_starting_quality
+                    };
+                    let cat = copilot_req
+                        .live_item
+                        .catalyst_type
+                        .or(pool_starting_catalyst);
+                    (q, cat)
+                } else {
+                    (0u8, None)
+                }
+            } else if replaces_base_action {
+                (0u8, None)
+            } else {
+                (
+                    copilot_req.live_item.quality,
+                    copilot_req.live_item.catalyst_type,
+                )
+            };
+            let next_catalyst_pair = (next_quality > 0)
+                .then_some(next_catalyst_type)
+                .flatten()
+                .map(|c| (c, next_quality));
             let next_item = if o.is_goal || o.is_restart {
                 // Goal completes the craft; Restart transitions to HUB_MARKET purchase (never a free base).
                 None
@@ -10021,9 +10443,11 @@ fn format_copilot_step_response(
                                             ts.get(usize::from(a.roll_class - 1)).copied()
                                         })
                                         .map(|threshold| {
-                                            dto.families
+                                            let dto_fam = dto
+                                                .families
                                                 .iter()
-                                                .find(|f| f.mod_group == a.mod_group)
+                                                .find(|f| f.mod_group == a.mod_group);
+                                            let base_val = dto_fam
                                                 .and_then(|f| {
                                                     f.tiers.iter().find(|t| t.tier == real_tier)
                                                 })
@@ -10031,7 +10455,20 @@ fn format_copilot_step_response(
                                                 .map_or(threshold, |s| {
                                                     threshold
                                                         .clamp(s.min.min(s.max), s.min.max(s.max))
-                                                })
+                                                });
+                                            if let Some(fam) = dto_fam
+                                                && let Some(q) =
+                                                    family_catalyst_quality(fam, next_catalyst_pair)
+                                            {
+                                                #[allow(clippy::cast_possible_truncation)]
+                                                let scaled =
+                                                    scale_catalysed_roll(f64::from(base_val), q)
+                                                        .round()
+                                                        as i32;
+                                                scaled
+                                            } else {
+                                                base_val
+                                            }
                                         })
                                 } else {
                                     None
@@ -10065,6 +10502,8 @@ fn format_copilot_step_response(
                     astrid_socketed: o.next_astrid_socketed,
                     has_open_augment_socket: o.next_has_open_augment_socket,
                     can_add_augment_socket: o.next_can_add_augment_socket,
+                    quality: next_quality,
+                    catalyst_type: next_catalyst_type,
                     lock_seed: None,
                 })
             };
@@ -10137,6 +10576,21 @@ fn format_copilot_step_response(
                 {
                     item.affixes.remove(pos);
                 }
+                let next_catalyst_pair = (item.quality > 0)
+                    .then_some(item.catalyst_type)
+                    .flatten()
+                    .map(|c| (c, item.quality));
+                let rolled_value = src.rolled_value.map(|base_val| {
+                    if let Some(dto_fam) = fam
+                        && let Some(q) = family_catalyst_quality(dto_fam, next_catalyst_pair)
+                    {
+                        #[allow(clippy::cast_possible_truncation)]
+                        let scaled = scale_catalysed_roll(f64::from(base_val), q).round() as i32;
+                        scaled
+                    } else {
+                        base_val
+                    }
+                });
                 item.affixes.push(CurrentAffixInput {
                     mod_group: d.mod_group,
                     tier: d.tier,
@@ -10145,7 +10599,7 @@ fn format_copilot_step_response(
                         .and_then(|ts| src.rolled_value.map(|v| roll_class_for_value(v, ts)))
                         .unwrap_or(0),
                     provenance: Provenance::Desecrated,
-                    rolled_value: src.rolled_value,
+                    rolled_value,
                     is_crafted: false,
                     special: AffixSpecial::None,
                     slot: None,
@@ -10327,16 +10781,14 @@ fn validate_current_item_roll_bounds(
                 a.mod_group, a.tier
             )));
         };
-        let raw_lo = stat.min.min(stat.max);
-        let raw_hi = stat.min.max(stat.max);
-        let (lo, hi) = if cur.corrupted && a.provenance != Provenance::Fractured {
-            (
-                raw_lo.min(sanctify_min_roll(raw_lo)),
-                raw_hi.max(sanctify_max_roll(raw_hi)),
-            )
-        } else {
-            (raw_lo, raw_hi)
-        };
+        let cat_q =
+            family_catalyst_quality(dto_fam, cur.catalyst_type.map(|cat| (cat, cur.quality)));
+        let (lo, hi) = effective_roll_bounds(
+            stat.min,
+            stat.max,
+            cur.corrupted && a.provenance != Provenance::Fractured,
+            cat_q,
+        );
         if rolled < lo || rolled > hi {
             return Err(AppError::BadRequest(format!(
                 "Значение ролла {rolled} для мода #{} T{} выходит за пределы каталога ({lo}..={hi}).",
@@ -10513,18 +10965,6 @@ fn encode_current_item(
             )));
         };
         let ilvl = tier_spec.ilvl_req;
-        // Never trust client-supplied `a.roll_class`: when `rolled_value` is unknown (`None`),
-        // `roll_class` MUST be `0` (matching `SimContext::compute_roll_class`).
-        let roll_class =
-            if let (Some(rolled), Some(ts)) = (a.rolled_value, roll_thresholds.get(&a.mod_group)) {
-                roll_class_for_value(rolled, ts)
-            } else {
-                0
-            };
-        let raw_id = u32::try_from(defs.len())
-            .ok()
-            .and_then(AffixId::new)
-            .ok_or_else(|| AppError::Internal("affix id overflow".to_owned()))?;
         let dto_tier = dto.and_then(|d| {
             d.families
                 .iter()
@@ -10541,6 +10981,33 @@ fn encode_current_item(
         if eff_provenance == Provenance::Fractured {
             has_fractured = true;
         }
+        let raw_bounds = dto_tier
+            .and_then(|t| t.stats.first())
+            .map(|s| (s.min.min(s.max), s.min.max(s.max)));
+        let base_rolled = a.rolled_value.map(|rolled| {
+            unscale_affix_roll_for_item(
+                rolled,
+                fam.tag_mask,
+                cur.corrupted && eff_provenance != Provenance::Fractured,
+                cur.catalyst_type,
+                cur.quality,
+                raw_bounds,
+            )
+        });
+        // Never trust client-supplied `a.roll_class`: when `rolled_value` is unknown (`None`),
+        // `roll_class` MUST be `0` (matching `SimContext::compute_roll_class`). Catalysed display
+        // rolls are unscaled to their true underlying base roll so consuming quality never turns
+        // a false-GOAL item into a miss.
+        let roll_class =
+            if let (Some(rolled), Some(ts)) = (base_rolled, roll_thresholds.get(&a.mod_group)) {
+                roll_class_for_value(rolled, ts)
+            } else {
+                0
+            };
+        let raw_id = u32::try_from(defs.len())
+            .ok()
+            .and_then(AffixId::new)
+            .ok_or_else(|| AppError::Internal("affix id overflow".to_owned()))?;
         defs.push(AffixDef {
             id: raw_id,
             slot: fam.slot,
@@ -10946,6 +11413,11 @@ pub fn parse_and_match_clipboard(
         active_lines.push(line);
     }
 
+    let catalyst_opt = (parsed.quality > 0)
+        .then_some(parsed.catalyst_type)
+        .flatten()
+        .map(|c| (c, parsed.quality));
+
     // Pass 1: match each headered hybrid line or individual explicit line respecting base
     // compatibility, `Ctrl+Alt+C` header slot/name, and `(crafted)` / `(desecrated)` / natural origin.
     let mut line_matches: Vec<LineMatch<'_>> = Vec::with_capacity(active_lines.len());
@@ -10968,6 +11440,7 @@ pub fn parse_and_match_clipboard(
                     header,
                     false,
                     true,
+                    catalyst_opt,
                 )
             }
         } else {
@@ -10980,6 +11453,7 @@ pub fn parse_and_match_clipboard(
                 parsed.item_level,
                 header,
                 true,
+                catalyst_opt,
             )
         };
         line_matches.push(matched);
@@ -11020,6 +11494,7 @@ pub fn parse_and_match_clipboard(
                 ModHeaderHint::default(),
                 true,
                 true,
+                catalyst_opt,
             );
             if !matches!(hyb, LineMatch::Unmatched) {
                 unmatched_hybrid_pairs.push((i, j, hyb));
@@ -11187,6 +11662,7 @@ pub fn parse_and_match_clipboard(
                 matched_base_id,
                 origin,
                 parsed.item_level,
+                catalyst_opt,
             );
             if !matching_hybrids.is_empty() {
                 candidate_pairs.push(HybridPairCandidate {
@@ -11274,6 +11750,7 @@ pub fn parse_and_match_clipboard(
                 ModHeaderHint::default(),
                 true,
                 true,
+                catalyst_opt,
             );
             match hyb {
                 LineMatch::Matched(fam, tier, nums) if replace_fits(slot_a, slot_b, fam.slot) => {
@@ -11433,6 +11910,8 @@ pub fn parse_and_match_clipboard(
             astrid_socketed: start_astrid,
             has_open_augment_socket: start_usable_socket,
             can_add_augment_socket: start_can_add_socket,
+            quality: parsed.quality,
+            catalyst_type: parsed.catalyst_type,
             lock_seed: None,
         })
     } else {
@@ -11578,6 +12057,10 @@ fn infer_stat_ids_from_mod_line(line: &str) -> &'static [&'static str] {
     }
     if low.contains("to intelligence") || line.contains("к интеллекту") {
         return &["additional_intelligence"];
+    }
+    if low.contains("to maximum quality") || line.contains("к максимальному качеству")
+    {
+        return &["local_maximum_quality_+"];
     }
     if low.contains("to maximum mana") || line.contains("к максимуму маны") {
         return &["base_maximum_mana"];
@@ -12091,6 +12574,8 @@ mod tests {
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
             allow_putrefaction: false,
@@ -12290,6 +12775,8 @@ mod tests {
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
             allow_putrefaction: false,
@@ -12468,6 +12955,8 @@ mod tests {
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
             allow_putrefaction: false,
@@ -12550,6 +13039,8 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            quality: 0,
+            catalyst_type: None,
             lock_seed: None,
         });
         let locked_sel =
@@ -12608,6 +13099,8 @@ mod tests {
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
             allow_putrefaction: false,
@@ -12807,6 +13300,8 @@ mod tests {
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
             allow_putrefaction: false,
@@ -13387,6 +13882,8 @@ mod tests {
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
             allow_putrefaction: false,
@@ -13566,6 +14063,8 @@ mod tests {
                     rule_profile: RuleProfile::Patch05,
                     allow_hinekora_lock: true,
                     allow_catalysing: true,
+                    starting_quality: 0,
+                    starting_catalyst: None,
                     allow_legacy_omens: false,
                     allow_astrids_creativity: false,
                     allow_putrefaction: false,
@@ -13864,6 +14363,8 @@ mod tests {
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
             allow_putrefaction: false,
@@ -14218,6 +14719,8 @@ mod tests {
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: true,
             allow_catalysing: true,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
             allow_putrefaction: false,
@@ -14432,6 +14935,8 @@ mod tests {
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            quality: 0,
+            catalyst_type: None,
             lock_seed: None,
         };
         let (enc_key, enc_defs) = encode_current_item(
@@ -14721,6 +15226,8 @@ mod tests {
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: false,
             allow_catalysing: false,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_astrids_creativity: false,
             allow_putrefaction: false,
@@ -14844,6 +15351,8 @@ mod tests {
             astrid_socketed: true,
             has_open_augment_socket: false,
             can_add_augment_socket: false,
+            quality: 0,
+            catalyst_type: None,
             lock_seed: None,
         };
         let ring_err = encode_current_item(
@@ -15013,6 +15522,8 @@ Socket-bound: +15% increased Spell Damage (rune)
             rule_profile: RuleProfile::Patch05,
             allow_hinekora_lock: false,
             allow_catalysing: false,
+            starting_quality: 0,
+            starting_catalyst: None,
             allow_legacy_omens: false,
             allow_astrids_creativity: true,
             allow_putrefaction: false,
@@ -15800,6 +16311,8 @@ Socket-bound: +15% increased Spell Damage (rune)
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            quality: 0,
+            catalyst_type: None,
             lock_seed: None,
         });
 
@@ -16051,6 +16564,8 @@ Socket-bound: +15% increased Spell Damage (rune)
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            quality: 0,
+            catalyst_type: None,
             lock_seed: None,
         };
         let make_opt = |diff_en: &str, diff_ru: &str, prob: f64, next_act: &str, tier: u8| {
@@ -16250,6 +16765,8 @@ Socket-bound: +15% increased Spell Damage (rune)
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            quality: 0,
+            catalyst_type: None,
             lock_seed: None,
         };
         let target_opt = CopilotOutcomeOption {
@@ -17429,6 +17946,8 @@ Socket-bound: +15% increased Spell Damage (rune)
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            quality: 0,
+            catalyst_type: None,
             lock_seed: None,
         });
         let Ok((pool_cur, _)) = build_solve_inputs_for_base_at_ilvl(
@@ -17750,6 +18269,8 @@ Socket-bound: +15% increased Spell Damage (rune)
             mirrored: false,
             has_open_augment_socket: false,
             can_add_augment_socket: false,
+            quality: 0,
+            catalyst_type: None,
             lock_seed: None,
             astrid_socketed: false,
             affixes: vec![CurrentAffixInput {
@@ -17963,6 +18484,8 @@ Socket-bound: +15% increased Spell Damage (rune)
             mirrored: false,
             has_open_augment_socket: false,
             can_add_augment_socket: false,
+            quality: 0,
+            catalyst_type: None,
             lock_seed: None,
             astrid_socketed: false,
             affixes: vec![
@@ -18113,6 +18636,8 @@ Socket-bound: +15% increased Spell Damage (rune)
                 mirrored: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: false,
+                quality: 0,
+                catalyst_type: None,
                 lock_seed: None,
                 astrid_socketed: false,
                 affixes: vec![CurrentAffixInput {
@@ -18328,6 +18853,8 @@ Socket-bound: +15% increased Spell Damage (rune)
                 mirrored: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: false,
+                quality: 0,
+                catalyst_type: None,
                 lock_seed: None,
                 astrid_socketed: false,
                 affixes,
@@ -22420,6 +22947,8 @@ Item Level: 81
             astrid_socketed: false,
             has_open_augment_socket: false,
             can_add_augment_socket: true,
+            quality: 0,
+            catalyst_type: None,
             lock_seed: None,
         };
 
@@ -22486,5 +23015,1841 @@ Item Level: 81
             ),
             Err(AppError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn auto_base_dedup_preserves_breach_ring_max_quality_and_essence_breach_bonus() {
+        assert!(item_class_supports_quality("Ring"));
+        assert!(item_class_supports_quality("Amulet"));
+        assert!(item_class_supports_quality("Wand"));
+        assert!(!item_class_supports_quality("Belt"));
+        assert!(!item_class_supports_quality("Quiver"));
+
+        let cat = CatalogData {
+            base_items: vec![
+                poe2_data::BaseItemRecord {
+                    id: "Metadata/Items/Rings/RingIron".to_owned(),
+                    name_en: "Iron Ring".to_owned(),
+                    name_ru: Some("Железное кольцо".to_owned()),
+                    item_class_id: "Ring".to_owned(),
+                    inherits_from: String::new(),
+                    drop_level: 1,
+                    mod_domain: 1,
+                    tags: vec!["ring".to_owned(), "default".to_owned()],
+                    dds_icon: None,
+                    implicit_mods_en: vec!["Adds 1 to 4 Physical Damage to Attacks".to_owned()],
+                    implicit_mods_ru: vec![],
+                },
+                poe2_data::BaseItemRecord {
+                    id: "Metadata/Items/Rings/RingBreach".to_owned(),
+                    name_en: "Breach Ring".to_owned(),
+                    name_ru: Some("Кольцо Разлома".to_owned()),
+                    item_class_id: "Ring".to_owned(),
+                    inherits_from: String::new(),
+                    drop_level: 1,
+                    mod_domain: 1,
+                    tags: vec!["ring".to_owned(), "default".to_owned()],
+                    dds_icon: None,
+                    implicit_mods_en: vec!["+20% to Maximum Quality".to_owned()],
+                    implicit_mods_ru: vec![],
+                },
+                poe2_data::BaseItemRecord {
+                    id: "Metadata/Items/Rings/RingRefinedBreach".to_owned(),
+                    name_en: "Refined Breach Ring".to_owned(),
+                    name_ru: Some("Очищенное кольцо Разлома".to_owned()),
+                    item_class_id: "Ring".to_owned(),
+                    inherits_from: String::new(),
+                    drop_level: 1,
+                    mod_domain: 1,
+                    tags: vec!["ring".to_owned(), "default".to_owned()],
+                    dds_icon: None,
+                    implicit_mods_en: vec!["+25% to Maximum Quality".to_owned()],
+                    implicit_mods_ru: vec![],
+                },
+                poe2_data::BaseItemRecord {
+                    id: "Metadata/Items/Belts/Belt1".to_owned(),
+                    name_en: "Rawhide Belt".to_owned(),
+                    name_ru: Some("Сыромятный пояс".to_owned()),
+                    item_class_id: "Belt".to_owned(),
+                    inherits_from: String::new(),
+                    drop_level: 1,
+                    mod_domain: 1,
+                    tags: vec!["belt".to_owned(), "default".to_owned()],
+                    dds_icon: None,
+                    implicit_mods_en: vec![],
+                    implicit_mods_ru: vec![],
+                },
+            ],
+            mods: vec![
+                poe2_data::ModRecord {
+                    id: "IncreasedLife1".to_owned(),
+                    name_en: "Vigorous".to_owned(),
+                    name_ru: Some("Крепкий".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 1,
+                    families: vec!["IncreasedLife".to_owned()],
+                    tags: vec!["life".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_life".to_owned(),
+                        min: 90,
+                        max: 100,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "IncreasedMana1".to_owned(),
+                    name_en: "Sapphire".to_owned(),
+                    name_ru: Some("Сапфировый".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 1,
+                    families: vec!["IncreasedMana".to_owned()],
+                    tags: vec!["mana".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_mana".to_owned(),
+                        min: 50,
+                        max: 60,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "EssenceBreach".to_owned(),
+                    name_en: "of the Breach".to_owned(),
+                    name_ru: Some("Разлома".to_owned()),
+                    generation_type: 2,
+                    domain: 1,
+                    level: 1,
+                    families: vec!["EssenceBreach".to_owned()],
+                    tags: vec![],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "default".to_owned(),
+                        weight: 0,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "local_maximum_quality_+".to_owned(),
+                        min: 20,
+                        max: 20,
+                    }],
+                    is_essence_only: true,
+                    spawn_level_override: 0,
+                },
+            ],
+            essences: vec![poe2_data::EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceBreach".to_owned(),
+                name_en: "Essence of the Breach".to_owned(),
+                name_ru: Some("Сущность Разлома".to_owned()),
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            }],
+            essence_mods: vec![poe2_data::EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceBreach"
+                    .to_owned(),
+                target_category_id: "Ring".to_owned(),
+                target_item_classes: vec!["Ring".to_owned()],
+                mod_id: Some("EssenceBreach".to_owned()),
+                display_mod_id: Some("EssenceBreach".to_owned()),
+                text_en: "+20% to Maximum Quality".to_owned(),
+                text_ru: None,
+                outcome_mod_ids: Vec::new(),
+                outcome_mod_weights: None,
+            }],
+            ..CatalogData::default()
+        };
+
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let ring_dto = build_item_catalog_dto("Ring", &cat, &[], &prices, Path::new("."));
+        let belt_dto = build_item_catalog_dto("Belt", &cat, &[], &prices, Path::new("."));
+        assert_eq!(belt_dto.bases[0].max_quality, 0);
+
+        let iron = ring_dto
+            .bases
+            .iter()
+            .find(|b| b.name_en == "Iron Ring")
+            .unwrap();
+        let breach = ring_dto
+            .bases
+            .iter()
+            .find(|b| b.name_en == "Breach Ring")
+            .unwrap();
+        let refined = ring_dto
+            .bases
+            .iter()
+            .find(|b| b.name_en == "Refined Breach Ring")
+            .unwrap();
+        assert_eq!(iron.max_quality, 20);
+        assert_eq!(breach.max_quality, 40);
+        assert_eq!(refined.max_quality, 45);
+
+        let life_mg = ring_dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_maximum_life")
+            .unwrap()
+            .mod_group;
+        let mut req: SolveRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        req.item_class = Some("Ring".to_owned());
+        req.ilvl = 82;
+        req.auto_base = true;
+        req.auto_ilvl = false;
+        req.allow_catalysing = true;
+        req.allow_desecration = false;
+        req.allow_fracturing = false;
+        req.max_states = 512;
+        req.mc_rollouts = 16;
+        req.required = vec![SolveModReqInput {
+            mod_group: life_mg,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_value: None,
+            allow_essence_equivalents: false,
+        }];
+
+        // Archetype dedup MUST keep 20%, 40%, 45% rings distinct even with identical tags!
+        let class_spec = find_item_class_spec("Ring").unwrap();
+        let mod_by_id: HashMap<&str, &poe2_data::ModRecord> =
+            cat.mods.iter().map(|m| (m.id.as_str(), m)).collect();
+        let bundle = build_base_families_and_essences(
+            &req,
+            class_spec,
+            &iron.tags,
+            &cat,
+            &[],
+            &prices,
+            &ring_dto,
+            &mod_by_id,
+        );
+        let sig_20 = compute_base_archetype_signature(
+            &bundle.solver_families,
+            &bundle.essences,
+            iron.max_quality,
+        );
+        let sig_40 = compute_base_archetype_signature(
+            &bundle.solver_families,
+            &bundle.essences,
+            breach.max_quality,
+        );
+        let sig_45 = compute_base_archetype_signature(
+            &bundle.solver_families,
+            &bundle.essences,
+            refined.max_quality,
+        );
+        assert_ne!(
+            sig_20, sig_40,
+            "20% Ring and 40% Breach Ring must not merge"
+        );
+        assert_ne!(
+            sig_40, sig_45,
+            "40% Breach Ring and 45% Refined Breach Ring must not merge"
+        );
+        assert_ne!(sig_20, sig_45);
+
+        // EssenceBreach family & essence MUST carry `max_quality_bonus == 20`.
+        let Some(breach_fam) = bundle.solver_families.iter().find(|f| {
+            ring_dto
+                .families
+                .iter()
+                .find(|df| df.mod_group == f.mod_group)
+                .is_some_and(|df| df.primary_stat_id == "local_maximum_quality_+")
+        }) else {
+            panic!("EssenceBreach family present");
+        };
+        assert_eq!(breach_fam.max_quality_bonus, 20);
+        let Some(breach_ess) = bundle
+            .essences
+            .iter()
+            .find(|e| e.name_en.eq_ignore_ascii_case("Essence of the Breach"))
+        else {
+            panic!("Essence of the Breach spec present");
+        };
+        assert_eq!(breach_ess.max_quality_bonus, 20);
+
+        // Auto-base with `starting_quality = 45` MUST filter to Refined Breach Ring (45%).
+        req.starting_quality = 45;
+        req.starting_catalyst = Some(CatalystKind::Life);
+        let auto_sel = select_optimal_base_and_ilvl(&req, &cat, &[], &prices, &ring_dto).unwrap();
+        assert_eq!(auto_sel.chosen_base_id, refined.base_id);
+
+        // Explicit 20% base with `starting_quality = 30` keeps base_max_quality=20 & preserves starting_quality=30!
+        let mut super_req = req;
+        super_req.auto_base = false;
+        super_req.allowed_base_ids = vec![iron.base_id];
+        super_req.starting_quality = 30;
+        let (super_pool, _) = build_solve_inputs_for_base_at_ilvl(
+            &super_req,
+            iron.base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &ring_dto,
+        )
+        .unwrap();
+        assert_eq!(super_pool.base_max_quality, 20);
+        assert_eq!(super_pool.starting_quality, 30);
+        assert_eq!(super_pool.starting_catalyst, Some(CatalystKind::Life));
+
+        // Action icon resolution strips `_q40`/`_q45` suffixes cleanly.
+        let mut icons = HashMap::new();
+        icons.insert(
+            "omen-of-catalysing-exaltation".to_owned(),
+            "omen_cat.png".to_owned(),
+        );
+        icons.insert(
+            "omen-of-sinistral-exaltation".to_owned(),
+            "omen_sin.png".to_owned(),
+        );
+        icons.insert("flesh-catalyst".to_owned(), "flesh.png".to_owned());
+        icons.insert("exalted-orb".to_owned(), "exalt.png".to_owned());
+        assert_eq!(
+            resolve_action_icons_for_class(
+                "catalysing_sinistral_flesh_catalyst_exalt_q45",
+                "Ring",
+                &icons,
+                None,
+            ),
+            vec![
+                "omen_cat.png".to_owned(),
+                "omen_sin.png".to_owned(),
+                "flesh.png".to_owned(),
+                "exalt.png".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn catalysed_ring_clipboard_paste_matches_tier_and_validates_scaled_rolls() {
+        let mut cat = CatalogData {
+            base_items: vec![poe2_data::BaseItemRecord {
+                id: "Metadata/Items/Rings/RingBreach".to_owned(),
+                name_en: "Breach Ring".to_owned(),
+                name_ru: Some("Кольцо Разлома".to_owned()),
+                item_class_id: "Ring".to_owned(),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: 1,
+                tags: vec!["ring".to_owned(), "default".to_owned()],
+                dds_icon: None,
+                implicit_mods_en: vec!["+20% to Maximum Quality".to_owned()],
+                implicit_mods_ru: vec![],
+            }],
+            mods: vec![
+                poe2_data::ModRecord {
+                    id: "IncreasedLife1".to_owned(),
+                    name_en: "Vigorous".to_owned(),
+                    name_ru: Some("Крепкий".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 70,
+                    families: vec!["IncreasedLife".to_owned()],
+                    tags: vec!["life".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_life".to_owned(),
+                        min: 90,
+                        max: 100,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "IncreasedLife2".to_owned(),
+                    name_en: "Robust".to_owned(),
+                    name_ru: Some("Выносливый".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 50,
+                    families: vec!["IncreasedLife".to_owned()],
+                    tags: vec!["life".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_life".to_owned(),
+                        min: 80,
+                        max: 89,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "IncreasedMana1".to_owned(),
+                    name_en: "Sapphire".to_owned(),
+                    name_ru: Some("Сапфировый".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 1,
+                    families: vec!["IncreasedMana".to_owned()],
+                    tags: vec!["mana".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_mana".to_owned(),
+                        min: 50,
+                        max: 60,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "NegLifeCost1".to_owned(),
+                    name_en: "Benevolent".to_owned(),
+                    name_ru: Some("Щедрый".to_owned()),
+                    generation_type: 2,
+                    domain: 1,
+                    level: 1,
+                    families: vec!["NegLifeCost".to_owned()],
+                    tags: vec!["life".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "life_cost_delta".to_owned(),
+                        min: -20,
+                        max: -10,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+            ],
+            ..CatalogData::default()
+        };
+        for (mod_id, stat_id, tmpl, roll_summary) in [
+            (
+                "IncreasedLife1",
+                "base_maximum_life",
+                "+{0} to maximum Life",
+                "90–100",
+            ),
+            (
+                "IncreasedLife2",
+                "base_maximum_life",
+                "+{0} to maximum Life",
+                "80–89",
+            ),
+            (
+                "IncreasedMana1",
+                "base_maximum_mana",
+                "+{0} to maximum Mana",
+                "50–60",
+            ),
+        ] {
+            cat.mod_descriptions.insert(
+                mod_id.to_owned(),
+                ModDisplayInfo {
+                    text_en: tmpl.to_owned(),
+                    text_ru: tmpl.to_owned(),
+                    template_en: tmpl.to_owned(),
+                    template_ru: tmpl.to_owned(),
+                    roll_summary: roll_summary.to_owned(),
+                    stats_display: vec![StatDisplayTransform {
+                        stat_id: stat_id.to_owned(),
+                        scale_num: 1,
+                        scale_den: 1,
+                        divisor: 1.0,
+                        offset: 0,
+                        negated: false,
+                        unit: String::new(),
+                        is_flag: false,
+                    }],
+                    is_fallback: false,
+                },
+            );
+        }
+
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Ring", &cat, &[], &prices, Path::new("."));
+
+        // +20% Life catalyst scales T1 max Life (90..=100) to 120; Mana (50..=60) is unscaled (55).
+        let clip = "\
+Item Class: Rings
+Rarity: Rare
+Dread Coil
+Breach Ring
+--------
+Quality (Life Modifiers): +20% (augmented)
+--------
+Item Level: 82
+--------
++20% to Maximum Quality (implicit)
+--------
++120 to maximum Life
++55 to maximum Mana
+";
+        let resp = parse_and_match_clipboard(clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert!(
+            resp.can_use_as_start,
+            "catalysed Ring clipboard paste must be usable: block={:?} unmatched={:?} amb={:?}",
+            resp.block_reason, resp.unmatched_mods, resp.ambiguous_mods
+        );
+        let Some(life_match) = resp
+            .matched_affixes
+            .iter()
+            .find(|a| a.mod_id == "IncreasedLife1")
+        else {
+            panic!("must match T1 IncreasedLife1 at 120 under +20% Life catalyst");
+        };
+        assert_eq!(life_match.tier, 1);
+        assert_eq!(life_match.rolled_values, vec![120]);
+
+        let Some(starting) = resp.starting_item else {
+            panic!("starting_item populated for catalysed Ring");
+        };
+        assert_eq!(starting.quality, 20);
+        assert_eq!(starting.catalyst_type, Some(CatalystKind::Life));
+        assert!(
+            validate_current_item_roll_bounds(&starting, &dto).is_ok(),
+            "starting_item with +20% Life catalyst and roll 120 must pass validation"
+        );
+
+        // Without catalyst quality, roll 120 exceeds T1 [90..=100] and MUST fail validation.
+        let mut uncat = starting.clone();
+        uncat.quality = 0;
+        uncat.catalyst_type = None;
+        assert!(validate_current_item_roll_bounds(&uncat, &dto).is_err());
+
+        // With non-matching Mana catalyst, Life roll 120 MUST fail validation.
+        let mut wrong_cat = starting;
+        wrong_cat.catalyst_type = Some(CatalystKind::Mana);
+        assert!(validate_current_item_roll_bounds(&wrong_cat, &dto).is_err());
+
+        // Negative range [-20..-10] with +20% Life catalyst allows -24 (and rejects -30).
+        let neg_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "life_cost_delta")
+            .unwrap();
+        let mk_neg = |val: i32, corrupted: bool| CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(dto.bases[0].base_id),
+            ilvl: Some(82),
+            affixes: vec![CurrentAffixInput {
+                mod_group: neg_fam.mod_group,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                rolled_value: Some(val),
+                is_crafted: false,
+                special: AffixSpecial::None,
+                slot: Some(AffixSlot::Suffix),
+            }],
+            corrupted,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            quality: 20,
+            catalyst_type: Some(CatalystKind::Life),
+            lock_seed: None,
+        };
+        assert!(validate_current_item_roll_bounds(&mk_neg(-24, false), &dto).is_ok());
+        assert!(validate_current_item_roll_bounds(&mk_neg(-30, false), &dto).is_err());
+        // With Sanctification (corrupted) + +20% catalyst: -20 * 1.22 = -24 -> * 1.2 = -29 is allowed!
+        assert!(validate_current_item_roll_bounds(&mk_neg(-29, true), &dto).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_2_unscales_catalysed_life_roll_so_solver_does_not_falsely_reach_goal() {
+        let cat = CatalogData {
+            base_items: vec![poe2_data::BaseItemRecord {
+                id: "Metadata/Items/Rings/RingBreach".to_owned(),
+                name_en: "Breach Ring".to_owned(),
+                name_ru: Some("Кольцо Разлома".to_owned()),
+                item_class_id: "Ring".to_owned(),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: 1,
+                tags: vec!["ring".to_owned(), "default".to_owned()],
+                dds_icon: None,
+                implicit_mods_en: vec!["+20% to Maximum Quality".to_owned()],
+                implicit_mods_ru: Vec::new(),
+            }],
+            mods: vec![
+                poe2_data::ModRecord {
+                    id: "IncreasedLife1".to_owned(),
+                    name_en: "Vigorous".to_owned(),
+                    name_ru: Some("Энергичный".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 75,
+                    families: vec!["IncreasedLife".to_owned()],
+                    tags: vec!["life".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_life".to_owned(),
+                        min: 90,
+                        max: 100,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "IncreasedMana1".to_owned(),
+                    name_en: "Sapphire".to_owned(),
+                    name_ru: Some("Сапфировый".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 75,
+                    families: vec!["IncreasedMana".to_owned()],
+                    tags: vec!["mana".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_mana".to_owned(),
+                        min: 50,
+                        max: 60,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "FireRes1".to_owned(),
+                    name_en: "of the Salamander".to_owned(),
+                    name_ru: Some("Саламандры".to_owned()),
+                    generation_type: 2,
+                    domain: 1,
+                    level: 50,
+                    families: vec!["FireResistance".to_owned()],
+                    tags: vec!["fire".to_owned(), "elemental".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_fire_damage_resistance_%".to_owned(),
+                        min: 30,
+                        max: 35,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+            ],
+            ..CatalogData::default()
+        };
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Ring", &cat, &[], &prices, Path::new("."));
+        let base_id = dto.bases[0].base_id;
+        let life_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_maximum_life")
+            .unwrap()
+            .mod_group;
+        let mana_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_maximum_mana")
+            .unwrap()
+            .mod_group;
+
+        // Ring has base 90 Life + 20% Life catalyst -> displays 108 Life.
+        // Goal requires base Life >= 95 + T1 Mana.
+        let make_req = |life_roll: i32, q: u8, cat_kind: Option<CatalystKind>| {
+            let mut req: SolveRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+            req.item_class = Some("Ring".to_owned());
+            req.allowed_base_ids = vec![base_id];
+            req.ilvl = 82;
+            req.auto_base = false;
+            req.auto_ilvl = false;
+            req.keep_base = true;
+            req.allow_catalysing = true;
+            req.allow_desecration = false;
+            req.allow_fracturing = false;
+            req.allow_hinekora_lock = false;
+            req.max_states = 512;
+            req.current_item = Some(CurrentItemInput {
+                rarity: Rarity::Rare,
+                base_id: Some(base_id),
+                ilvl: Some(82),
+                affixes: vec![CurrentAffixInput {
+                    mod_group: life_mg,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(life_roll),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                }],
+                corrupted: false,
+                mirrored: false,
+                astrid_socketed: false,
+                has_open_augment_socket: false,
+                can_add_augment_socket: false,
+                quality: q,
+                catalyst_type: cat_kind,
+                lock_seed: None,
+            });
+            req.required = vec![
+                SolveModReqInput {
+                    mod_group: life_mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: Some(95),
+                    allow_essence_equivalents: false,
+                },
+                SolveModReqInput {
+                    mod_group: mana_mg,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_value: None,
+                    allow_essence_equivalents: false,
+                },
+            ];
+            req
+        };
+
+        // 108 displayed at +20% Life => base 90 (< 95): MUST encode roll_class=0 and NEVER reach
+        // GOAL in 1 step via Catalysing Exalt on Mana!
+        let req_108 = make_req(108, 20, Some(CatalystKind::Life));
+        let (pool_108, cfg_108) = build_solve_inputs_for_base_at_ilvl(
+            &req_108,
+            base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        let life_def_108 = pool_108
+            .current_item_affixes
+            .iter()
+            .find(|a| a.mod_group == life_mg)
+            .unwrap();
+        assert_eq!(
+            life_def_108.roll_class, 0,
+            "108 displayed Life at +20% (base 90 < 95) MUST encode roll_class = 0"
+        );
+        let built_108 = poe2_solver::build_wand_craft_graph(&pool_108, &cfg_108).unwrap();
+        let Some(start_sid) = built_108.lookup_canonical_state_with_quality(
+            pool_108.current_item.unwrap(),
+            &pool_108.current_item_affixes,
+            true,
+        ) else {
+            panic!("start state present in init_quality layer");
+        };
+        let (a0, a1) = built_108.graph.state_action_range(start_sid as usize);
+        for ai in (a0 as usize)..(a1 as usize) {
+            let aid = built_108.action_id(ai).unwrap_or("");
+            if aid.starts_with("catalysing_") || aid.ends_with("exalt") {
+                let act = &built_108.graph.actions[ai];
+                let outs =
+                    &built_108.graph.outcomes[act.outcome_start as usize..act.outcome_end as usize];
+                let goal_w: f64 = outs
+                    .iter()
+                    .filter(|o| built_108.graph.is_goal[o.next_state as usize])
+                    .map(|o| o.weight)
+                    .sum();
+                assert_eq!(
+                    goal_w, 0.0,
+                    "action `{aid}` from base-90 (displayed 108) Ring MUST NOT reach GOAL directly"
+                );
+            }
+        }
+
+        // 114 displayed at +20% Life => base 95 (>= 95): MUST encode roll_class=1 and reach GOAL.
+        let req_114 = make_req(114, 20, Some(CatalystKind::Life));
+        let (pool_114, _) = build_solve_inputs_for_base_at_ilvl(
+            &req_114,
+            base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        let life_def_114 = pool_114
+            .current_item_affixes
+            .iter()
+            .find(|a| a.mod_group == life_mg)
+            .unwrap();
+        assert_eq!(
+            life_def_114.roll_class, 1,
+            "114 displayed Life at +20% (base 95 >= 95) MUST encode roll_class = 1"
+        );
+
+        // No quality (q=0): 95 stays 95 (roll_class=1), 90 stays 90 (roll_class=0).
+        let (pool_q0, _) = build_solve_inputs_for_base_at_ilvl(
+            &make_req(95, 0, None),
+            base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert_eq!(
+            pool_q0
+                .current_item_affixes
+                .iter()
+                .find(|a| a.mod_group == life_mg)
+                .unwrap()
+                .roll_class,
+            1
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_4_copilot_hinekora_lock_catalysing_clears_quality_on_accept_and_preserves_on_reject() {
+        let cat = CatalogData {
+            base_items: vec![poe2_data::BaseItemRecord {
+                id: "Metadata/Items/Rings/RingIron".to_owned(),
+                name_en: "Iron Ring".to_owned(),
+                name_ru: Some("Железное кольцо".to_owned()),
+                item_class_id: "Ring".to_owned(),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: 1,
+                tags: vec!["ring".to_owned(), "default".to_owned()],
+                dds_icon: None,
+                implicit_mods_en: vec!["Adds 1 to 4 Physical Damage to Attacks".to_owned()],
+                implicit_mods_ru: Vec::new(),
+            }],
+            mods: vec![
+                poe2_data::ModRecord {
+                    id: "IncreasedLife1".to_owned(),
+                    name_en: "Vigorous".to_owned(),
+                    name_ru: Some("Энергичный".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 75,
+                    families: vec!["IncreasedLife".to_owned()],
+                    tags: vec!["life".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_life".to_owned(),
+                        min: 90,
+                        max: 100,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "IncreasedMana1".to_owned(),
+                    name_en: "Sapphire".to_owned(),
+                    name_ru: Some("Сапфировый".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 75,
+                    families: vec!["IncreasedMana".to_owned()],
+                    tags: vec!["mana".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_mana".to_owned(),
+                        min: 50,
+                        max: 60,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "FireRes1".to_owned(),
+                    name_en: "of the Salamander".to_owned(),
+                    name_ru: Some("Саламандры".to_owned()),
+                    generation_type: 2,
+                    domain: 1,
+                    level: 50,
+                    families: vec!["FireResistance".to_owned()],
+                    tags: vec!["fire".to_owned(), "elemental".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_fire_damage_resistance_%".to_owned(),
+                        min: 30,
+                        max: 35,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "ColdRes1".to_owned(),
+                    name_en: "of the Yeti".to_owned(),
+                    name_ru: Some("Йети".to_owned()),
+                    generation_type: 2,
+                    domain: 1,
+                    level: 50,
+                    families: vec!["ColdResistance".to_owned()],
+                    tags: vec!["cold".to_owned(), "elemental".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_cold_damage_resistance_%".to_owned(),
+                        min: 30,
+                        max: 35,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "JunkAccuracy1".to_owned(),
+                    name_en: "Sharp".to_owned(),
+                    name_ru: Some("Острый".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 50,
+                    families: vec!["IncreasedAccuracy".to_owned()],
+                    tags: vec!["attack".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 5000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "local_accuracy_rating".to_owned(),
+                        min: 100,
+                        max: 150,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+            ],
+            ..CatalogData::default()
+        };
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Ring", &cat, &[], &prices, Path::new("."));
+        let class_spec = find_item_class_spec("Ring").unwrap();
+        let base_id = dto.bases[0].base_id;
+        let life_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_maximum_life")
+            .unwrap()
+            .mod_group;
+        let mana_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_maximum_mana")
+            .unwrap()
+            .mod_group;
+        let fire_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_fire_damage_resistance_%")
+            .unwrap()
+            .mod_group;
+
+        let cold_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cold_damage_resistance_%")
+            .unwrap()
+            .mod_group;
+
+        // High-value pre-catalyzed Ring (Fractured Fire Res + Cold Res => 2 useful mods so
+        // Hinekora's Lock expands directly at `start_sid`).
+        let live_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: fire_mg,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Fractured,
+                    rolled_value: Some(32),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+                CurrentAffixInput {
+                    mod_group: cold_mg,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(32),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            quality: 20,
+            catalyst_type: Some(CatalystKind::Life),
+            lock_seed: None,
+        };
+
+        let mut req: SolveRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        req.item_class = Some("Ring".to_owned());
+        req.allowed_base_ids = vec![base_id];
+        req.ilvl = 82;
+        req.auto_base = false;
+        req.auto_ilvl = false;
+        req.keep_base = true;
+        req.allow_catalysing = true;
+        req.allow_hinekora_lock = true;
+        req.allow_desecration = false;
+        req.allow_fracturing = false;
+        req.max_states = 4096;
+        req.current_item = Some(live_item.clone());
+        // Goal requires Fire Res + Cold Res (already on item) + BOTH Life + Mana so accepting
+        // `hinekora_lock_catalysing_flesh_catalyst_exalt` hitting Life is non-goal, while
+        // rejecting preserves initial quality!
+        req.required = vec![
+            SolveModReqInput {
+                mod_group: fire_mg,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+                allow_essence_equivalents: false,
+            },
+            SolveModReqInput {
+                mod_group: cold_mg,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+                allow_essence_equivalents: false,
+            },
+            SolveModReqInput {
+                mod_group: life_mg,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+                allow_essence_equivalents: false,
+            },
+            SolveModReqInput {
+                mod_group: mana_mg,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+                allow_essence_equivalents: false,
+            },
+        ];
+
+        let (mut pool, cfg) =
+            build_solve_inputs_for_base_at_ilvl(&req, base_id, Some(82), &cat, &[], &prices, &dto)
+                .unwrap();
+        pool.prices.hinekoras_lock = 2.0;
+        pool.prices.blessed_orb = 1.0;
+        pool.prices.exalted = 50.0;
+        pool.prices.omen_catalysing_exalt = 5.0;
+        let mut solved = poe2_solver::solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let Some(start_sid) = solved.built.lookup_canonical_state_with_quality(
+            pool.current_item.unwrap(),
+            &pool.current_item_affixes,
+            true,
+        ) else {
+            panic!("pre-catalyzed start state must exist");
+        };
+        let (a0, a1) = solved.built.graph.state_action_range(start_sid as usize);
+        let Some(lock_cat_act) = ((a0 as usize)..(a1 as usize)).find(|&ai| {
+            solved
+                .built
+                .action_id(ai)
+                .is_some_and(|id| id.starts_with("hinekora_lock_catalysing_"))
+        }) else {
+            panic!("graph must contain hinekora_lock_catalysing_* action on pre-catalyzed Ring");
+        };
+
+        // Force the cached policy at `start_sid` to pick `hinekora_lock_catalysing_*` and ensure
+        // the preview state accepts the Life-hit branch (non-goal) and rejects misses!
+        let policy = solved.policies.get_mut(&StrategyKind::Cheapest).unwrap();
+        policy.policy[start_sid as usize] = u32::try_from(lock_cat_act).unwrap();
+        let lock_act_ref = &solved.built.graph.actions[lock_cat_act];
+        let lock_outs = &solved.built.graph.outcomes
+            [lock_act_ref.outcome_start as usize..lock_act_ref.outcome_end as usize];
+        for o in lock_outs {
+            let preview_sid = o.next_state as usize;
+            let (pa0, pa1) = solved.built.graph.state_action_range(preview_sid);
+            let mut accept_act = None;
+            let mut reject_act = None;
+            for pai in (pa0 as usize)..(pa1 as usize) {
+                let paid = solved.built.action_id(pai).unwrap_or("");
+                if paid.starts_with("lock_accept_") {
+                    accept_act = Some(pai);
+                } else if paid.starts_with("lock_reject_") {
+                    reject_act = Some(pai);
+                }
+            }
+            if let Some(acc) = accept_act {
+                let acc_outs = &solved.built.graph.outcomes[solved.built.graph.actions[acc]
+                    .outcome_start
+                    as usize
+                    ..solved.built.graph.actions[acc].outcome_end as usize];
+                let hits_life = acc_outs.iter().any(|ao| {
+                    let k = solved.built.graph.states[ao.next_state as usize];
+                    k.prefixes().iter().chain(k.suffixes().iter()).any(|aid| {
+                        !aid.is_empty()
+                            && solved.built.affix_defs[aid.as_usize()].mod_group == life_mg
+                    })
+                });
+                if hits_life {
+                    policy.policy[preview_sid] = u32::try_from(acc).unwrap();
+                } else if let Some(rej) = reject_act {
+                    policy.policy[preview_sid] = u32::try_from(rej).unwrap();
+                }
+            }
+        }
+
+        let copilot_req = CopilotStepRequest {
+            solve_request: req.clone(),
+            live_item,
+            desecration_choices: Vec::new(),
+            strategy_kind: Some(StrategyKind::Cheapest),
+            cached_solve_id: None,
+        };
+        let Some(resp) = evaluate_copilot_step_cached(
+            &copilot_req,
+            class_spec,
+            &solved.built,
+            &pool,
+            solved.policies.get(&StrategyKind::Cheapest).unwrap(),
+            &dto,
+            base_id,
+            82,
+            pool.prices.divine_to_exalted,
+        )
+        .unwrap() else {
+            panic!("cached copilot response");
+        };
+
+        let mut all_next_items: Vec<&CurrentItemInput> = Vec::new();
+        for card in &resp.clickable_outcomes {
+            if let Some(ref ni) = card.next_item {
+                all_next_items.push(ni);
+            }
+            for sub in &card.sub_outcomes {
+                if let Some(ref ni) = sub.next_item {
+                    all_next_items.push(ni);
+                }
+            }
+        }
+        let Some(accepted_life) = all_next_items
+            .iter()
+            .find(|ni| ni.affixes.iter().any(|a| a.mod_group == life_mg))
+        else {
+            panic!("must have accepted non-goal Life outcome");
+        };
+        assert_eq!(
+            accepted_life.quality, 0,
+            "accepting hinekora_lock_catalysing_* MUST clear quality to 0"
+        );
+        assert_eq!(
+            accepted_life.catalyst_type, None,
+            "accepting hinekora_lock_catalysing_* MUST clear catalyst_type to None"
+        );
+
+        let Some(rejected_preserved) = all_next_items
+            .iter()
+            .find(|ni| !ni.affixes.iter().any(|a| a.mod_group == life_mg))
+        else {
+            panic!("must have rejected Lock reset outcome");
+        };
+        assert_eq!(
+            rejected_preserved.quality, 20,
+            "rejecting hinekora_lock_catalysing_* MUST preserve quality=20"
+        );
+        assert_eq!(
+            rejected_preserved.catalyst_type,
+            Some(CatalystKind::Life),
+            "rejecting hinekora_lock_catalysing_* MUST preserve catalyst_type=Life"
+        );
+
+        // Scratch mode Copilot (`current_item == None`) with `starting_quality = 20, Some(Life)`:
+        let mut scratch_req = req;
+        scratch_req.current_item = None;
+        scratch_req.starting_quality = 20;
+        scratch_req.starting_catalyst = Some(CatalystKind::Life);
+        let (scratch_pool, scratch_cfg) = build_solve_inputs_for_base_at_ilvl(
+            &scratch_req,
+            base_id,
+            Some(82),
+            &cat,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        let scratch_solved =
+            poe2_solver::solve_wand_craft_with_policies(&scratch_pool, &scratch_cfg, None).unwrap();
+        let scratch_live = CurrentItemInput {
+            rarity: Rarity::Normal,
+            base_id: Some(base_id),
+            ilvl: Some(82),
+            affixes: Vec::new(),
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            quality: 20,
+            catalyst_type: Some(CatalystKind::Life),
+            lock_seed: None,
+        };
+        let Some(scratch_cop) = evaluate_copilot_step_cached(
+            &CopilotStepRequest {
+                solve_request: scratch_req,
+                live_item: scratch_live,
+                desecration_choices: Vec::new(),
+                strategy_kind: Some(StrategyKind::Cheapest),
+                cached_solve_id: None,
+            },
+            class_spec,
+            &scratch_solved.built,
+            &scratch_pool,
+            scratch_solved
+                .policies
+                .get(&StrategyKind::Cheapest)
+                .unwrap(),
+            &dto,
+            base_id,
+            82,
+            scratch_pool.prices.divine_to_exalted,
+        )
+        .unwrap() else {
+            panic!("scratch mode pre-catalyzed white base must hit cached copilot");
+        };
+        assert!(
+            !scratch_cop.clickable_outcomes.is_empty(),
+            "scratch mode copilot must return clickable outcomes"
+        );
+        // Non-catalysing action from Normal white base (e.g. transmute/alchemy) must preserve quality=20.
+        let preserved = scratch_cop
+            .clickable_outcomes
+            .iter()
+            .filter_map(|c| c.next_item.as_ref())
+            .any(|ni| ni.quality == 20 && ni.catalyst_type == Some(CatalystKind::Life));
+        assert!(
+            preserved,
+            "scratch mode non-catalysing step must preserve starting_quality=20 & Life catalyst"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_5_parse_and_match_clipboard_fractured_essence_of_the_breach_on_breach_ring() {
+        let mut cat = CatalogData {
+            base_items: vec![poe2_data::BaseItemRecord {
+                id: "Metadata/Items/Rings/RingBreach".to_owned(),
+                name_en: "Breach Ring".to_owned(),
+                name_ru: Some("Кольцо Разлома".to_owned()),
+                item_class_id: "Ring".to_owned(),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: 1,
+                tags: vec!["ring".to_owned(), "default".to_owned()],
+                dds_icon: None,
+                implicit_mods_en: vec!["+20% to Maximum Quality".to_owned()],
+                implicit_mods_ru: Vec::new(),
+            }],
+            mods: vec![
+                poe2_data::ModRecord {
+                    id: "IncreasedLife1".to_owned(),
+                    name_en: "Vigorous".to_owned(),
+                    name_ru: Some("Энергичный".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 75,
+                    families: vec!["IncreasedLife".to_owned()],
+                    tags: vec!["life".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_life".to_owned(),
+                        min: 90,
+                        max: 100,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "EssenceBreach".to_owned(),
+                    name_en: "of the Breach".to_owned(),
+                    name_ru: Some("Разлома".to_owned()),
+                    generation_type: 2,
+                    domain: 1,
+                    level: 1,
+                    families: vec!["EssenceBreach".to_owned()],
+                    tags: vec![],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "default".to_owned(),
+                        weight: 0,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "local_maximum_quality_+".to_owned(),
+                        min: 20,
+                        max: 20,
+                    }],
+                    is_essence_only: true,
+                    spawn_level_override: 0,
+                },
+            ],
+            essences: vec![poe2_data::EssenceRecord {
+                base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceBreach".to_owned(),
+                name_en: "Essence of the Breach".to_owned(),
+                name_ru: Some("Сущность Разлома".to_owned()),
+                tier: 1,
+                is_perfect: false,
+                dds_icon: None,
+            }],
+            essence_mods: vec![poe2_data::EssenceModRecord {
+                essence_base_item_id: "Metadata/Items/Currency/CurrencyCorruptedEssenceBreach"
+                    .to_owned(),
+                target_category_id: "Ring".to_owned(),
+                target_item_classes: vec!["Ring".to_owned()],
+                mod_id: Some("EssenceBreach".to_owned()),
+                display_mod_id: Some("EssenceBreach".to_owned()),
+                text_en: "+20% to Maximum Quality".to_owned(),
+                text_ru: None,
+                outcome_mod_ids: Vec::new(),
+                outcome_mod_weights: None,
+            }],
+            ..CatalogData::default()
+        };
+        cat.mod_descriptions.insert(
+            "EssenceBreach".to_owned(),
+            ModDisplayInfo {
+                text_en: "+20% to Maximum Quality".to_owned(),
+                text_ru: "+20% к максимальному качеству".to_owned(),
+                template_en: "+{0}% to Maximum Quality".to_owned(),
+                template_ru: "+{0}% к максимальному качеству".to_owned(),
+                roll_summary: "20".to_owned(),
+                stats_display: vec![StatDisplayTransform {
+                    stat_id: "local_maximum_quality_+".to_owned(),
+                    scale_num: 1,
+                    scale_den: 1,
+                    divisor: 1.0,
+                    offset: 0,
+                    negated: false,
+                    unit: "%".to_owned(),
+                    is_flag: false,
+                }],
+                is_fallback: false,
+            },
+        );
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Ring", &cat, &[], &prices, Path::new("."));
+
+        let clip = "\
+Item Class: Rings
+Rarity: Rare
+Dread Coil
+Breach Ring
+--------
+Item Level: 82
+--------
++20% to Maximum Quality (implicit)
+--------
++20% to Maximum Quality (fractured)
++95 to maximum Life
+";
+        let resp = parse_and_match_clipboard(clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert!(
+            resp.can_use_as_start,
+            "Breach Ring with fractured EssenceBreach must be usable: block={:?} unmatched={:?} amb={:?}",
+            resp.block_reason, resp.unmatched_mods, resp.ambiguous_mods
+        );
+        assert_eq!(resp.unmatched_mods, Vec::<String>::new());
+        assert_eq!(resp.ambiguous_mods.len(), 0);
+        let Some(breach_affix) = resp
+            .matched_affixes
+            .iter()
+            .find(|a| a.mod_id == "EssenceBreach")
+        else {
+            panic!("EssenceBreach must be matched");
+        };
+        assert_eq!(breach_affix.provenance, Provenance::Fractured);
+        assert_eq!(breach_affix.rolled_values, vec![20]);
+        let Some(starting) = resp.starting_item else {
+            panic!("starting_item must be present");
+        };
+        assert!(validate_current_item_roll_bounds(&starting, &dto).is_ok());
+    }
+
+    #[test]
+    fn p2_2_sanctified_and_catalysed_max_roll_134_q65_passes_validation() {
+        let cat = CatalogData {
+            base_items: vec![poe2_data::BaseItemRecord {
+                id: "Metadata/Items/Rings/RingBreach".to_owned(),
+                name_en: "Breach Ring".to_owned(),
+                name_ru: Some("Кольцо Разлома".to_owned()),
+                item_class_id: "Ring".to_owned(),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: 1,
+                tags: vec!["ring".to_owned(), "default".to_owned()],
+                dds_icon: None,
+                implicit_mods_en: vec!["+25% to Maximum Quality".to_owned()],
+                implicit_mods_ru: Vec::new(),
+            }],
+            mods: vec![poe2_data::ModRecord {
+                id: "IncreasedLifeHigh".to_owned(),
+                name_en: "Rapturous".to_owned(),
+                name_ru: Some("Восторженный".to_owned()),
+                generation_type: 1,
+                domain: 1,
+                level: 75,
+                families: vec!["IncreasedLife".to_owned()],
+                tags: vec!["life".to_owned()],
+                spawn_weights: vec![poe2_data::SpawnWeightRule {
+                    tag_id: "ring".to_owned(),
+                    weight: 1000,
+                }],
+                stats: vec![ModStatBound {
+                    stat_id: "base_maximum_life".to_owned(),
+                    min: 100,
+                    max: 134,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            }],
+            ..CatalogData::default()
+        };
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Ring", &cat, &[], &prices, Path::new("."));
+        let life_mg = dto.families[0].mod_group;
+
+        // base_max = 134, sanctify = 1.22 -> 163, quality = 65% -> 163 * 1.65 = 268.95 -> round 269 + 1 = 270.
+        assert_eq!(effective_roll_bounds(100, 134, true, Some(65)).1, 270);
+
+        let mk_item = |rolled: i32| CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(dto.bases[0].base_id),
+            ilvl: Some(82),
+            affixes: vec![CurrentAffixInput {
+                mod_group: life_mg,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                rolled_value: Some(rolled),
+                is_crafted: false,
+                special: AffixSpecial::None,
+                slot: Some(AffixSlot::Prefix),
+            }],
+            corrupted: true,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            quality: 65,
+            catalyst_type: Some(CatalystKind::Life),
+            lock_seed: None,
+        };
+        assert!(
+            validate_current_item_roll_bounds(&mk_item(270), &dto).is_ok(),
+            "base_max=134 with Sanctification (1.22) + 65% catalyst => 270 MUST pass validation"
+        );
+        assert!(
+            validate_current_item_roll_bounds(&mk_item(271), &dto).is_err(),
+            "271 exceeds Sanctified + 65% catalyst ceiling (270)"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_2_sanctification_exact_roll_interval_unscales_catalysed_affix() {
+        let cat = CatalogData {
+            base_items: vec![poe2_data::BaseItemRecord {
+                id: "Metadata/Items/Rings/RingIron".to_owned(),
+                name_en: "Iron Ring".to_owned(),
+                name_ru: Some("Железное кольцо".to_owned()),
+                item_class_id: "Ring".to_owned(),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: 1,
+                tags: vec!["ring".to_owned(), "default".to_owned()],
+                dds_icon: None,
+                implicit_mods_en: Vec::new(),
+                implicit_mods_ru: Vec::new(),
+            }],
+            mods: vec![poe2_data::ModRecord {
+                id: "IncreasedLife1".to_owned(),
+                name_en: "Vigorous".to_owned(),
+                name_ru: Some("Энергичный".to_owned()),
+                generation_type: 1,
+                domain: 1,
+                level: 75,
+                families: vec!["IncreasedLife".to_owned()],
+                tags: vec!["life".to_owned()],
+                spawn_weights: vec![poe2_data::SpawnWeightRule {
+                    tag_id: "ring".to_owned(),
+                    weight: 1000,
+                }],
+                stats: vec![ModStatBound {
+                    stat_id: "base_maximum_life".to_owned(),
+                    min: 90,
+                    max: 100,
+                }],
+                is_essence_only: false,
+                spawn_level_override: 0,
+            }],
+            ..CatalogData::default()
+        };
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Ring", &cat, &[], &prices, Path::new("."));
+        let base_id = dto.bases[0].base_id;
+        let life_mg = dto.families[0].mod_group;
+
+        // Life base 90 displayed as 108 at +20% Life catalyst, targeting Sanctification >= 110.
+        let current_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base_id),
+            ilvl: Some(82),
+            affixes: vec![CurrentAffixInput {
+                mod_group: life_mg,
+                tier: 1,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                rolled_value: Some(108),
+                is_crafted: false,
+                special: AffixSpecial::None,
+                slot: Some(AffixSlot::Prefix),
+            }],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            quality: 20,
+            catalyst_type: Some(CatalystKind::Life),
+            lock_seed: None,
+        };
+        let mut req: SolveRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        req.item_class = Some("Ring".to_owned());
+        req.allowed_base_ids = vec![base_id];
+        req.ilvl = 82;
+        req.auto_base = false;
+        req.auto_ilvl = false;
+        req.required = vec![SolveModReqInput {
+            mod_group: life_mg,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_value: Some(110),
+            allow_essence_equivalents: false,
+        }];
+        req.keep_base = false;
+        req.allow_sanctification = true;
+        req.allow_catalysing = true;
+        req.allow_desecration = false;
+        req.allow_essences = false;
+        req.allow_fracturing = false;
+        req.allow_whittling = false;
+        req.current_item = Some(current_item);
+
+        let thresholds = collect_roll_thresholds(&req, &dto);
+        let Some(ts) = thresholds.get(&life_mg) else {
+            panic!("roll_thresholds must contain life_mg");
+        };
+        assert!(
+            ts.contains(&91),
+            "catalysed Life 108 (base 90 in 90..=100) must split singleton bucket [90, 90] via threshold 91, got {ts:?}"
+        );
+
+        let (pool, cfg) =
+            build_solve_inputs_for_base_at_ilvl(&req, base_id, Some(82), &cat, &[], &prices, &dto)
+                .unwrap();
+        let Some(exact_spec) = pool
+            .sanctify_targets
+            .iter()
+            .find(|st| st.mod_group == life_mg && st.roll_class_range == Some((0, 90, 90)))
+        else {
+            panic!("sanctify_targets must register exact singleton bucket (0, 90, 90)");
+        };
+        let exact_hit_prob = sanctify_hit_probability(90, 90, exact_spec.target_min_roll, None);
+        let whole_tier_prob = sanctify_hit_probability(90, 100, exact_spec.target_min_roll, None);
+        assert!(
+            (exact_hit_prob - 1.0 / 45.0).abs() < 1e-9,
+            "exact base roll 90 -> >=110 hit prob must be 1/45 (~2.22%), got {exact_hit_prob}"
+        );
+        assert!(
+            (whole_tier_prob - 0.157_575_757_575_757_56).abs() < 1e-6,
+            "whole-tier average sanity check (~15.76%), got {whole_tier_prob}"
+        );
+
+        // Verify the solved graph's starting state has Sanctify hit probability ~2.22% (NOT 15.76%).
+        let solved = poe2_solver::solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let Some(start_u32) = solved.built.lookup_canonical_state_with_quality(
+            pool.current_item.unwrap(),
+            &pool.current_item_affixes,
+            true,
+        ) else {
+            panic!("pre-catalyzed start state must exist");
+        };
+        let start = start_u32 as usize;
+        let (a0, a1) = solved.built.graph.state_action_range(start);
+        let Some(sanc_act) = ((a0 as usize)..(a1 as usize)).find(|&ai| {
+            solved
+                .built
+                .action_id(ai)
+                .is_some_and(|id| id == "sanctify_divine")
+        }) else {
+            panic!("start state must expose sanctify_divine");
+        };
+        let act_ref = &solved.built.graph.actions[sanc_act];
+        let outs = &solved.built.graph.outcomes
+            [act_ref.outcome_start as usize..act_ref.outcome_end as usize];
+        let total_w: f64 = outs.iter().map(|o| o.weight).sum();
+        let goal_prob: f64 = outs
+            .iter()
+            .filter(|o| solved.built.graph.is_goal[o.next_state as usize])
+            .map(|o| o.weight)
+            .sum::<f64>()
+            / total_w;
+        assert!(
+            (goal_prob - 1.0 / 45.0).abs() < 1e-9,
+            "Sanctify transition from catalysed Life 108 (base 90) must have ~2.22% hit prob, NOT 15.76%, got {goal_prob}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p1_3_well_of_souls_reveal_next_item_scales_catalysed_roll_and_preserves_threshold() {
+        let cat = CatalogData {
+            base_items: vec![poe2_data::BaseItemRecord {
+                id: "Metadata/Items/Rings/RingIron".to_owned(),
+                name_en: "Iron Ring".to_owned(),
+                name_ru: Some("Железное кольцо".to_owned()),
+                item_class_id: "Ring".to_owned(),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: 1,
+                tags: vec!["ring".to_owned(), "default".to_owned()],
+                dds_icon: None,
+                implicit_mods_en: Vec::new(),
+                implicit_mods_ru: Vec::new(),
+            }],
+            mods: vec![
+                poe2_data::ModRecord {
+                    id: "IncreasedLife1".to_owned(),
+                    name_en: "Vigorous".to_owned(),
+                    name_ru: Some("Энергичный".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 75,
+                    families: vec!["IncreasedLife".to_owned()],
+                    tags: vec!["life".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_maximum_life".to_owned(),
+                        min: 90,
+                        max: 100,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "FireResist1".to_owned(),
+                    name_en: "of the Salamander".to_owned(),
+                    name_ru: Some("саламандры".to_owned()),
+                    generation_type: 2,
+                    domain: 1,
+                    level: 75,
+                    families: vec!["FireResistance".to_owned()],
+                    tags: vec![
+                        "elemental".to_owned(),
+                        "fire".to_owned(),
+                        "resistance".to_owned(),
+                    ],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![ModStatBound {
+                        stat_id: "base_fire_damage_resistance_%".to_owned(),
+                        min: 30,
+                        max: 40,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+            ],
+            ..CatalogData::default()
+        };
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let dto = build_item_catalog_dto("Ring", &cat, &[], &prices, Path::new("."));
+        let base_id = dto.bases[0].base_id;
+        let life_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_maximum_life")
+            .unwrap()
+            .mod_group;
+        let fire_mg = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_fire_damage_resistance_%")
+            .unwrap()
+            .mod_group;
+
+        // +20% Life Ring with Fire Res Suffix and PendingDesecrate Prefix.
+        let live_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: fire_mg,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(35),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+                CurrentAffixInput {
+                    mod_group: 0,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Desecrated,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::PendingDesecrate {
+                        bone: poe2_core::BoneTier::Preserved,
+                        lich: poe2_core::LichTarget::None,
+                    },
+                    slot: Some(AffixSlot::Prefix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            quality: 20,
+            catalyst_type: Some(CatalystKind::Life),
+            lock_seed: None,
+        };
+        let mut solve_req: SolveRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        solve_req.item_class = Some("Ring".to_owned());
+        solve_req.allowed_base_ids = vec![base_id];
+        solve_req.ilvl = 82;
+        solve_req.auto_base = false;
+        solve_req.auto_ilvl = false;
+        solve_req.required = vec![
+            SolveModReqInput {
+                mod_group: life_mg,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: Some(95),
+                allow_essence_equivalents: false,
+            },
+            SolveModReqInput {
+                mod_group: fire_mg,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+                allow_essence_equivalents: false,
+            },
+        ];
+        solve_req.keep_base = true;
+        solve_req.allow_desecration = true;
+        solve_req.allow_catalysing = true;
+        solve_req.allow_essences = false;
+        solve_req.allow_fracturing = false;
+        solve_req.allow_whittling = false;
+        solve_req.current_item = Some(live_item.clone());
+
+        // Well of Souls offers base Life 100 (90..=100) on the +20% Life Ring.
+        let cop_resp = evaluate_copilot_step(
+            &CopilotStepRequest {
+                solve_request: solve_req.clone(),
+                live_item,
+                desecration_choices: vec![DesecrationOfferInput {
+                    mod_group: life_mg,
+                    tier: 1,
+                    rolled_value: Some(100),
+                }],
+                cached_solve_id: None,
+                strategy_kind: Some(StrategyKind::Cheapest),
+            },
+            &cat,
+            &[],
+            &prices,
+            Path::new("."),
+        )
+        .unwrap();
+        let Some(rank) = cop_resp
+            .desecration_rankings
+            .iter()
+            .find(|r| r.mod_group == life_mg)
+        else {
+            panic!("desecration_rankings must include Life choice");
+        };
+        assert!(
+            rank.is_goal,
+            "base Life 100 (>= 95) + FireRes must be recognized as goal"
+        );
+        let Some(next_item) = rank.next_item.as_ref() else {
+            panic!("Well of Souls choice must synthesize next_item");
+        };
+        assert_eq!(next_item.quality, 20);
+        assert_eq!(next_item.catalyst_type, Some(CatalystKind::Life));
+        let Some(revealed_life) = next_item.affixes.iter().find(|a| a.mod_group == life_mg) else {
+            panic!("next_item must contain revealed Life affix");
+        };
+        assert_eq!(
+            revealed_life.rolled_value,
+            Some(120),
+            "Well of Souls Reveal of base Life 100 on +20% Life ring must produce displayed 120 in next_item"
+        );
+
+        // Next Copilot lookup with `next_item` must unscale 120 -> 100 and preserve achieved goal!
+        let next_cop = evaluate_copilot_step(
+            &CopilotStepRequest {
+                solve_request: solve_req,
+                live_item: next_item.clone(),
+                desecration_choices: Vec::new(),
+                cached_solve_id: None,
+                strategy_kind: Some(StrategyKind::Cheapest),
+            },
+            &cat,
+            &[],
+            &prices,
+            Path::new("."),
+        )
+        .unwrap();
+        assert!(
+            next_cop.done,
+            "subsequent Copilot lookup on revealed next_item (displayed 120 at +20% -> base 100 >= 95) must preserve achieved threshold and report done=true"
+        );
     }
 }

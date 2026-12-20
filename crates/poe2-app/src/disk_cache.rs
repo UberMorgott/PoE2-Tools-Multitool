@@ -26,8 +26,8 @@ use crate::catalog_bridge::{SolveRequest, WandCatalogDto, find_item_class_spec};
 use crate::server::{CachedSolvedBundle, RuntimeDataSnapshot};
 
 const P2SC_MAGIC: [u8; 4] = *b"P2SC";
-// v6: Patch10 Forgemark actions and class-specific material prices.
-const P2SC_VERSION: u32 = 6;
+// v7: initial-catalyst quality layer state map (`init_quality_key_to_state_pairs`).
+const P2SC_VERSION: u32 = 7;
 const HEADER_LEN: usize = 16;
 
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -493,6 +493,7 @@ fn write_bundle_to_file(path: &Path, bundle: &CachedSolvedBundle) -> Result<(), 
     };
     let (graph_meta, action_meta_indices, key_to_state_pairs, expanded_states) =
         bundle.built.export_persisted_parts();
+    let init_quality_key_to_state_pairs = bundle.built.init_quality_key_to_state_pairs();
     let meta = DiskCacheBundleMeta {
         item_class_id: bundle.item_class_id.to_owned(),
         original_req: bundle.original_req.clone(),
@@ -548,6 +549,8 @@ fn write_bundle_to_file(path: &Path, bundle: &CachedSolvedBundle) -> Result<(), 
             .map_err(|_| "num_affix_defs overflows u32".to_owned())?;
         let num_key_to_state = u32::try_from(key_to_state_pairs.len())
             .map_err(|_| "key_to_state overflows u32".to_owned())?;
+        let num_init_quality_key_to_state = u32::try_from(init_quality_key_to_state_pairs.len())
+            .map_err(|_| "init_quality_key_to_state overflows u32".to_owned())?;
 
         (|| -> std::io::Result<()> {
             w.write_u32(g.start_state)?;
@@ -615,6 +618,12 @@ fn write_bundle_to_file(path: &Path, bundle: &CachedSolvedBundle) -> Result<(), 
 
             w.write_u32(num_key_to_state)?;
             for &(raw_k, sid) in &key_to_state_pairs {
+                w.write_u128(raw_k)?;
+                w.write_u32(sid)?;
+            }
+
+            w.write_u32(num_init_quality_key_to_state)?;
+            for &(raw_k, sid) in &init_quality_key_to_state_pairs {
                 w.write_u128(raw_k)?;
                 w.write_u32(sid)?;
             }
@@ -877,6 +886,19 @@ fn read_bundle_from_file(
         key_to_state_pairs.push((raw_k, sid));
     }
 
+    let num_init_quality_key_to_state = r.read_u32()? as usize;
+    if num_init_quality_key_to_state > MAX_STATES {
+        return Err(format!(
+            "num_init_quality_key_to_state {num_init_quality_key_to_state} out of bounds"
+        ));
+    }
+    let mut init_quality_key_to_state_pairs = Vec::with_capacity(num_init_quality_key_to_state);
+    for _ in 0..num_init_quality_key_to_state {
+        let raw_k = r.read_u128()?;
+        let sid = r.read_u32()?;
+        init_quality_key_to_state_pairs.push((raw_k, sid));
+    }
+
     // 4. Policies.
     let num_policies = r.read_u32()? as usize;
     if num_policies > MAX_POLICIES {
@@ -950,12 +972,13 @@ fn read_bundle_from_file(
         start_state,
         goal_state,
     };
-    let built = BuiltWandGraph::from_persisted_parts(
+    let built = BuiltWandGraph::from_persisted_parts_with_init_quality(
         graph,
         affix_defs,
         expanded_states,
         &action_meta_indices,
         &key_to_state_pairs,
+        &init_quality_key_to_state_pairs,
         meta.graph_meta,
     )
     .map_err(|e| format!("persisted graph validation failed: {e}"))?;
@@ -1147,6 +1170,8 @@ mod tests {
                 astrid_socketed: false,
                 has_open_augment_socket: false,
                 can_add_augment_socket: true,
+                quality: 0,
+                catalyst_type: None,
                 lock_seed: None,
             },
             desecration_choices: vec![],
@@ -1292,6 +1317,211 @@ mod tests {
         // Fresh invalidation removes the file cleanly.
         mgr.invalidate(&dir);
         assert!(!cache_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn p2sc_v7_preserves_init_quality_layer_and_rejects_v6() {
+        let dir = temp_cache_dir("v7_init_quality");
+        let state =
+            crate::server::AppState::initialize(dir.clone(), "tok".to_owned(), 0, None).unwrap();
+        let snap = state.current_data_snapshot().unwrap();
+
+        let ring_cat = poe2_data::CatalogData {
+            base_items: vec![poe2_data::BaseItemRecord {
+                id: "Metadata/Items/Rings/RingBreach".to_owned(),
+                name_en: "Breach Ring".to_owned(),
+                name_ru: Some("Кольцо Разлома".to_owned()),
+                item_class_id: "Ring".to_owned(),
+                inherits_from: String::new(),
+                drop_level: 1,
+                mod_domain: 1,
+                tags: vec!["ring".to_owned(), "default".to_owned()],
+                dds_icon: None,
+                implicit_mods_en: vec!["+20% to Maximum Quality".to_owned()],
+                implicit_mods_ru: vec![],
+            }],
+            mods: vec![
+                poe2_data::ModRecord {
+                    id: "IncreasedLife1".to_owned(),
+                    name_en: "Vigorous".to_owned(),
+                    name_ru: Some("Крепкий".to_owned()),
+                    generation_type: 1,
+                    domain: 1,
+                    level: 1,
+                    families: vec!["IncreasedLife".to_owned()],
+                    tags: vec!["life".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![poe2_data::ModStatBound {
+                        stat_id: "base_maximum_life".to_owned(),
+                        min: 90,
+                        max: 100,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+                poe2_data::ModRecord {
+                    id: "FireResist1".to_owned(),
+                    name_en: "of the Salamander".to_owned(),
+                    name_ru: Some("Саламандры".to_owned()),
+                    generation_type: 2,
+                    domain: 1,
+                    level: 1,
+                    families: vec!["FireResist".to_owned()],
+                    tags: vec!["fire".to_owned()],
+                    spawn_weights: vec![poe2_data::SpawnWeightRule {
+                        tag_id: "ring".to_owned(),
+                        weight: 1000,
+                    }],
+                    stats: vec![poe2_data::ModStatBound {
+                        stat_id: "base_fire_damage_resistance_%".to_owned(),
+                        min: 30,
+                        max: 35,
+                    }],
+                    is_essence_only: false,
+                    spawn_level_override: 0,
+                },
+            ],
+            ..poe2_data::CatalogData::default()
+        };
+
+        let dto = build_item_catalog_dto("Ring", &ring_cat, &[], &snap.prices, &dir);
+        let base_id = dto.bases[0].base_id;
+        let base_name_en = dto.bases[0].name_en.clone();
+        let base_name_ru = dto.bases[0].name_ru.clone();
+        let life_mod_group = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id.contains("maximum_life"))
+            .unwrap()
+            .mod_group;
+
+        let fire_mod_group = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id.contains("fire_damage_resistance"))
+            .unwrap()
+            .mod_group;
+
+        let mut req: SolveRequest = serde_json::from_value(serde_json::json!({})).unwrap();
+        req.item_class = Some("Ring".to_owned());
+        req.allowed_base_ids = vec![base_id];
+        req.ilvl = 82;
+        req.auto_ilvl = false;
+        req.auto_base = false;
+        req.allow_fracturing = false;
+        req.allow_desecration = false;
+        req.allow_catalysing = true;
+        req.keep_base = true;
+        req.current_item = Some(CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base_id),
+            ilvl: Some(82),
+            affixes: vec![crate::catalog_bridge::CurrentAffixInput {
+                mod_group: fire_mod_group,
+                tier: 1,
+                roll_class: 0,
+                provenance: poe2_core::Provenance::Normal,
+                rolled_value: Some(32),
+                is_crafted: false,
+                special: poe2_core::AffixSpecial::None,
+                slot: Some(poe2_core::AffixSlot::Suffix),
+            }],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            quality: 20,
+            catalyst_type: Some(poe2_core::CatalystKind::Life),
+            lock_seed: None,
+        });
+        req.max_states = 512;
+        req.mc_rollouts = 16;
+        req.required = vec![SolveModReqInput {
+            mod_group: life_mod_group,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_value: None,
+            allow_essence_equivalents: false,
+        }];
+
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req,
+            base_id,
+            Some(82),
+            &ring_cat,
+            &[],
+            &snap.prices,
+            &dto,
+        )
+        .unwrap();
+        let solved = solve_wand_craft_with_policies(&pool, &cfg, None).unwrap();
+        let mut orig_init_pairs = solved.built.init_quality_key_to_state_pairs();
+        orig_init_pairs.sort_unstable();
+        assert!(
+            !orig_init_pairs.is_empty(),
+            "Ring with starting_quality=20 Life catalyst must populate init_quality_key_to_state"
+        );
+
+        let req_json = serde_json::to_string(&req).unwrap();
+        let solve_id = "solve-p2sc-v7-init-quality".to_owned();
+        let orig_bundle = CachedSolvedBundle {
+            solve_id: solve_id.clone(),
+            data_revision: snap.revision,
+            data_snapshot: Arc::clone(&snap),
+            item_class_id: "Ring",
+            original_req: req.clone(),
+            final_req: req,
+            original_req_json: req_json.clone(),
+            final_req_json: req_json,
+            built: solved.built,
+            pool,
+            config: cfg,
+            dto,
+            best_base_id: base_id,
+            best_base_name_en: base_name_en,
+            best_base_name_ru: base_name_ru,
+            effective_ilvl: 82,
+            divine_to_exalted: snap.prices.divine_to_exalted,
+            policies: solved.policies,
+        };
+
+        let mgr = DiskCacheManager::new();
+        let write_gen = mgr.next_write_gen();
+        assert!(mgr.write_if_current(&dir, write_gen, &orig_bundle).unwrap());
+
+        let expected_id = DiskCacheIdentity {
+            solve_id,
+            snapshot_id: snap.snapshot_meta.id,
+            catalog_sig: snap.catalog_sig.clone(),
+            weights_hash: snap.weights_hash,
+            league: snap.prices.league.clone(),
+        };
+        let loaded = mgr
+            .load_matching(&dir, &expected_id, &snap)
+            .expect("v7 P2SC file must reload cleanly");
+        let mut loaded_init_pairs = loaded.built.init_quality_key_to_state_pairs();
+        loaded_init_pairs.sort_unstable();
+        assert_eq!(
+            orig_init_pairs, loaded_init_pairs,
+            "v7 round-trip must preserve init_quality_key_to_state verbatim"
+        );
+
+        // Downgrading the header version to v6 MUST be rejected cleanly.
+        let cache_path = DiskCacheManager::cache_path(&dir);
+        let mut bytes = fs::read(&cache_path).unwrap();
+        bytes[4..8].copy_from_slice(&6u32.to_le_bytes());
+        fs::write(&cache_path, &bytes).unwrap();
+        assert!(
+            mgr.load_matching(&dir, &expected_id, &snap).is_none(),
+            "v6 P2SC header must be rejected by v7 loader"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

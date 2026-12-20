@@ -12,8 +12,10 @@ pub use clipboard::{
 };
 pub use goal::{AffixGroupReq, GoalSpec, ModRequirement};
 pub use item::{
-    AffixDef, AffixId, AffixSlot, AffixSpecial, AugmentSocketState, BoneTier, CurrencyId,
-    ItemFlags, ItemKey, LichTarget, Provenance, Rarity, RuleProfile,
+    AffixDef, AffixId, AffixSlot, AffixSpecial, AugmentSocketState, BoneTier, CatalystKind,
+    CurrencyId, ItemFlags, ItemKey, LichTarget, Provenance, Rarity, RuleProfile,
+    catalysing_target_qualities, catalyst_extra_units, catalyst_weight_multiplier,
+    parse_max_quality_bonus_from_implicit_mods,
 };
 pub use market::{
     CatalogIconEntry, DisplayCurrency, ItemSlotSize, PriceBook, PriceConfidence, PriceQuote,

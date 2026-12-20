@@ -391,6 +391,8 @@ fn base_req(item_class: &str, ilvl: u8, max_states: usize, regime: EconomyRegime
         rule_profile: RuleProfile::Patch05,
         allow_hinekora_lock: false,
         allow_catalysing: item_class_supports_catalysing(item_class),
+        starting_quality: 0,
+        starting_catalyst: None,
         allow_legacy_omens: false,
         allow_astrids_creativity: false,
         allow_putrefaction: false,
@@ -462,6 +464,7 @@ fn mk_family(
         name_ru: name.to_owned(),
         slot,
         tag_mask,
+        max_quality_bonus: 0,
         tiers,
     }
 }
@@ -520,6 +523,9 @@ fn empty_fixture_pool(prices: CurrencyPriceTable) -> CraftPool {
         allow_hinekora_lock: false,
         allow_catalysing: false,
         catalyst_weight_mult: 5.0,
+        base_max_quality: 20,
+        starting_quality: 0,
+        starting_catalyst: None,
         allow_legacy_omens: false,
         allow_lich_omens: true,
         has_rerollable_implicit: true,
@@ -1546,6 +1552,7 @@ fn build_focused_meta_fixtures(regimes: &[EconomyRegime], max_states: usize) -> 
                     alt_targets: Vec::new(),
                     target_roll_class: None,
                     is_abyss_mark: false,
+                    max_quality_bonus: 0,
                     price: 12.0 * regime.white_base_mult(),
                 },
                 EssenceSpec {
@@ -1558,6 +1565,7 @@ fn build_focused_meta_fixtures(regimes: &[EconomyRegime], max_states: usize) -> 
                     alt_targets: Vec::new(),
                     target_roll_class: None,
                     is_abyss_mark: false,
+                    max_quality_bonus: 0,
                     price: 12.0 * regime.white_base_mult(),
                 },
             ];
@@ -1683,6 +1691,7 @@ fn build_focused_meta_fixtures(regimes: &[EconomyRegime], max_states: usize) -> 
                 alt_targets: Vec::new(),
                 target_roll_class: None,
                 is_abyss_mark: false,
+                max_quality_bonus: 0,
                 price: 15.0 * mult,
             }];
             p.entry_bases = vec![EntryBaseOffer {
@@ -3241,6 +3250,8 @@ fn build_problem_suite(
                             astrid_socketed: false,
                             has_open_augment_socket: false,
                             can_add_augment_socket: item_class_supports_astrid(class_id),
+                            quality: 0,
+                            catalyst_type: None,
                             lock_seed: None,
                         });
                         req.required = vec![

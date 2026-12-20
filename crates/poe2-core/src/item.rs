@@ -372,6 +372,293 @@ pub enum AffixSpecial {
     PendingForgemark { kind: u8 },
 }
 
+/// Breach Catalyst quality types used by `Omen of Catalysing Exaltation` on Rings & Amulets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum CatalystKind {
+    Attack = 0,
+    Attribute = 1,
+    Caster = 2,
+    Chaos = 3,
+    Cold = 4,
+    Defences = 5,
+    Fire = 6,
+    Life = 7,
+    Lightning = 8,
+    Mana = 9,
+    Minion = 10,
+    Physical = 11,
+    Speed = 12,
+}
+
+impl CatalystKind {
+    pub const ALL: [Self; 13] = [
+        Self::Attack,
+        Self::Attribute,
+        Self::Caster,
+        Self::Chaos,
+        Self::Cold,
+        Self::Defences,
+        Self::Fire,
+        Self::Life,
+        Self::Lightning,
+        Self::Mana,
+        Self::Minion,
+        Self::Physical,
+        Self::Speed,
+    ];
+
+    /// Corresponding bit in `tags_to_mask` (`poe2-app::catalog_bridge::tags_to_mask`).
+    #[must_use]
+    pub const fn tag_bit(self) -> u64 {
+        match self {
+            Self::Caster => 1 << 0,
+            Self::Lightning => 1 << 3,
+            Self::Cold => 1 << 4,
+            Self::Fire => 1 << 5,
+            Self::Chaos => 1 << 6,
+            Self::Speed => 1 << 7,
+            Self::Mana => 1 << 9,
+            Self::Attribute => 1 << 10,
+            Self::Physical => 1 << 12,
+            Self::Minion => 1 << 13,
+            Self::Life => 1 << 14,
+            Self::Defences => 1 << 15,
+            Self::Attack => 1 << 16,
+        }
+    }
+
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Attack => "reaver-catalyst",
+            Self::Attribute => "adaptive-catalyst",
+            Self::Caster => "sibilant-catalyst",
+            Self::Chaos => "chayulas-catalyst",
+            Self::Cold => "tuls-catalyst",
+            Self::Defences => "carapace-catalyst",
+            Self::Fire => "xophs-catalyst",
+            Self::Life => "flesh-catalyst",
+            Self::Lightning => "eshs-catalyst",
+            Self::Mana => "neural-catalyst",
+            Self::Minion => "necrotic-catalyst",
+            Self::Physical => "uul-netols-catalyst",
+            Self::Speed => "skittering-catalyst",
+        }
+    }
+
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        let trimmed = slug.trim();
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.slug().eq_ignore_ascii_case(trimmed))
+    }
+
+    #[must_use]
+    pub const fn names(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Attack => ("Reaver Catalyst", "Разбойничий катализатор"),
+            Self::Attribute => ("Adaptive Catalyst", "Адаптивный катализатор"),
+            Self::Caster => ("Sibilant Catalyst", "Свистящий катализатор"),
+            Self::Chaos => ("Chayula's Catalyst", "Катализатор Чаюлы"),
+            Self::Cold => ("Tul's Catalyst", "Катализатор Тул"),
+            Self::Defences => ("Carapace Catalyst", "Панцирный катализатор"),
+            Self::Fire => ("Xoph's Catalyst", "Катализатор Ксофа"),
+            Self::Life => ("Flesh Catalyst", "Плотский катализатор"),
+            Self::Lightning => ("Esh's Catalyst", "Катализатор Иш"),
+            Self::Mana => ("Neural Catalyst", "Невральный катализатор"),
+            Self::Minion => ("Necrotic Catalyst", "Некротический катализатор"),
+            Self::Physical => ("Uul-Netol's Catalyst", "Катализатор Уул-Нетол"),
+            Self::Speed => ("Skittering Catalyst", "Шуршащий катализатор"),
+        }
+    }
+
+    #[must_use]
+    pub const fn name_en(self) -> &'static str {
+        self.names().0
+    }
+
+    #[must_use]
+    pub const fn name_ru(self) -> &'static str {
+        self.names().1
+    }
+
+    /// Exact English clipboard quality label from Steam `alternatequalitytypes.datc64`.
+    #[must_use]
+    pub const fn clipboard_label_en(self) -> &'static str {
+        match self {
+            Self::Attack => "Attack Modifiers",
+            Self::Attribute => "Attribute Modifiers",
+            Self::Caster => "Caster Modifiers",
+            Self::Chaos => "Chaos Modifiers",
+            Self::Cold => "Cold Modifiers",
+            Self::Defences => "Defence Modifiers",
+            Self::Fire => "Fire Modifiers",
+            Self::Life => "Life Modifiers",
+            Self::Lightning => "Lightning Modifiers",
+            Self::Mana => "Mana Modifiers",
+            Self::Minion => "Minion Modifiers",
+            Self::Physical => "Physical Modifiers",
+            Self::Speed => "Speed Modifiers",
+        }
+    }
+
+    /// Exact Russian clipboard quality label from Steam `alternatequalitytypes.datc64`.
+    #[must_use]
+    pub const fn clipboard_label_ru(self) -> &'static str {
+        match self {
+            Self::Attack => "свойства атак",
+            Self::Attribute => "свойства характеристик",
+            Self::Caster => "чародейские свойства",
+            Self::Chaos => "свойства урона хаосом",
+            Self::Cold => "свойства урона от холода",
+            Self::Defences => "защитные свойства",
+            Self::Fire => "свойства урона от огня",
+            Self::Life => "свойства здоровья",
+            Self::Lightning => "свойства урона от молнии",
+            Self::Mana => "свойства маны",
+            Self::Minion => "свойства приспешников",
+            Self::Physical => "физические свойства",
+            Self::Speed => "свойства скорости",
+        }
+    }
+
+    /// Matches a clipboard parenthetical quality label (EN or RU, case-insensitive).
+    #[must_use]
+    pub fn from_clipboard_label(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        for kind in Self::ALL {
+            if trimmed.eq_ignore_ascii_case(kind.clipboard_label_en())
+                || trimmed == kind.clipboard_label_ru()
+            {
+                return Some(kind);
+            }
+        }
+        if trimmed.eq_ignore_ascii_case("Defences Modifiers") {
+            return Some(Self::Defences);
+        }
+        let lower = trimmed.to_lowercase();
+        for kind in Self::ALL {
+            if lower == kind.clipboard_label_ru() {
+                return Some(kind);
+            }
+        }
+        if lower == "свойства чар" {
+            return Some(Self::Caster);
+        }
+        None
+    }
+}
+
+/// Computes the `PoE` 2 `Omen of Catalysing Exaltation` weight multiplier at `quality`%
+/// given the configured multiplier at `20%` quality (`base_mult_at_20`).
+///
+/// Piecewise linear scaling: `0.20 * min(q, 20) + 0.12 * max(q - 20, 0)`, normalized by `4.0`
+/// so `quality == 20` reproduces `base_mult_at_20`. Zero heap allocations.
+#[must_use]
+pub fn catalyst_weight_multiplier(base_mult_at_20: f64, quality: u8) -> f64 {
+    if quality == 0 || !base_mult_at_20.is_finite() || base_mult_at_20 <= 1.0 {
+        return 1.0;
+    }
+    let q = f64::from(quality);
+    let scale = (base_mult_at_20 - 1.0) / 4.0;
+    1.0 + scale * (0.20 * q.min(20.0) + 0.12 * (q - 20.0).max(0.0))
+}
+
+/// Extra catalyst units required to reach `target_quality` of `target_kind`, crediting
+/// existing quality only when the item already has matching `target_kind` catalyst quality.
+/// Zero heap allocations.
+#[must_use]
+pub const fn catalyst_extra_units(
+    target_quality: u8,
+    target_kind: CatalystKind,
+    existing_quality: u8,
+    existing_kind: Option<CatalystKind>,
+) -> u8 {
+    match existing_kind {
+        Some(kind) if kind as u8 == target_kind as u8 && existing_quality > 0 => {
+            target_quality.saturating_sub(existing_quality)
+        }
+        _ => target_quality,
+    }
+}
+
+/// Deduplicated, sorted reachable catalyst quality levels (`> 0`) for `target_kind` without
+/// downgrading matching existing catalyst quality. Zero heap allocations.
+#[must_use]
+pub const fn catalysing_target_qualities(
+    max_quality: u8,
+    target_kind: CatalystKind,
+    existing_quality: u8,
+    existing_kind: Option<CatalystKind>,
+) -> ([u8; 3], usize) {
+    let mut out = [0u8; 3];
+    let mut len = 0usize;
+    let matches_existing = match existing_kind {
+        Some(kind) => kind as u8 == target_kind as u8 && existing_quality > 0,
+        None => false,
+    };
+
+    if matches_existing {
+        out[len] = existing_quality;
+        len += 1;
+        if 20 > existing_quality && 20 < max_quality {
+            out[len] = 20;
+            len += 1;
+        }
+        if max_quality > existing_quality {
+            out[len] = max_quality;
+            len += 1;
+        }
+    } else if max_quality > 0 {
+        let base = if max_quality < 20 { max_quality } else { 20 };
+        out[len] = base;
+        len += 1;
+        if max_quality > 20 {
+            out[len] = max_quality;
+            len += 1;
+        }
+    }
+
+    (out, len)
+}
+
+/// Parses `"+N% to Maximum Quality"` implicit bonus lines (case-insensitive, sum capped to `u8`).
+/// Zero heap allocations.
+#[must_use]
+pub fn parse_max_quality_bonus_from_implicit_mods(implicit_mods_en: &[String]) -> u8 {
+    const NEEDLE: &[u8] = b"to maximum quality";
+
+    let mut total = 0u8;
+    for raw in implicit_mods_en {
+        for line in raw.lines() {
+            let bytes = line.as_bytes();
+            let Some(idx) = bytes
+                .windows(NEEDLE.len())
+                .position(|w| w.eq_ignore_ascii_case(NEEDLE))
+            else {
+                continue;
+            };
+            let before = line[..idx].trim_end();
+            let Some(before_pct) = before.strip_suffix('%') else {
+                continue;
+            };
+            let token = before_pct.split_whitespace().next_back().unwrap_or("");
+            let num_str = token.split('(').next().unwrap_or("");
+            let num_str = num_str.strip_prefix('+').unwrap_or(num_str);
+            if let Ok(val) = num_str.parse::<u16>() {
+                total = total.saturating_add(val.min(u16::from(u8::MAX)) as u8);
+            }
+        }
+    }
+    total
+}
+
 /// Compact static metadata for a single interned affix (indexed by `AffixId::as_usize()`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub struct AffixDef {
@@ -939,5 +1226,146 @@ mod tests {
         );
         let ok_key = ItemKey::deserialize(U128Deserializer::<DeError>::new(valid_key.raw()));
         assert_eq!(ok_key, Ok(valid_key));
+    }
+
+    #[test]
+    fn catalyst_kind_metadata_and_label_roundtrip() {
+        assert_eq!(CatalystKind::ALL.len(), 13);
+        for (idx, kind) in CatalystKind::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(kind as u8), idx);
+            assert_eq!(CatalystKind::from_slug(kind.slug()), Some(kind));
+            assert_eq!(
+                CatalystKind::from_slug(&kind.slug().to_ascii_uppercase()),
+                Some(kind)
+            );
+            assert_eq!(kind.name_en(), kind.names().0);
+            assert_eq!(kind.name_ru(), kind.names().1);
+            assert_eq!(
+                CatalystKind::from_clipboard_label(kind.clipboard_label_en()),
+                Some(kind)
+            );
+            assert_eq!(
+                CatalystKind::from_clipboard_label(&kind.clipboard_label_en().to_ascii_lowercase()),
+                Some(kind)
+            );
+            assert_eq!(
+                CatalystKind::from_clipboard_label(kind.clipboard_label_ru()),
+                Some(kind)
+            );
+            assert_eq!(
+                CatalystKind::from_clipboard_label(&kind.clipboard_label_ru().to_uppercase()),
+                Some(kind)
+            );
+        }
+        assert_eq!(
+            CatalystKind::from_clipboard_label("Defences Modifiers"),
+            Some(CatalystKind::Defences)
+        );
+        assert_eq!(
+            CatalystKind::from_clipboard_label("  свойства чар  "),
+            Some(CatalystKind::Caster)
+        );
+        assert_eq!(
+            CatalystKind::from_clipboard_label("Unknown Modifiers"),
+            None
+        );
+        assert_eq!(CatalystKind::from_slug("unknown-catalyst"), None);
+    }
+
+    #[test]
+    fn catalyst_weight_multiplier_piecewise_curve() {
+        let base = 5.0; // scale = 1.0
+        let cases: &[(u8, f64)] = &[
+            (0, 1.0),
+            (10, 3.0),
+            (20, 5.0),
+            (40, 7.4),
+            (45, 8.0),
+            (60, 9.8),
+            (65, 10.4),
+        ];
+        for &(q, expected) in cases {
+            let actual = catalyst_weight_multiplier(base, q);
+            assert!(
+                (actual - expected).abs() < 1e-12,
+                "q={q}: expected {expected}, got {actual}"
+            );
+        }
+        assert!((catalyst_weight_multiplier(1.0, 20) - 1.0).abs() < 1e-12);
+        assert!((catalyst_weight_multiplier(0.5, 40) - 1.0).abs() < 1e-12);
+        assert!((catalyst_weight_multiplier(f64::NAN, 20) - 1.0).abs() < 1e-12);
+        assert!((catalyst_weight_multiplier(f64::INFINITY, 20) - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn catalyst_extra_units_and_target_qualities() {
+        // 32% Caster already on 40% Breach Ring -> [32, 40], NOT 20.
+        let (qs, len) =
+            catalysing_target_qualities(40, CatalystKind::Caster, 32, Some(CatalystKind::Caster));
+        assert_eq!(&qs[..len], &[32, 40]);
+        assert_eq!(
+            catalyst_extra_units(32, CatalystKind::Caster, 32, Some(CatalystKind::Caster)),
+            0
+        );
+        assert_eq!(
+            catalyst_extra_units(40, CatalystKind::Caster, 32, Some(CatalystKind::Caster)),
+            8
+        );
+
+        // 0% on 45% ring -> [20, 45].
+        let (qs, len) = catalysing_target_qualities(45, CatalystKind::Caster, 0, None);
+        assert_eq!(&qs[..len], &[20, 45]);
+        assert_eq!(catalyst_extra_units(20, CatalystKind::Caster, 0, None), 20);
+        assert_eq!(catalyst_extra_units(45, CatalystKind::Caster, 0, None), 45);
+
+        // 20% Fire targeting Caster on 40% ring -> [20, 40], paying full cost.
+        let (qs, len) =
+            catalysing_target_qualities(40, CatalystKind::Caster, 20, Some(CatalystKind::Fire));
+        assert_eq!(&qs[..len], &[20, 40]);
+        assert_eq!(
+            catalyst_extra_units(20, CatalystKind::Caster, 20, Some(CatalystKind::Fire)),
+            20
+        );
+        assert_eq!(
+            catalyst_extra_units(40, CatalystKind::Caster, 20, Some(CatalystKind::Fire)),
+            40
+        );
+
+        // 10% matching on 40% ring -> [10, 20, 40].
+        let (qs, len) =
+            catalysing_target_qualities(40, CatalystKind::Life, 10, Some(CatalystKind::Life));
+        assert_eq!(&qs[..len], &[10, 20, 40]);
+
+        // max_quality == 0 with no existing quality -> empty.
+        let (qs, len) = catalysing_target_qualities(0, CatalystKind::Life, 0, None);
+        assert_eq!(&qs[..len], &[]);
+    }
+
+    #[test]
+    fn parse_max_quality_bonus_from_implicit_mods_handles_cases() {
+        assert_eq!(parse_max_quality_bonus_from_implicit_mods(&[]), 0);
+        assert_eq!(
+            parse_max_quality_bonus_from_implicit_mods(&["+20% to Maximum Quality".to_owned()]),
+            20
+        );
+        assert_eq!(
+            parse_max_quality_bonus_from_implicit_mods(&["+25% to maximum quality".to_owned()]),
+            25
+        );
+        assert_eq!(
+            parse_max_quality_bonus_from_implicit_mods(&[
+                "+20% to Maximum Quality".to_owned(),
+                "+25% to Maximum Quality".to_owned(),
+                "+30% to Fire Resistance".to_owned(),
+            ]),
+            45
+        );
+        assert_eq!(
+            parse_max_quality_bonus_from_implicit_mods(&[
+                "+200% to Maximum Quality".to_owned(),
+                "+100% to Maximum Quality".to_owned(),
+            ]),
+            u8::MAX
+        );
     }
 }

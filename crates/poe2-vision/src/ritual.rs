@@ -364,9 +364,16 @@ impl GridMaps {
     ) -> bool {
         let col0_x1 = (ox + cell_w).round() as usize;
         let col11_x0 = (ox + f64::from(RITUAL_GRID_COLS - 1) * cell_w).round() as usize;
-        let col0_h = self.col_mean_h(best_ly, x0, col0_x1);
         let col11_h = self.col_mean_h(best_ly, col11_x0, x1);
-        if col0_h.min(col11_h) < 6.0 {
+        if col11_h < 6.0 {
+            return false;
+        }
+        let mut col0_h = self.col_mean_h(best_ly, x0, col0_x1);
+        if col0_h < 6.0 {
+            // Decorated/deferred Omen borders in col 0 can shift horizontal ridge rows by 1-2px.
+            col0_h = self.col_mean_h_local_max(best_ly, x0, col0_x1, 2);
+        }
+        if col0_h < 6.0 {
             return false;
         }
         if ox >= cell_w + (slack as f64) {
@@ -405,6 +412,33 @@ impl GridMaps {
         let sum: f64 = best_ly
             .iter()
             .map(|&ly| f64::from(self.h_seg(ly, cx0, cx1)) / cw)
+            .sum();
+        sum / (best_ly.len() as f64)
+    }
+
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn col_mean_h_local_max(
+        &self,
+        best_ly: &[usize; (RITUAL_GRID_ROWS as usize) + 1],
+        cx0: usize,
+        cx1: usize,
+        radius: usize,
+    ) -> f64 {
+        if cx1 <= cx0 {
+            return 0.0;
+        }
+        let cw = (cx1 - cx0) as f64;
+        let max_y = self.h.saturating_sub(1);
+        let sum: f64 = best_ly
+            .iter()
+            .map(|&ly| {
+                let mut best = 0u32;
+                for dy in ly.saturating_sub(radius)..=(ly + radius).min(max_y) {
+                    best = best.max(self.h_seg(dy, cx0, cx1));
+                }
+                f64::from(best) / cw
+            })
             .sum();
         sum / (best_ly.len() as f64)
     }
@@ -1802,7 +1836,9 @@ const COARSE_SIDE: usize = 8;
 const COARSE_LEN: usize = COARSE_SIDE * COARSE_SIDE;
 const SHORTLIST_BYPASS_THRESHOLD: usize = 48;
 const SHORTLIST_TOP_K: usize = 32;
+const SHORTLIST_TOP_K_1X1: usize = 192;
 const SHORTLIST_MAX_KEEP: usize = 96;
+const SHORTLIST_MAX_KEEP_1X1: usize = 192;
 const SHORTLIST_TIE_WINDOW: f32 = 0.18;
 
 /// Visual match confidence tier for [`IconMatch`].
@@ -3195,7 +3231,7 @@ impl PreparedIconBank {
         }
 
         // Evaluate ±1px shift-tolerant 8x8 coarse patches so thin diagonal 1x1 icons
-        // (e.g. Scroll of Wisdom) never drop out of the top-96 shortlist under 1px misalignment.
+        // (e.g. Scroll of Wisdom) never drop out of the shortlist under 1px misalignment.
         let mut shifted_patches = [([0.0f32; COARSE_LEN], [[0.0f32; 3]; COARSE_LEN]); 9];
         let mut p_idx = 0usize;
         for dy in 0..3usize {
@@ -3220,15 +3256,18 @@ impl PreparedIconBank {
             .collect();
         ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-        let cutoff_idx = SHORTLIST_TOP_K.min(ranked.len()) - 1;
+        let (top_k, max_keep) = if slot_size == ItemSlotSize::ONE_BY_ONE {
+            (SHORTLIST_TOP_K_1X1, SHORTLIST_MAX_KEEP_1X1)
+        } else {
+            (SHORTLIST_TOP_K, SHORTLIST_MAX_KEEP)
+        };
+        let cutoff_idx = top_k.min(ranked.len()) - 1;
         let cutoff_score = ranked[cutoff_idx].1 - SHORTLIST_TIE_WINDOW;
 
         let mut keep: Vec<usize> = ranked
             .iter()
             .enumerate()
-            .take_while(|&(rank, &(_, sc))| {
-                rank < SHORTLIST_TOP_K || (rank < SHORTLIST_MAX_KEEP && sc >= cutoff_score)
-            })
+            .take_while(|&(rank, &(_, sc))| rank < top_k || (rank < max_keep && sc >= cutoff_score))
             .map(|(_, &(ti, _))| ti)
             .collect();
 
@@ -3315,14 +3354,26 @@ fn coarse_patch_from_padded_offset(
 /// Resamples `rect` inside `frame` into a `(tw + 2*pad) x (th + 2*pad)` padded patch at exact
 /// `(rect.width / tw, rect.height / th)` pixel scale, using box-area averaging when downscaling
 /// and pulling real surrounding pixels from `frame` for the border ring.
+pub(crate) fn resample_padded_from_frame(
+    frame: &FrameSnapshot,
+    rect: Rect,
+    tw: u32,
+    th: u32,
+    pad: usize,
+) -> FrameSnapshot {
+    resample_padded_from_frame_shifted(frame, rect, 0, 0, tw, th, pad)
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-pub(crate) fn resample_padded_from_frame(
+fn resample_padded_from_frame_shifted(
     frame: &FrameSnapshot,
     rect: Rect,
+    shift_x: i32,
+    shift_y: i32,
     tw: u32,
     th: u32,
     pad: usize,
@@ -3333,14 +3384,16 @@ pub(crate) fn resample_padded_from_frame(
     let fh = frame.height as usize;
     let scale_x = f64::from(rect.width) / f64::from(tw);
     let scale_y = f64::from(rect.height) / f64::from(th);
+    let origin_x = f64::from(rect.x) + f64::from(shift_x);
+    let origin_y = f64::from(rect.y) + f64::from(shift_y);
     let src_stride = fw * 4;
     let dst_stride = pw * 4;
 
     if scale_x > 1.0 || scale_y > 1.0 {
         let mut x_ranges = Vec::with_capacity(pw);
         for px in 0..pw {
-            let fx0 = f64::from(rect.x) + ((px as f64) - (pad as f64)) * scale_x;
-            let fx1 = f64::from(rect.x) + ((px as f64) - (pad as f64) + 1.0) * scale_x;
+            let fx0 = origin_x + ((px as f64) - (pad as f64)) * scale_x;
+            let fx1 = origin_x + ((px as f64) - (pad as f64) + 1.0) * scale_x;
             let ix0 = (fx0.floor().max(0.0) as usize).min(fw - 1);
             let ix1 = (fx1.ceil().max(1.0) as usize).clamp(ix0 + 1, fw);
             x_ranges.push((ix0, ix1));
@@ -3348,8 +3401,8 @@ pub(crate) fn resample_padded_from_frame(
 
         let mut out = vec![0u8; pw * ph * 4];
         for py in 0..ph {
-            let fy0 = f64::from(rect.y) + ((py as f64) - (pad as f64)) * scale_y;
-            let fy1 = f64::from(rect.y) + ((py as f64) - (pad as f64) + 1.0) * scale_y;
+            let fy0 = origin_y + ((py as f64) - (pad as f64)) * scale_y;
+            let fy1 = origin_y + ((py as f64) - (pad as f64) + 1.0) * scale_y;
             let row_y0 = (fy0.floor().max(0.0) as usize).min(fh - 1);
             let row_y1 = (fy1.ceil().max(1.0) as usize).clamp(row_y0 + 1, fh);
             let dst_row = &mut out[py * dst_stride..(py + 1) * dst_stride];
@@ -3392,8 +3445,7 @@ pub(crate) fn resample_padded_from_frame(
 
     let mut x_lut = Vec::with_capacity(pw);
     for px in 0..pw {
-        let fx = (f64::from(rect.x) + ((px as f64) - (pad as f64) + 0.5) * scale_x - 0.5)
-            .clamp(0.0, max_x);
+        let fx = (origin_x + ((px as f64) - (pad as f64) + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
         let x0 = fx.floor() as usize;
         let x1 = (x0 + 1).min(last_col);
         let wx = ((fx - (x0 as f64)) * 256.0).round() as u32;
@@ -3402,8 +3454,7 @@ pub(crate) fn resample_padded_from_frame(
 
     let mut out = vec![0u8; pw * ph * 4];
     for py in 0..ph {
-        let fy = (f64::from(rect.y) + ((py as f64) - (pad as f64) + 0.5) * scale_y - 0.5)
-            .clamp(0.0, max_y);
+        let fy = (origin_y + ((py as f64) - (pad as f64) + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(last_row);
         let wy = ((fy - (y0 as f64)) * 256.0).round() as u32;
@@ -3435,6 +3486,183 @@ pub(crate) fn resample_padded_from_frame(
         height: ph as u32,
         rgba: out,
     }
+}
+
+const SOURCE_PHASE_SHIFTS: [(i32, i32); 8] = [
+    (-1, 0),
+    (1, 0),
+    (0, -1),
+    (0, 1),
+    (-1, -1),
+    (1, -1),
+    (-1, 1),
+    (1, 1),
+];
+
+/// Minimum `(0, 0)` top template score required to run the 8 pre-24x24 `±1 px` phase shifts.
+/// Empty cells, rare gear, and unrelated clutter score well below this and skip phase refinement.
+const PHASE_REFINE_MIN_BASE_SCORE: f32 = 0.50;
+
+/// Minimum score lead required over any conflicting `canonical_id` that also reaches clean `High`
+/// in another `±1 px` phase; closer cross-phase ties fall back to the `(0, 0)` outcome.
+const PHASE_CROSS_ID_MIN_MARGIN: f32 = 0.03;
+
+#[inline]
+const fn is_clean_high_match(outcome: &SlotMatchOutcome) -> bool {
+    matches!(
+        outcome,
+        SlotMatchOutcome::Matched(m)
+            if matches!(m.visual_confidence, VisualConfidence::High) && !m.icon_ambiguous
+    )
+}
+
+#[inline]
+fn is_high_grade_shared_match(
+    outcome: &SlotMatchOutcome,
+    thresholds: &SlotMatchThresholds,
+) -> bool {
+    matches!(
+        outcome,
+        SlotMatchOutcome::Matched(m)
+            if m.icon_ambiguous
+                && m.score >= thresholds.high_score
+                && m.effective_margin >= thresholds.high_runner_up_margin
+    )
+}
+
+#[inline]
+fn should_run_phase_refinement(
+    slot_size: ItemSlotSize,
+    src_exceeds_target: bool,
+    base: &SlotMatchOutcome,
+    base_top_score: f32,
+    thresholds: &SlotMatchThresholds,
+) -> bool {
+    slot_size == ItemSlotSize::ONE_BY_ONE
+        && src_exceeds_target
+        && base_top_score.is_finite()
+        && base_top_score >= PHASE_REFINE_MIN_BASE_SCORE
+        && !is_clean_high_match(base)
+        && !is_high_grade_shared_match(base, thresholds)
+}
+
+struct PhaseRefinementAcc {
+    best: Option<IconMatch>,
+    best_conflicting_id_score: f32,
+}
+
+impl PhaseRefinementAcc {
+    const fn new() -> Self {
+        Self {
+            best: None,
+            best_conflicting_id_score: f32::NEG_INFINITY,
+        }
+    }
+
+    fn record(&mut self, candidate: SlotMatchOutcome) {
+        if !is_clean_high_match(&candidate) {
+            return;
+        }
+        let SlotMatchOutcome::Matched(cand) = candidate else {
+            return;
+        };
+        if let Some(ref cur) = self.best {
+            let same_id = cand.canonical_id == cur.canonical_id;
+            let better = cand
+                .score
+                .total_cmp(&cur.score)
+                .then_with(|| cand.effective_margin.total_cmp(&cur.effective_margin))
+                .then_with(|| cand.runner_up_margin.total_cmp(&cur.runner_up_margin))
+                .is_gt();
+            if same_id {
+                if better {
+                    self.best = Some(cand);
+                }
+            } else if better {
+                // `cur.score` is >= every previously seen phase score and has a different ID.
+                self.best_conflicting_id_score = cur.score;
+                self.best = Some(cand);
+            } else {
+                self.best_conflicting_id_score = self.best_conflicting_id_score.max(cand.score);
+            }
+        } else {
+            self.best = Some(cand);
+        }
+    }
+
+    fn finish(self, base: SlotMatchOutcome, base_top_score: f32) -> SlotMatchOutcome {
+        let Some(best) = self.best else {
+            return base;
+        };
+        if best.score <= base_top_score {
+            return base;
+        }
+        if self.best_conflicting_id_score.is_finite()
+            && best.score - self.best_conflicting_id_score < PHASE_CROSS_ID_MIN_MARGIN
+        {
+            return base;
+        }
+        SlotMatchOutcome::Matched(best)
+    }
+}
+
+/// Matches `rect` inside a full `frame` against `bank` using coarse shortlisting and pre-24x24
+/// `±1 px` source-space phase refinement for borderline `1x1` slots.
+pub(crate) fn match_slot_icon_in_frame_with_bank_outcome(
+    frame: &FrameSnapshot,
+    rect: Rect,
+    slot_size: ItemSlotSize,
+    bank: &PreparedIconBank,
+    config: &IconMatchConfig,
+    slot_tint: SlotTint,
+) -> SlotMatchOutcome {
+    if !frame.is_valid()
+        || frame.width == 0
+        || frame.height == 0
+        || rect.width == 0
+        || rect.height == 0
+        || bank.bucket_for(slot_size).is_empty()
+    {
+        return SlotMatchOutcome::Unmatched;
+    }
+
+    let (tw, th) = normalized_template_dims(slot_size);
+    let eval_phase = |dx: i32, dy: i32| -> (SlotMatchOutcome, f32) {
+        let padded = resample_padded_from_frame_shifted(frame, rect, dx, dy, tw, th, SHIFT_PAD);
+        let shortlist = bank.shortlist_candidates(&padded, tw, th, slot_size);
+        if shortlist.is_empty() {
+            return (SlotMatchOutcome::Unmatched, f32::NEG_INFINITY);
+        }
+        match_padded_patch_outcome_with_top_score(
+            &padded,
+            tw,
+            th,
+            slot_size,
+            bank.templates(),
+            Some(shortlist.as_ref()),
+            config,
+            slot_tint,
+            Some(bank.omen_index()),
+        )
+    };
+
+    let (base, base_top_score) = eval_phase(0, 0);
+    if !should_run_phase_refinement(
+        slot_size,
+        rect.width > tw || rect.height > th,
+        &base,
+        base_top_score,
+        &config.one_by_one,
+    ) {
+        return base;
+    }
+
+    let mut acc = PhaseRefinementAcc::new();
+    for (dx, dy) in SOURCE_PHASE_SHIFTS {
+        let (outcome, _) = eval_phase(dx, dy);
+        acc.record(outcome);
+    }
+    acc.finish(base, base_top_score)
 }
 
 /// Matches `rect` inside a full `frame` against `templates` of matching [`ItemSlotSize`],
@@ -3482,9 +3710,38 @@ fn match_slot_icon_in_frame_outcome(
 
     let (tw, th) = normalized_template_dims(slot_size);
     let padded = resample_padded_from_frame(frame, rect, tw, th, SHIFT_PAD);
-    match_padded_patch_outcome(
+    let (base, base_top_score) = match_padded_patch_outcome_with_top_score(
         &padded, tw, th, slot_size, templates, None, config, slot_tint, omen_index,
-    )
+    );
+    if !should_run_phase_refinement(
+        slot_size,
+        rect.width > tw || rect.height > th,
+        &base,
+        base_top_score,
+        &config.one_by_one,
+    ) {
+        return base;
+    }
+
+    let owned_index;
+    let omen_ref = if omen_index.is_some() {
+        omen_index
+    } else if templates.iter().any(PreparedIcon::is_omen_template) {
+        owned_index = OmenDoppelgangerIndex::build(templates);
+        Some(&owned_index)
+    } else {
+        None
+    };
+
+    let mut acc = PhaseRefinementAcc::new();
+    for (dx, dy) in SOURCE_PHASE_SHIFTS {
+        let shifted = resample_padded_from_frame_shifted(frame, rect, dx, dy, tw, th, SHIFT_PAD);
+        let outcome = match_padded_patch_outcome(
+            &shifted, tw, th, slot_size, templates, None, config, slot_tint, omen_ref,
+        );
+        acc.record(outcome);
+    }
+    acc.finish(base, base_top_score)
 }
 
 /// Matches a cropped slot patch against `templates` of matching [`ItemSlotSize`] using
@@ -3546,9 +3803,45 @@ fn match_slot_icon_outcome(
         )
     };
     let padded = pad_edge_clamped(&resized, SHIFT_PAD);
-    match_padded_patch_outcome(
+    let (base, base_top_score) = match_padded_patch_outcome_with_top_score(
         &padded, tw, th, slot_size, templates, None, config, slot_tint, omen_index,
-    )
+    );
+    if !should_run_phase_refinement(
+        slot_size,
+        slot_patch.width > tw || slot_patch.height > th,
+        &base,
+        base_top_score,
+        &config.one_by_one,
+    ) {
+        return base;
+    }
+
+    let owned_index;
+    let omen_ref = if omen_index.is_some() {
+        omen_index
+    } else if templates.iter().any(PreparedIcon::is_omen_template) {
+        owned_index = OmenDoppelgangerIndex::build(templates);
+        Some(&owned_index)
+    } else {
+        None
+    };
+
+    let full_rect = Rect {
+        x: 0,
+        y: 0,
+        width: slot_patch.width,
+        height: slot_patch.height,
+    };
+    let mut acc = PhaseRefinementAcc::new();
+    for (dx, dy) in SOURCE_PHASE_SHIFTS {
+        let shifted =
+            resample_padded_from_frame_shifted(slot_patch, full_rect, dx, dy, tw, th, SHIFT_PAD);
+        let outcome = match_padded_patch_outcome(
+            &shifted, tw, th, slot_size, templates, None, config, slot_tint, omen_ref,
+        );
+        acc.record(outcome);
+    }
+    acc.finish(base, base_top_score)
 }
 
 const ONE_BY_ONE_PADDED_DIM: usize = 24 + SHIFT_PAD * 2;
@@ -3879,7 +4172,7 @@ fn min_rgb_chroma_rmse_across_shifts(
     (best_mse.sqrt(), best_shift.0, best_shift.1)
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn match_padded_patch_outcome(
     padded: &FrameSnapshot,
     tw: u32,
@@ -3891,6 +4184,32 @@ pub(crate) fn match_padded_patch_outcome(
     slot_tint: SlotTint,
     omen_index: Option<&OmenDoppelgangerIndex>,
 ) -> SlotMatchOutcome {
+    match_padded_patch_outcome_with_top_score(
+        padded,
+        tw,
+        th,
+        slot_size,
+        templates,
+        candidate_indices,
+        config,
+        slot_tint,
+        omen_index,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn match_padded_patch_outcome_with_top_score(
+    padded: &FrameSnapshot,
+    tw: u32,
+    th: u32,
+    slot_size: ItemSlotSize,
+    templates: &[PreparedIcon],
+    candidate_indices: Option<&[usize]>,
+    config: &IconMatchConfig,
+    slot_tint: SlotTint,
+    omen_index: Option<&OmenDoppelgangerIndex>,
+) -> (SlotMatchOutcome, f32) {
     let thresholds = if slot_size == ItemSlotSize::ONE_BY_ONE {
         &config.one_by_one
     } else {
@@ -3950,6 +4269,36 @@ pub(crate) fn match_padded_patch_outcome(
         }
     }
 
+    let outcome = match_scored_patch_outcome(
+        padded_w,
+        padded_rgba,
+        slot_size,
+        templates,
+        &scored,
+        best_idx,
+        best,
+        thresholds,
+        slot_tint,
+        omen_index,
+        dynamic_excl_slice,
+    );
+    (outcome, best.score)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn match_scored_patch_outcome(
+    padded_w: usize,
+    padded_rgba: &[[u8; 4]],
+    slot_size: ItemSlotSize,
+    templates: &[PreparedIcon],
+    scored: &[(usize, PatchScore)],
+    best_idx: Option<usize>,
+    best: PatchScore,
+    thresholds: &SlotMatchThresholds,
+    slot_tint: SlotTint,
+    omen_index: Option<&OmenDoppelgangerIndex>,
+    dynamic_excl_slice: Option<&[bool]>,
+) -> SlotMatchOutcome {
     let Some(idx) = best_idx else {
         return SlotMatchOutcome::Unmatched;
     };
@@ -3973,7 +4322,7 @@ pub(crate) fn match_padded_patch_outcome(
     };
     let mut overall_second_score = f32::NEG_INFINITY;
 
-    for &(other_idx, other_ps) in &scored {
+    for &(other_idx, other_ps) in scored {
         if other_idx == idx {
             continue;
         }
@@ -4024,7 +4373,7 @@ pub(crate) fn match_padded_patch_outcome(
 
         // Any non-doppelgänger (non-Omen or unrelated Omen) competing within normal margin -> `?`.
         let mut non_doppel_second = f32::NEG_INFINITY;
-        for &(other_idx, other_ps) in &scored {
+        for &(other_idx, other_ps) in scored {
             if other_idx == idx {
                 continue;
             }
@@ -4149,7 +4498,7 @@ pub(crate) fn match_padded_patch_outcome(
             .is_some_and(|sec_idx| same_visual_family(winner, &templates[sec_idx]))
     {
         let mut non_family_second = f32::NEG_INFINITY;
-        for &(other_idx, other_ps) in &scored {
+        for &(other_idx, other_ps) in scored {
             if other_idx == idx {
                 continue;
             }
@@ -4175,7 +4524,7 @@ pub(crate) fn match_padded_patch_outcome(
             let mut top_cands = [(0usize, empty_ps); SAME_FAMILY_TOP_K];
             let mut top_len = 0usize;
 
-            for &(oi, ops) in &scored {
+            for &(oi, ops) in scored {
                 if best.score - ops.score > SAME_FAMILY_SCORE_WINDOW {
                     continue;
                 }
@@ -8178,5 +8527,947 @@ mod tests {
                 .expect("clean [240,155,70] must still match");
         assert_eq!(res_clean_vivid.canonical_id, "greater-essence-of-flames");
         assert_eq!(res_clean_vivid.visual_confidence, VisualConfidence::High);
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn has_valid_outer_columns_rescues_col0_shifted_lines_while_rejecting_stash_grids() {
+        let width = 2560usize;
+        let height = 1440usize;
+        let cell = NOMINAL_CELL_PX_1440;
+        let line_px = [72u8, 66, 56, 255];
+
+        let build_grid_frame =
+            |ox: f64, oy: f64, rows: usize, col0_shift: isize| -> FrameSnapshot {
+                let mut rgba = [14u8, 14, 18, 255].repeat(width * height);
+                let x0 = ox.round() as usize;
+                let y0 = oy.round() as usize;
+                let x1 = (ox + 12.0 * cell).round() as usize;
+                let y1 = (oy + (rows as f64) * cell).round() as usize;
+                let col0_x1 = (ox + cell).round() as usize;
+
+                for k in 0..=12usize {
+                    let lx = (ox + (k as f64) * cell).round() as usize;
+                    for y in y0..=y1 {
+                        let off = (y * width + lx) * 4;
+                        rgba[off..off + 4].copy_from_slice(&line_px);
+                    }
+                }
+                for r in 0..=rows {
+                    let ly = (oy + (r as f64) * cell).round() as usize;
+                    // Columns 1..12 sit at exact grid rows.
+                    for x in col0_x1..=x1 {
+                        let off = (ly * width + x) * 4;
+                        rgba[off..off + 4].copy_from_slice(&line_px);
+                    }
+                    // Column 0 horizontal lines shifted by ±col0_shift (mimicking decorated/deferred Omen borders).
+                    let shift = if r % 2 == 0 { col0_shift } else { -col0_shift };
+                    let col0_ly = ly.saturating_add_signed(shift).min(height - 1);
+                    for x in x0..col0_x1 {
+                        let off = (col0_ly * width + x) * 4;
+                        rgba[off..off + 4].copy_from_slice(&line_px);
+                    }
+                }
+
+                FrameSnapshot {
+                    width: width as u32,
+                    height: height as u32,
+                    rgba,
+                }
+            };
+
+        // 1. Ritual 12x10 at (410, 355) with column-0 horizontal lines shifted ±2px:
+        // exact best_ly has col0_h < 6.0, so the ±2px local-max rescue MUST accept it at (410, 355).
+        let ritual_frame = build_grid_frame(410.0, 355.0, 10, 2);
+        let maps = GridMaps::build(&ritual_frame);
+        let mut exact_ly = [0usize; 11];
+        for (r, slot) in exact_ly.iter_mut().enumerate() {
+            *slot = (355.0 + (r as f64) * cell).round() as usize;
+        }
+        let col0_x1 = (410.0 + cell).round() as usize;
+        assert!(
+            maps.col_mean_h(&exact_ly, 410, col0_x1) < 6.0,
+            "precondition: exact col0_h must be < 6.0 under ±2px col-0 shift"
+        );
+        let grid = locate_ritual_grid(&ritual_frame)
+            .expect("±2px col-0 shifted Ritual grid at (410, 355) must be rescued");
+        assert!(
+            grid.bounds.x.abs_diff(410) <= 2 && grid.bounds.y.abs_diff(355) <= 2,
+            "expected Ritual origin ~(410, 355), got ({}, {})",
+            grid.bounds.x,
+            grid.bounds.y
+        );
+
+        // 2. Right outer column invalid (col 11 missing horizontal lines) must STILL be rejected.
+        let mut bad_right = ritual_frame;
+        let col11_x0 = (410.0 + 11.0 * cell).round() as usize;
+        let x1 = (410.0 + 12.0 * cell).round() as usize;
+        for &ly in &exact_ly {
+            for dy in ly.saturating_sub(3)..=(ly + 3).min(height - 1) {
+                for x in (col11_x0 + 1)..x1 {
+                    let off = (dy * width + x) * 4;
+                    bad_right.rgba[off..off + 4].copy_from_slice(&[14, 14, 18, 255]);
+                }
+            }
+        }
+        let bad_maps = GridMaps::build(&bad_right);
+        assert!(
+            !bad_maps.has_valid_outer_columns(
+                &exact_ly,
+                410.0,
+                cell,
+                410,
+                x1,
+                355,
+                exact_ly[10],
+                0,
+            ),
+            "invalid right outer column must never be rescued"
+        );
+
+        // 3. Synthetic 12x12 stash at (410, 320) and flush-left Guild Stash at (30, 260)
+        // must STILL be rejected even with ±2px col-0 shifts.
+        let stash_12x12 = build_grid_frame(410.0, 320.0, 12, 2);
+        assert!(
+            locate_ritual_grid(&stash_12x12).is_none(),
+            "synthetic 12x12 stash grid must still return None"
+        );
+        let guild_stash = build_grid_frame(30.0, 260.0, 12, 2);
+        assert!(
+            locate_ritual_grid(&guild_stash).is_none(),
+            "flush-left Guild Stash at (30, 260) must still return None"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines
+    )]
+    fn source_phase_refinement_recovers_one_px_shifted_1x1_icon_and_keeps_omen_twins_safe() {
+        // Build a 72x72 (exact 3:1 downscale to 24x24) fine-ribbed Omen icon whose 1-source-px
+        // phase shift blurs 3px-periodic filigree across 24x24 box-area bin boundaries.
+        let synth_ribbed_omen = |gem_rgb: [u8; 3]| -> FrameSnapshot {
+            let mut rgba = vec![0u8; 72 * 72 * 4];
+            for y in 0..72i32 {
+                for x in 0..72i32 {
+                    let dx = x - 36;
+                    let dy = y - 36;
+                    let dist2 = dx * dx + dy * dy;
+                    let in_arch =
+                        (12..=60).contains(&x) && (12..=60).contains(&y) && dist2 <= 25 * 25;
+                    if !in_arch {
+                        continue;
+                    }
+                    let off = ((y as usize) * 72 + (x as usize)) * 4;
+                    let px = if dist2 <= 9 * 9 {
+                        // Central colored Omen gem distinguishing twins by hue.
+                        let boost = if (x % 3 == 0) && (y % 3 == 0) {
+                            28i32
+                        } else {
+                            0
+                        };
+                        [
+                            (i32::from(gem_rgb[0]) + boost).clamp(0, 255) as u8,
+                            (i32::from(gem_rgb[1]) + boost).clamp(0, 255) as u8,
+                            (i32::from(gem_rgb[2]) + boost).clamp(0, 255) as u8,
+                            255,
+                        ]
+                    } else {
+                        // Crisp 3px-periodic stone filigree sensitive to 1px box-area phase shifts.
+                        let bx = (x / 3) + (y / 3);
+                        let fine = if x % 3 == 0 || y % 3 == 0 {
+                            if bx % 2 == 0 { 220u8 } else { 36u8 }
+                        } else if bx % 2 == 0 {
+                            165u8
+                        } else {
+                            62u8
+                        };
+                        [fine, fine.saturating_sub(4), fine.saturating_sub(8), 255]
+                    };
+                    rgba[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            FrameSnapshot {
+                width: 72,
+                height: 72,
+                rgba,
+            }
+        };
+
+        // Equal-luminance (~149) blue and gold Omen twins: vivid hue separates them, while
+        // greying them out collapses both into identical grayscale silhouettes.
+        let blue_img = synth_ribbed_omen([70, 170, 250]);
+        let gold_img = synth_ribbed_omen([225, 138, 12]);
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-sinistral-exaltation".to_owned(),
+                name: "Omen of Sinistral Exaltation".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: blue_img,
+            })
+            .expect("blue ribbed omen"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-sinistral-erasure".to_owned(),
+                name: "Omen of Sinistral Erasure".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: gold_img.clone(),
+            })
+            .expect("gold ribbed omen"),
+        ];
+        let bank = PreparedIconBank::new(templates.clone(), true);
+        assert!(
+            !bank.omen_index().neighbors_of(0).is_empty(),
+            "blue and gold ribbed omens must be indexed as direct shape doppelgängers"
+        );
+
+        let place_in_frame =
+            |icon: &FrameSnapshot, paste_x: usize, paste_y: usize| -> FrameSnapshot {
+                let mut frame = FrameSnapshot {
+                    width: 160,
+                    height: 160,
+                    rgba: [14u8, 14, 18, 255].repeat(160 * 160),
+                };
+                for y in 0..icon.height as usize {
+                    for x in 0..icon.width as usize {
+                        let soff = (y * icon.width as usize + x) * 4;
+                        if icon.rgba[soff + 3] >= 128 {
+                            let doff = ((paste_y + y) * 160 + (paste_x + x)) * 4;
+                            frame.rgba[doff..doff + 4].copy_from_slice(&icon.rgba[soff..soff + 4]);
+                        }
+                    }
+                }
+                frame
+            };
+
+        // Paste gold twin shifted by (+1, +1) source pixels relative to the sampled 72x72 rect.
+        let rect = Rect {
+            x: 40,
+            y: 40,
+            width: 72,
+            height: 72,
+        };
+        let shifted_frame = place_in_frame(&gold_img, 41, 41);
+        let cfg = IconMatchConfig::default();
+        let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
+
+        // Precondition: default (0, 0) phase alone fails to produce a clean High match.
+        let default_padded = resample_padded_from_frame(&shifted_frame, rect, tw, th, SHIFT_PAD);
+        let default_outcome = match_padded_patch_outcome(
+            &default_padded,
+            tw,
+            th,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            None,
+            &cfg,
+            SlotTint::Blue,
+            Some(bank.omen_index()),
+        );
+        assert!(
+            !is_clean_high_match(&default_outcome),
+            "precondition: default phase must be borderline/unmatched on (+1,+1) shifted ribbed icon, got {default_outcome:?}"
+        );
+
+        // 1. Source-space ±1px phase refinement recovers vivid shifted gold twin to High!
+        let recovered = match_slot_icon_in_frame(
+            &shifted_frame,
+            rect,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            &cfg,
+        )
+        .expect("phase refinement must recover (+1,+1)-shifted vivid Omen");
+        assert_eq!(recovered.canonical_id, "omen-of-sinistral-erasure");
+        assert_eq!(recovered.visual_confidence, VisualConfidence::High);
+        assert!(!recovered.icon_ambiguous);
+
+        let recovered_bank = match_slot_icon_in_frame_with_bank_outcome(
+            &shifted_frame,
+            rect,
+            ItemSlotSize::ONE_BY_ONE,
+            &bank,
+            &cfg,
+            SlotTint::Blue,
+        );
+        assert!(
+            matches!(
+                recovered_bank,
+                SlotMatchOutcome::Matched(ref m)
+                    if m.canonical_id == "omen-of-sinistral-erasure"
+                        && m.visual_confidence == VisualConfidence::High
+            ),
+            "bank path must also recover vivid shifted Omen to High, got {recovered_bank:?}"
+        );
+
+        // 2. Identical-silhouette Omen twins MUST remain safe on greyed/desaturated & red-tinted
+        // shifted slots (never promoted to High or misidentified).
+        let grey_gold = desaturate_snapshot(&gold_img, 0.12);
+        let shifted_grey_frame = place_in_frame(&grey_gold, 41, 41);
+        assert!(
+            match_slot_icon_in_frame(
+                &shifted_grey_frame,
+                rect,
+                ItemSlotSize::ONE_BY_ONE,
+                &templates,
+                &cfg,
+            )
+            .is_none(),
+            "greyed shifted Omen twin must stay rejected in Option API"
+        );
+        let grey_bank = match_slot_icon_in_frame_with_bank_outcome(
+            &shifted_grey_frame,
+            rect,
+            ItemSlotSize::ONE_BY_ONE,
+            &bank,
+            &cfg,
+            SlotTint::Unknown,
+        );
+        assert!(
+            !is_clean_high_match(&grey_bank),
+            "greyed shifted Omen twin must never promote to High, got {grey_bank:?}"
+        );
+
+        let red_shifted = match_slot_icon_in_frame_with_bank_outcome(
+            &shifted_frame,
+            rect,
+            ItemSlotSize::ONE_BY_ONE,
+            &bank,
+            &cfg,
+            SlotTint::Red,
+        );
+        assert!(
+            !matches!(red_shifted, SlotMatchOutcome::Matched(_)),
+            "red-tinted shifted Omen twin must never single-match, got {red_shifted:?}"
+        );
+        let aligned_frame = place_in_frame(&gold_img, 40, 40);
+        let red_aligned = match_slot_icon_in_frame_with_bank_outcome(
+            &aligned_frame,
+            rect,
+            ItemSlotSize::ONE_BY_ONE,
+            &bank,
+            &cfg,
+            SlotTint::Red,
+        );
+        assert!(
+            matches!(red_aligned, SlotMatchOutcome::AmbiguousOmens(_)),
+            "red-tinted aligned Omen twin must remain AmbiguousOmens, got {red_aligned:?}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines
+    )]
+    fn shortlist_1x1_recovers_true_match_ranked_beyond_96() {
+        // Thin purple splinter occupying ~45% of each 3x3 bin: over a dark slot background, the
+        // unmasked 8x8 coarse live patch is darker than the masked template's 8x8 coarse mean,
+        // so 115 solid dark-purple distractors outscore it on coarse prefilter (pushing it beyond
+        // the old cap of 96), while fine 24x24 masked scoring cleanly matches it at High.
+        let mut target_img = FrameSnapshot {
+            width: 72,
+            height: 72,
+            rgba: vec![0u8; 72 * 72 * 4],
+        };
+        for y in 12..60usize {
+            for x in 12..60usize {
+                // Thin diagonal + cross shard with crisp internal contrast.
+                let on_shard =
+                    x.abs_diff(y) <= 5 || (x + y).abs_diff(72) <= 4 || x.abs_diff(36) <= 3;
+                if !on_shard {
+                    continue;
+                }
+                let off = (y * 72 + x) * 4;
+                let rib = if (x + y) % 6 < 3 { 45u8 } else { 0u8 };
+                let r = (165 + ((x * 2) % 40) as u8).saturating_sub(rib);
+                let g = (70 + ((y * 2) % 35) as u8).saturating_sub(rib / 2);
+                let b = (195 + (((x + y) * 2) % 45) as u8).saturating_sub(rib);
+                target_img.rgba[off..off + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        // Composite live patch on a dark slot background.
+        let mut live_frame = FrameSnapshot {
+            width: 120,
+            height: 120,
+            rgba: [14u8, 12, 18, 255].repeat(120 * 120),
+        };
+        for y in 0..72usize {
+            for x in 0..72usize {
+                let soff = (y * 72 + x) * 4;
+                if target_img.rgba[soff + 3] >= 128 {
+                    let doff = ((20 + y) * 120 + (20 + x)) * 4;
+                    live_frame.rgba[doff..doff + 4]
+                        .copy_from_slice(&target_img.rgba[soff..soff + 4]);
+                }
+            }
+        }
+        let rect = Rect {
+            x: 20,
+            y: 20,
+            width: 72,
+            height: 72,
+        };
+        let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
+        let padded = resample_padded_from_frame(&live_frame, rect, tw, th, SHIFT_PAD);
+        let (live_coarse_luma, live_coarse_rgb) =
+            coarse_patch_from_padded_offset(&padded, tw, th, SHIFT_PAD, SHIFT_PAD);
+
+        let mut templates = Vec::with_capacity(230);
+        templates.push(
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "breach-splinter-target".to_owned(),
+                name: "Breach Splinter".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: target_img,
+            })
+            .expect("prepare target splinter"),
+        );
+
+        // 115 solid-block distractors matching the live 8x8 macro luma/color closely (so they
+        // outrank template 0 in 8x8 coarse scoring) while having flat 3x3 blocks (failing fine 24x24).
+        for i in 0..115usize {
+            let mut img = FrameSnapshot {
+                width: 72,
+                height: 72,
+                rgba: vec![0u8; 72 * 72 * 4],
+            };
+            for y in 9..63usize {
+                let by = (((y / 3) * COARSE_SIDE) / 24).min(COARSE_SIDE - 1);
+                for x in 9..63usize {
+                    let bx = (((x / 3) * COARSE_SIDE) / 24).min(COARSE_SIDE - 1);
+                    let bi = by * COARSE_SIDE + bx;
+                    let base = live_coarse_rgb[bi];
+                    let tweak = ((i % 7) as f32) - 3.0;
+                    // Smooth horizontal-only micro-wave (low correlation with shard).
+                    let micro = if (x + i) % 5 == 0 { 6.0 } else { -2.0 };
+                    let off = (y * 72 + x) * 4;
+                    img.rgba[off] = (base[0] + tweak + micro).clamp(10.0, 245.0) as u8;
+                    img.rgba[off + 1] = (base[1] - tweak * 0.5).clamp(10.0, 245.0) as u8;
+                    img.rgba[off + 2] = (base[2] + tweak - micro * 0.5).clamp(10.0, 245.0) as u8;
+                    img.rgba[off + 3] = 255;
+                }
+            }
+            templates.push(
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: format!("high-coarse-distractor-{i}"),
+                    name: format!("High Coarse Distractor {i}"),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: img,
+                })
+                .expect("high coarse distractor"),
+            );
+        }
+
+        // 110 low-scoring distractors (inverted bright yellow-green) to push bucket > 192.
+        for i in 0..110usize {
+            let mut img = FrameSnapshot {
+                width: 72,
+                height: 72,
+                rgba: vec![0u8; 72 * 72 * 4],
+            };
+            for y in 12..60usize {
+                for x in 12..60usize {
+                    let off = (y * 72 + x) * 4;
+                    let stripe = if (y + i) % 8 < 4 { 40u8 } else { 0u8 };
+                    img.rgba[off..off + 4].copy_from_slice(&[
+                        200u8.saturating_sub(stripe),
+                        225u8.saturating_sub(stripe),
+                        30u8.saturating_add(stripe),
+                        255,
+                    ]);
+                }
+            }
+            templates.push(
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: format!("low-coarse-distractor-{i}"),
+                    name: format!("Low Coarse Distractor {i}"),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: img,
+                })
+                .expect("low coarse distractor"),
+            );
+        }
+
+        let bank = PreparedIconBank::new(templates, true);
+        let target_coarse = bank.templates()[0].coarse_score(&live_coarse_luma, &live_coarse_rgb);
+        let mut better_count = 0usize;
+        for tmpl in bank.templates().iter().skip(1) {
+            if tmpl.coarse_score(&live_coarse_luma, &live_coarse_rgb) > target_coarse {
+                better_count += 1;
+            }
+        }
+        assert!(
+            (96..SHORTLIST_MAX_KEEP_1X1).contains(&better_count),
+            "precondition: target must rank beyond old cap 96 and inside 192, got rank {better_count} (target coarse={target_coarse:.3})"
+        );
+
+        let kept = bank.shortlist_candidates(&padded, tw, th, ItemSlotSize::ONE_BY_ONE);
+        assert!(
+            kept.contains(&0),
+            "1x1 shortlist must retain target ranked at {better_count} (> 96)"
+        );
+        assert!(
+            kept.len() < bank.len(),
+            "shortlist must still prune low-scoring distractors ({} vs {})",
+            kept.len(),
+            bank.len()
+        );
+
+        let outcome = match_slot_icon_in_frame_with_bank_outcome(
+            &live_frame,
+            rect,
+            ItemSlotSize::ONE_BY_ONE,
+            &bank,
+            &IconMatchConfig::default(),
+            SlotTint::Unknown,
+        );
+        assert!(
+            matches!(
+                outcome,
+                SlotMatchOutcome::Matched(ref m)
+                    if m.canonical_id == "breach-splinter-target"
+                        && m.visual_confidence == VisualConfidence::High
+            ),
+            "bank match must recover target ranked beyond 96 to High, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
+    fn phase_refinement_skips_low_base_score_patches() {
+        let cfg = IconMatchConfig::default();
+        assert!(!should_run_phase_refinement(
+            ItemSlotSize::ONE_BY_ONE,
+            true,
+            &SlotMatchOutcome::Unmatched,
+            PHASE_REFINE_MIN_BASE_SCORE - 0.01,
+            &cfg.one_by_one,
+        ));
+        assert!(!should_run_phase_refinement(
+            ItemSlotSize::ONE_BY_ONE,
+            true,
+            &SlotMatchOutcome::Unmatched,
+            f32::NEG_INFINITY,
+            &cfg.one_by_one,
+        ));
+        assert!(!should_run_phase_refinement(
+            ItemSlotSize::ONE_BY_ONE,
+            true,
+            &SlotMatchOutcome::Unmatched,
+            f32::NAN,
+            &cfg.one_by_one,
+        ));
+        assert!(should_run_phase_refinement(
+            ItemSlotSize::ONE_BY_ONE,
+            true,
+            &SlotMatchOutcome::Unmatched,
+            PHASE_REFINE_MIN_BASE_SCORE,
+            &cfg.one_by_one,
+        ));
+
+        // 48x48 (exact 2:1 downscale to 24x24) 2px-period checkerboard: shifted by (+1, +1),
+        // every 2x2 bin at phase (0, 0) averages bright+dark to flat gray (base_top_score < 0.50),
+        // whereas phase (+1, +1) alone would match cleanly at High.
+        let mut checker_img = FrameSnapshot {
+            width: 48,
+            height: 48,
+            rgba: vec![0u8; 48 * 48 * 4],
+        };
+        for y in 4..44usize {
+            for x in 4..44usize {
+                let bright = ((x / 2) + (y / 2)).is_multiple_of(2);
+                let px = if bright {
+                    [235, 195, 75, 255]
+                } else {
+                    [30, 35, 50, 255]
+                };
+                let off = (y * 48 + x) * 4;
+                checker_img.rgba[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "phase-gate-checker".to_owned(),
+                name: "Phase Gate Checker".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: checker_img.clone(),
+            })
+            .expect("prepare checker template"),
+        ];
+        let bank = PreparedIconBank::new(templates.clone(), true);
+
+        let rect = Rect {
+            x: 20,
+            y: 20,
+            width: 48,
+            height: 48,
+        };
+        let mut shifted_frame = FrameSnapshot {
+            width: 96,
+            height: 96,
+            rgba: [12u8, 12, 16, 255].repeat(96 * 96),
+        };
+        for y in 0..48usize {
+            for x in 0..48usize {
+                let soff = (y * 48 + x) * 4;
+                if checker_img.rgba[soff + 3] >= 128 {
+                    let doff = ((21 + y) * 96 + (21 + x)) * 4;
+                    shifted_frame.rgba[doff..doff + 4]
+                        .copy_from_slice(&checker_img.rgba[soff..soff + 4]);
+                }
+            }
+        }
+        let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
+
+        // Preconditions: default (0, 0) scores below PHASE_REFINE_MIN_BASE_SCORE, while (+1, +1)
+        // alone would reach clean High — proving the gate actively prevents escalation.
+        let base_padded = resample_padded_from_frame(&shifted_frame, rect, tw, th, SHIFT_PAD);
+        let (base_outcome, base_top_score) = match_padded_patch_outcome_with_top_score(
+            &base_padded,
+            tw,
+            th,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            None,
+            &cfg,
+            SlotTint::Unknown,
+            Some(bank.omen_index()),
+        );
+        assert!(
+            base_top_score < PHASE_REFINE_MIN_BASE_SCORE,
+            "precondition: (0,0) base_top_score must be < {PHASE_REFINE_MIN_BASE_SCORE}, got {base_top_score}"
+        );
+        assert!(!is_clean_high_match(&base_outcome));
+
+        let shifted_padded =
+            resample_padded_from_frame_shifted(&shifted_frame, rect, 1, 1, tw, th, SHIFT_PAD);
+        let shifted_outcome = match_padded_patch_outcome(
+            &shifted_padded,
+            tw,
+            th,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            None,
+            &cfg,
+            SlotTint::Unknown,
+            Some(bank.omen_index()),
+        );
+        assert!(
+            is_clean_high_match(&shifted_outcome),
+            "precondition: (+1,+1) alone must be clean High, got {shifted_outcome:?}"
+        );
+
+        assert!(
+            match_slot_icon_in_frame(
+                &shifted_frame,
+                rect,
+                ItemSlotSize::ONE_BY_ONE,
+                &templates,
+                &cfg,
+            )
+            .is_none(),
+            "low-base-score patch must not escalate via phase refinement"
+        );
+        assert!(
+            matches!(
+                match_slot_icon_in_frame_with_bank_outcome(
+                    &shifted_frame,
+                    rect,
+                    ItemSlotSize::ONE_BY_ONE,
+                    &bank,
+                    &cfg,
+                    SlotTint::Unknown,
+                ),
+                SlotMatchOutcome::Unmatched
+            ),
+            "bank path must also skip phase refinement on low-base-score patch"
+        );
+
+        // Empty / unrelated dark slot must also score below the gate and remain Unmatched.
+        let empty_frame = FrameSnapshot {
+            width: 96,
+            height: 96,
+            rgba: [16u8, 16, 20, 255].repeat(96 * 96),
+        };
+        let empty_padded = resample_padded_from_frame(&empty_frame, rect, tw, th, SHIFT_PAD);
+        let (_, empty_top_score) = match_padded_patch_outcome_with_top_score(
+            &empty_padded,
+            tw,
+            th,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            None,
+            &cfg,
+            SlotTint::Unknown,
+            Some(bank.omen_index()),
+        );
+        assert!(empty_top_score < PHASE_REFINE_MIN_BASE_SCORE);
+        assert!(matches!(
+            match_slot_icon_in_frame_with_bank_outcome(
+                &empty_frame,
+                rect,
+                ItemSlotSize::ONE_BY_ONE,
+                &bank,
+                &cfg,
+                SlotTint::Unknown,
+            ),
+            SlotMatchOutcome::Unmatched
+        ));
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
+    fn phase_refinement_rejects_cross_phase_conflicting_canonical_id_ties() {
+        let mk_high = |id: &str, score: f32, margin: f32| {
+            SlotMatchOutcome::Matched(IconMatch {
+                canonical_id: id.to_owned(),
+                name: id.to_owned(),
+                score,
+                runner_up_margin: margin,
+                effective_margin: margin,
+                visual_confidence: VisualConfidence::High,
+                icon_ambiguous: false,
+            })
+        };
+
+        // 1. Direct accumulator invariants: order-independent conflict rejection & tie-breaking.
+        for pair in [
+            [mk_high("item-a", 0.85, 0.14), mk_high("item-b", 0.85, 0.18)],
+            [mk_high("item-b", 0.85, 0.18), mk_high("item-a", 0.85, 0.14)],
+            [mk_high("item-a", 0.87, 0.15), mk_high("item-b", 0.85, 0.15)],
+            [mk_high("item-b", 0.85, 0.15), mk_high("item-a", 0.87, 0.15)],
+        ] {
+            let mut acc = PhaseRefinementAcc::new();
+            for outcome in pair {
+                acc.record(outcome);
+            }
+            assert!(
+                matches!(
+                    acc.finish(SlotMatchOutcome::Unmatched, 0.65),
+                    SlotMatchOutcome::Unmatched
+                ),
+                "conflicting High canonical_ids within {PHASE_CROSS_ID_MIN_MARGIN} must fall back to base"
+            );
+        }
+
+        // Clear lead (>= PHASE_CROSS_ID_MIN_MARGIN) over conflicting ID wins in either order.
+        for pair in [
+            [mk_high("item-a", 0.89, 0.16), mk_high("item-b", 0.85, 0.18)],
+            [mk_high("item-b", 0.85, 0.18), mk_high("item-a", 0.89, 0.16)],
+        ] {
+            let mut acc = PhaseRefinementAcc::new();
+            for outcome in pair {
+                acc.record(outcome);
+            }
+            assert!(matches!(
+                acc.finish(SlotMatchOutcome::Unmatched, 0.65),
+                SlotMatchOutcome::Matched(ref m) if m.canonical_id == "item-a"
+            ));
+        }
+
+        // Same canonical_id across phases picks deterministic highest (score, effective_margin).
+        for pair in [
+            [mk_high("item-a", 0.86, 0.12), mk_high("item-a", 0.86, 0.19)],
+            [mk_high("item-a", 0.86, 0.19), mk_high("item-a", 0.86, 0.12)],
+        ] {
+            let mut acc = PhaseRefinementAcc::new();
+            for outcome in pair {
+                acc.record(outcome);
+            }
+            assert!(matches!(
+                acc.finish(SlotMatchOutcome::Unmatched, 0.65),
+                SlotMatchOutcome::Matched(ref m)
+                    if m.canonical_id == "item-a" && (m.effective_margin - 0.19).abs() < 1e-6
+            ));
+        }
+
+        // 2. End-to-end transpose-symmetric 48x48 frame:
+        //    - (0, 0) cancels both 2px vertical & horizontal bars -> both templates tie at ~0.65
+        //      (>= 0.50 so phase refinement runs, but margin == 0 -> Unmatched).
+        //    - (-1, 0) snaps vertical bars -> clean High for "phase-tie-vertical".
+        //    - (0, -1) snaps horizontal bars -> clean High for "phase-tie-horizontal" at equal score.
+        let rect = Rect {
+            x: 20,
+            y: 20,
+            width: 48,
+            height: 48,
+        };
+        let mut frame = FrameSnapshot {
+            width: 88,
+            height: 88,
+            rgba: [14u8, 14, 18, 255].repeat(88 * 88),
+        };
+        for y in 16..72i32 {
+            for x in 16..72i32 {
+                let lx = x - 44;
+                let ly = y - 44;
+                let dist2 = lx * lx + ly * ly;
+                if dist2 > 22 * 22 {
+                    continue;
+                }
+                // Transpose-symmetric base motif + 2px-period odd-aligned vertical & horizontal bars.
+                let base_r = if dist2 <= 10 * 10 { 165i32 } else { 115i32 };
+                let base_g = if dist2 <= 10 * 10 { 130i32 } else { 105i32 };
+                let base_b = if dist2 <= 10 * 10 { 90i32 } else { 140i32 };
+                let vbar = if (x as usize).div_ceil(2).is_multiple_of(2) {
+                    55i32
+                } else {
+                    -55i32
+                };
+                let hbar = if (y as usize).div_ceil(2).is_multiple_of(2) {
+                    55i32
+                } else {
+                    -55i32
+                };
+                let r = (base_r + vbar).clamp(15, 245) as u8;
+                let g = (base_g + i32::midpoint(vbar, hbar)).clamp(15, 245) as u8;
+                let b = (base_b + hbar).clamp(15, 245) as u8;
+                let off = ((y as usize) * 88 + (x as usize)) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let crop_48 = |ox: usize, oy: usize| -> FrameSnapshot {
+            let mut img = FrameSnapshot {
+                width: 48,
+                height: 48,
+                rgba: vec![0u8; 48 * 48 * 4],
+            };
+            for y in 0..48usize {
+                for x in 0..48usize {
+                    let soff = ((oy + y) * 88 + (ox + x)) * 4;
+                    let doff = (y * 48 + x) * 4;
+                    img.rgba[doff..doff + 4].copy_from_slice(&frame.rgba[soff..soff + 4]);
+                }
+            }
+            img
+        };
+
+        let vert_tmpl = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "phase-tie-vertical".to_owned(),
+            name: "Phase Tie Vertical".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: crop_48(19, 20),
+        })
+        .expect("prepare vertical tie template");
+        let horiz_tmpl = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "phase-tie-horizontal".to_owned(),
+            name: "Phase Tie Horizontal".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: crop_48(20, 19),
+        })
+        .expect("prepare horizontal tie template");
+
+        let cfg = IconMatchConfig::default();
+        let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
+
+        for templates in [
+            vec![vert_tmpl.clone(), horiz_tmpl.clone()],
+            vec![horiz_tmpl, vert_tmpl],
+        ] {
+            let bank = PreparedIconBank::new(templates.clone(), true);
+
+            // Precondition: default (0, 0) passes the >= 0.50 gate while staying non-High.
+            let base_padded = resample_padded_from_frame(&frame, rect, tw, th, SHIFT_PAD);
+            let (base_out, base_top) = match_padded_patch_outcome_with_top_score(
+                &base_padded,
+                tw,
+                th,
+                ItemSlotSize::ONE_BY_ONE,
+                &templates,
+                None,
+                &cfg,
+                SlotTint::Unknown,
+                Some(bank.omen_index()),
+            );
+            assert!(
+                base_top >= PHASE_REFINE_MIN_BASE_SCORE,
+                "precondition: base_top ({base_top}) must enter phase refinement"
+            );
+            assert!(!is_clean_high_match(&base_out));
+
+            // Precondition: (-1, 0) cleanly matches vertical at High and (0, -1) cleanly matches
+            // horizontal at High with identical/near-identical scores.
+            let left_padded =
+                resample_padded_from_frame_shifted(&frame, rect, -1, 0, tw, th, SHIFT_PAD);
+            let left_out = match_padded_patch_outcome(
+                &left_padded,
+                tw,
+                th,
+                ItemSlotSize::ONE_BY_ONE,
+                &templates,
+                None,
+                &cfg,
+                SlotTint::Unknown,
+                Some(bank.omen_index()),
+            );
+            let up_padded =
+                resample_padded_from_frame_shifted(&frame, rect, 0, -1, tw, th, SHIFT_PAD);
+            let up_out = match_padded_patch_outcome(
+                &up_padded,
+                tw,
+                th,
+                ItemSlotSize::ONE_BY_ONE,
+                &templates,
+                None,
+                &cfg,
+                SlotTint::Unknown,
+                Some(bank.omen_index()),
+            );
+            assert!(
+                matches!(
+                    left_out,
+                    SlotMatchOutcome::Matched(ref m)
+                        if m.canonical_id == "phase-tie-vertical"
+                            && m.visual_confidence == VisualConfidence::High
+                ),
+                "precondition: (-1,0) must cleanly match phase-tie-vertical, got {left_out:?}"
+            );
+            assert!(
+                matches!(
+                    up_out,
+                    SlotMatchOutcome::Matched(ref m)
+                        if m.canonical_id == "phase-tie-horizontal"
+                            && m.visual_confidence == VisualConfidence::High
+                ),
+                "precondition: (0,-1) must cleanly match phase-tie-horizontal, got {up_out:?}"
+            );
+
+            // Cross-phase conflict guard must reject the override in both frame and bank APIs.
+            assert!(
+                match_slot_icon_in_frame(&frame, rect, ItemSlotSize::ONE_BY_ONE, &templates, &cfg)
+                    .is_none(),
+                "cross-phase High tie across distinct canonical_ids must be rejected"
+            );
+            assert!(
+                !is_clean_high_match(&match_slot_icon_in_frame_with_bank_outcome(
+                    &frame,
+                    rect,
+                    ItemSlotSize::ONE_BY_ONE,
+                    &bank,
+                    &cfg,
+                    SlotTint::Unknown,
+                )),
+                "bank path must also reject conflicting cross-phase High tie"
+            );
+        }
     }
 }

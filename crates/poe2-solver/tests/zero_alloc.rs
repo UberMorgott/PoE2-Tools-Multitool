@@ -7,16 +7,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use poe2_core::{
-    AffixDef, AffixId, AffixSlot, AffixSpecial, AugmentSocketState, CurrencyId, GoalSpec,
-    ItemFlags, ItemKey, ModRequirement, Provenance, Rarity,
+    AffixDef, AffixId, AffixSlot, AffixSpecial, AugmentSocketState, CatalystKind, CurrencyId,
+    GoalSpec, ItemFlags, ItemKey, ModRequirement, Provenance, Rarity,
 };
 use poe2_solver::{
-    Action, ActionKind, CRAFT_NET_ACTION_FAMILIES, CRAFT_NET_INPUT_DIM, CRAFT_NET_VERSION,
-    CraftGraph, CraftNet, CraftPool, CraftSolveConfig, CurrencyPriceTable, DesecrationScratch,
-    EntryBaseKind, EntryBaseOffer, McScratch, ModFamilySpec, ModTierSpec, NO_SALVAGE,
-    NeuralFeatureContext, NeuralGuideStats, Outcome, ParetoPoint, SanctifyTargetSpec,
-    SolverScratch, SspConfig, StartingAffixSpec, build_wand_craft_graph,
-    collect_feasible_fringe_zero_alloc, compute_currency_breakdown,
+    ACTION_NONE, Action, ActionKind, CRAFT_NET_ACTION_FAMILIES, CRAFT_NET_INPUT_DIM,
+    CRAFT_NET_VERSION, CraftCurrency, CraftGraph, CraftNet, CraftPool, CraftSolveConfig,
+    CurrencyPriceTable, DesecrationScratch, EntryBaseKind, EntryBaseOffer, McScratch,
+    ModFamilySpec, ModTierSpec, NO_SALVAGE, NeuralFeatureContext, NeuralGuideStats, Outcome,
+    ParetoPoint, SanctifyTargetSpec, SolverScratch, SspConfig, StartingAffixSpec,
+    build_wand_craft_graph, collect_feasible_fringe_zero_alloc, compute_currency_breakdown,
     compute_currency_breakdown_from_scratch, compute_currency_breakdown_from_scratch_with_theta,
     desecration_action_entropic_probs_ranked, desecration_action_probs_ranked,
     desecration_echo_entropic_probs_ranked, desecration_echo_winner_probs_ranked,
@@ -426,6 +426,7 @@ fn verify_built_wand_graph_zero_alloc() {
                 name_ru: "Урон от чар".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0b11,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 80,
@@ -442,6 +443,7 @@ fn verify_built_wand_graph_zero_alloc() {
                 name_ru: "Скорость чар".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: 0b01,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 78,
@@ -458,6 +460,7 @@ fn verify_built_wand_graph_zero_alloc() {
                 name_ru: "Мана".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0b100,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 30,
@@ -523,6 +526,9 @@ fn verify_built_wand_graph_zero_alloc() {
         allow_hinekora_lock: false,
         allow_catalysing: false,
         catalyst_weight_mult: 5.0,
+        base_max_quality: 20,
+        starting_quality: 0,
+        starting_catalyst: None,
         allow_legacy_omens: false,
         allow_lich_omens: true,
         has_rerollable_implicit: true,
@@ -617,6 +623,7 @@ fn verify_built_wand_graph_zero_alloc() {
             name_ru: format!("МусорСим {i}"),
             slot: AffixSlot::Prefix,
             tag_mask: 0,
+            max_quality_bonus: 0,
             tiers: vec![
                 ModTierSpec {
                     tier: 1,
@@ -1170,6 +1177,7 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
                 name_ru: "Урон от чар".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0b11,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 80,
@@ -1186,6 +1194,7 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
                 name_ru: "Скорость чар".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: 0b01,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 78,
@@ -1202,6 +1211,7 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
                 name_ru: "Блокер Аманаму".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0b100,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 50,
@@ -1218,6 +1228,7 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
                 name_ru: "Мана".to_owned(),
                 slot: AffixSlot::Prefix,
                 tag_mask: 0b100,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 30,
@@ -1234,6 +1245,7 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
                 name_ru: "Радиус света".to_owned(),
                 slot: AffixSlot::Suffix,
                 tag_mask: 0b1000,
+                max_quality_bonus: 0,
                 tiers: vec![ModTierSpec {
                     tier: 1,
                     ilvl_req: 25,
@@ -1298,6 +1310,9 @@ fn craft_net_feature_extraction_and_inference_zero_alloc() {
         allow_hinekora_lock: true,
         allow_catalysing: false,
         catalyst_weight_mult: 5.0,
+        base_max_quality: 20,
+        starting_quality: 0,
+        starting_catalyst: None,
         allow_legacy_omens: false,
         allow_lich_omens: true,
         has_rerollable_implicit: true,
@@ -2029,4 +2044,330 @@ fn parallel_howard_pi_zero_alloc_and_scratch_reuse_safety() {
         "reused parallel scratch must fit a smaller graph with wider Desecration outcomes"
     );
     assert!(solve_ssp(&wide_small, 0.0, ssp_cfg, &mut scratch).is_ok());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn ring_catalysing_two_layer_kernels_perform_zero_heap_allocations() {
+    let caster_tag = CatalystKind::Caster.tag_bit();
+    let fire_tag = CatalystKind::Fire.tag_bit();
+    let mut prices = CurrencyPriceTable {
+        transmute: 1.0,
+        augment: 1.0,
+        regal: 2.0,
+        alchemy: 50.0,
+        exalted: 10.0,
+        greater_exalted: 5_000.0,
+        perfect_exalted: 5_000.0,
+        chaos: 5_000.0,
+        greater_chaos: 5_000.0,
+        perfect_chaos: 5_000.0,
+        annul: 50.0,
+        omen_catalysing_exalt: 1.0,
+        omen_sinistral_exalt: 200.0,
+        omen_dextral_exalt: 200.0,
+        omen_greater_exalt: 200.0,
+        omen_sinistral_annul: 200.0,
+        omen_dextral_annul: 200.0,
+        ..CurrencyPriceTable::default()
+    };
+    prices.catalysts[CatalystKind::Caster as usize] = 0.5;
+    prices.catalysts[CatalystKind::Fire as usize] = 2.0;
+
+    let p_spell = AffixId::new(1).unwrap();
+    let s_fire = AffixId::new(2).unwrap();
+    let current_item_affixes = vec![
+        AffixDef::EMPTY,
+        AffixDef {
+            id: p_spell,
+            slot: AffixSlot::Prefix,
+            mod_group: 10,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 1,
+            tag_mask: caster_tag,
+            provenance: Provenance::Normal,
+            locked: false,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        },
+        AffixDef {
+            id: s_fire,
+            slot: AffixSlot::Suffix,
+            mod_group: 21,
+            tier: 1,
+            roll_class: 0,
+            ilvl: 1,
+            tag_mask: fire_tag,
+            provenance: Provenance::Normal,
+            locked: false,
+            is_crafted: false,
+            special: AffixSpecial::None,
+        },
+    ];
+    let start_rare = ItemKey::new(
+        [p_spell, AffixId::EMPTY, AffixId::EMPTY],
+        [s_fire, AffixId::EMPTY, AffixId::EMPTY],
+        ItemFlags::with_rarity(Rarity::Rare)
+            .with_augment_socket_state(AugmentSocketState::CanAddSocket),
+    );
+
+    let pool = CraftPool {
+        item_ilvl: 82,
+        base_id: 1,
+        families: vec![
+            ModFamilySpec {
+                mod_group: 10,
+                exclusion_groups: vec![10],
+                name_en: "Spell Damage".to_owned(),
+                name_ru: "Урон от чар".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: caster_tag,
+                max_quality_bonus: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 11,
+                exclusion_groups: vec![11],
+                name_en: "Flat Life".to_owned(),
+                name_ru: "Здоровье".to_owned(),
+                slot: AffixSlot::Prefix,
+                tag_mask: 0,
+                max_quality_bonus: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 1_500.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 20,
+                exclusion_groups: vec![20],
+                name_en: "Cast Speed".to_owned(),
+                name_ru: "Скорость сотворения".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: caster_tag,
+                max_quality_bonus: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 100.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 21,
+                exclusion_groups: vec![21],
+                name_en: "Fire Resistance".to_owned(),
+                name_ru: "Сопротивление огню".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: fire_tag,
+                max_quality_bonus: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 1_500.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
+                }],
+            },
+            ModFamilySpec {
+                mod_group: 22,
+                exclusion_groups: vec![22],
+                name_en: "Cold Resistance".to_owned(),
+                name_ru: "Сопротивление холоду".to_owned(),
+                slot: AffixSlot::Suffix,
+                tag_mask: 0,
+                max_quality_bonus: 0,
+                tiers: vec![ModTierSpec {
+                    tier: 1,
+                    ilvl_req: 1,
+                    weight: 1_500.0,
+                    desecration_weight: 0.0,
+                    roll_class_weights: vec![],
+                    lich_target: poe2_core::LichTarget::None,
+                }],
+            },
+        ],
+        essences: vec![],
+        prices,
+        current_item: Some(start_rare),
+        current_item_affixes,
+        entry_bases: vec![EntryBaseOffer {
+            id: "breach_ring_white".to_owned(),
+            name_en: "Normal Breach Ring".to_owned(),
+            name_ru: "Обычное кольцо Разлома".to_owned(),
+            kind: EntryBaseKind::WhiteBase,
+            rarity: Rarity::Normal,
+            affixes: vec![],
+            price: 100.0,
+            repeatable: true,
+            requires_trade: false,
+            symbolic_only: false,
+            augment_socket_state: AugmentSocketState::CanAddSocket,
+        }],
+        goal: GoalSpec {
+            required: vec![
+                ModRequirement {
+                    mod_group: 10,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+                ModRequirement {
+                    mod_group: 20,
+                    min_tier: 1,
+                    max_tier: 1,
+                    min_roll_class: 0,
+                    max_roll_class: u8::MAX,
+                },
+            ],
+            groups: vec![],
+            allowed_bases: vec![1],
+        },
+        greater_magic_min_ilvl: 44,
+        perfect_magic_min_ilvl: 70,
+        greater_exalt_min_ilvl: 35,
+        perfect_exalt_min_ilvl: 50,
+        allow_homogenising: false,
+        allow_whittling: false,
+        allow_fracturing: false,
+        allow_desecration: false,
+        rule_profile: poe2_core::RuleProfile::Patch05,
+        allow_hinekora_lock: false,
+        allow_catalysing: true,
+        catalyst_weight_mult: 5.0,
+        base_max_quality: 40,
+        starting_quality: 20,
+        starting_catalyst: Some(CatalystKind::Caster),
+        allow_legacy_omens: false,
+        allow_lich_omens: false,
+        has_rerollable_implicit: true,
+        allow_astrids_creativity: false,
+        allow_putrefaction: false,
+        allow_sanctification: false,
+        allow_vaal: false,
+        sanctify_targets: vec![],
+        keep_base: false,
+    };
+
+    let cfg = CraftSolveConfig {
+        max_states: 1_024,
+        mc_rollouts: 0,
+        use_neural_guide: false,
+        ..CraftSolveConfig::default()
+    };
+    let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+    assert_ne!(
+        built.init_quality_key_to_state_pairs().len(),
+        0,
+        "2-layer catalysing Breach Ring graph must populate init_quality_key_to_state"
+    );
+
+    let mut scratch = SolverScratch::for_graph(&built.graph, 32);
+    let mut totals = vec![0.0f64; built.graph.num_currencies()];
+
+    let sol = measure_zero_alloc("catalysing_ring_2layer solve_ssp", || {
+        solve_ssp(&built.graph, 0.0, SspConfig::default(), &mut scratch).unwrap()
+    });
+    assert!(sol.expected_cost > 0.0 && sol.expected_cost.is_finite());
+
+    let br = measure_zero_alloc("catalysing_ring_2layer breakdown", || {
+        compute_currency_breakdown_from_scratch(&built.graph, &mut scratch, &mut totals).unwrap()
+    });
+    assert!((br.expected_currency_cost - sol.expected_cost).abs() < 1e-6);
+
+    let mut omen_cat_usage = 0.0f64;
+    for (cid, &qty) in totals.iter().enumerate() {
+        if qty > 0.0 {
+            for &(cur, comp_qty) in built.currency_components(cid) {
+                if cur == CraftCurrency::OmenCatalysingExalt {
+                    omen_cat_usage += qty * comp_qty;
+                }
+            }
+        }
+    }
+    assert!(
+        omen_cat_usage > 0.5,
+        "optimal policy must actively spend OmenCatalysingExalt in breakdown, got {omen_cat_usage}"
+    );
+
+    let policy = scratch.policy(built.graph.num_states()).to_vec();
+    let values = scratch.values(built.graph.num_states()).to_vec();
+
+    // Verify the optimal policy actually executes `catalysing_*` from the init-quality layer
+    // (consuming initial quality on every non-GOAL outcome) so MC rollouts traverse it.
+    let start_act = policy[built.graph.start_state as usize];
+    assert_ne!(start_act, ACTION_NONE);
+    let first_item_sid = built
+        .graph
+        .action_outcomes(&built.graph.actions[start_act as usize])[0]
+        .next_state;
+    assert!(
+        built.is_init_quality_state(first_item_sid),
+        "starting Rare ring must enter in init_quality layer"
+    );
+    let item_act = policy[first_item_sid as usize];
+    assert_ne!(item_act, ACTION_NONE);
+    let item_act_id = built.action_id(item_act as usize).unwrap_or("");
+    assert!(
+        item_act_id.starts_with("catalysing_"),
+        "optimal policy at pre-catalyzed ring must execute catalysing_* action, got {item_act_id:?}"
+    );
+    assert!(
+        built
+            .graph
+            .action_outcomes(&built.graph.actions[item_act as usize])
+            .iter()
+            .all(|o| o.next_state == built.graph.goal_state
+                || !built.is_init_quality_state(o.next_state)),
+        "catalysing_* transition must consume initial quality on all non-GOAL outcomes"
+    );
+
+    let risk = measure_zero_alloc("catalysing_ring_2layer solve_risk_sensitive_ssp", || {
+        solve_risk_sensitive_ssp(
+            &built.graph,
+            0.1 / sol.expected_cost.max(1.0),
+            0.0,
+            SspConfig::default(),
+            &mut scratch,
+        )
+        .unwrap()
+    });
+    assert!(risk.certainty_equivalent_cost.is_finite());
+
+    let budget = measure_zero_alloc("catalysing_ring_2layer solve_budget_risk", || {
+        solve_budget_risk(&built.graph, 150.0, 32, &mut scratch).unwrap()
+    });
+    assert!(budget.prob_within_budget > 0.0 && budget.prob_within_budget <= 1.0);
+
+    let lambdas = [0.0, 2.0, 10.0];
+    let mut frontier: Vec<ParetoPoint> = Vec::with_capacity(lambdas.len());
+    measure_zero_alloc("catalysing_ring_2layer solve_pareto", || {
+        solve_pareto(
+            &built.graph,
+            &lambdas,
+            SspConfig::default(),
+            &mut scratch,
+            &mut frontier,
+        )
+        .unwrap();
+    });
+    assert_ne!(frontier.len(), 0);
+
+    verify_rayon_monte_carlo_zero_alloc(&built.graph, &policy, &values, None, sol.expected_cost);
 }
