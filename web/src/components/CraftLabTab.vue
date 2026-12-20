@@ -35,6 +35,7 @@ import {
   cloneCurrentItem,
   computeCatalogSig,
   computeCatalogStructureSig,
+  computeLiveItemSig,
   computeWeightsSig,
   deriveHistoryStatus,
   encodePersistedModRef,
@@ -65,6 +66,7 @@ import type {
   CraftHistoryEntryDto,
   CraftHistoryProgressPayload,
   CraftHistoryStatus,
+  CraftSafetyMode,
   CreateHistoryRequest,
   CurrentAffixInput,
   CurrentItemInput,
@@ -86,6 +88,7 @@ import type {
   SolveProgressDto,
   SolveRequest,
   SolveResponse,
+  StepRiskSummary,
   StrategyKind,
   StrategyReport,
   TradeCandidateCheckDto,
@@ -260,9 +263,11 @@ const allowEssences = ref(true);
 const allowAlloys = ref(true);
 const allowHinekoraLock = ref(true);
 const allowCatalysing = ref(true);
-const allowWhittling = ref(false);
+const allowWhittling = ref(true);
 const allowLegacy = ref(false);
-const allowAstridsCreativity = ref(false);
+const allowAstridsCreativity = ref(true);
+const allowForgemarkWhittling = ref(false);
+const safetyMode = ref<CraftSafetyMode>('safe');
 const allowPutrefaction = ref(false);
 const allowSanctification = ref(false);
 const allowVaal = ref(false);
@@ -2104,6 +2109,8 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
     continue_keep_base: continueKeepBase.value,
     scratch_keep_base: scratchKeepBase.value,
     use_neural_guide: useNeuralGuide.value,
+    safety_mode: safetyMode.value,
+    allow_forgemark_whittling: allowForgemarkWhittling.value,
     rule_profile: ruleProfile.value,
     max_states_depth: maxStatesDepth.value,
     results_tab: resultsTab.value,
@@ -2118,7 +2125,15 @@ function buildEditorDraft(cat: WandCatalogDto | null = props.catalog): CraftEdit
   return withDraftWeightsSig(draft, computeWeightsSig(cat));
 }
 
-function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
+function parseSafetyMode(mode: unknown): CraftSafetyMode | null {
+  return mode === 'economic' || mode === 'safe' || mode === 'deterministic' ? mode : null;
+}
+
+function applyEditorDraft(
+  draft: CraftEditorDraft,
+  cat: WandCatalogDto,
+  fallbackSafetyMode: CraftSafetyMode = 'economic',
+) {
   const remapped = remapPersistedGoal(draft, cat);
   craftMode.value = draft.craft_mode === 'continue' ? 'continue' : 'scratch';
   continueSource.value = draft.continue_source === 'manual' ? 'manual' : 'clipboard';
@@ -2168,9 +2183,13 @@ function applyEditorDraft(draft: CraftEditorDraft, cat: WandCatalogDto) {
     typeof draft.allow_hinekora_lock === 'boolean' ? draft.allow_hinekora_lock : true;
   allowCatalysing.value =
     typeof draft.allow_catalysing === 'boolean' ? draft.allow_catalysing : true;
-  allowWhittling.value = Boolean(draft.allow_whittling);
+  allowWhittling.value =
+    typeof draft.allow_whittling === 'boolean' ? draft.allow_whittling : true;
   allowLegacy.value = Boolean(draft.allow_legacy);
-  allowAstridsCreativity.value = Boolean(draft.allow_astrids_creativity);
+  allowAstridsCreativity.value =
+    typeof draft.allow_astrids_creativity === 'boolean' ? draft.allow_astrids_creativity : true;
+  allowForgemarkWhittling.value = Boolean(draft.allow_forgemark_whittling);
+  safetyMode.value = parseSafetyMode(draft.safety_mode) ?? fallbackSafetyMode;
   allowPutrefaction.value = Boolean(draft.allow_putrefaction);
   allowSanctification.value = Boolean(draft.allow_sanctification);
   allowVaal.value = Boolean(draft.allow_vaal);
@@ -2222,10 +2241,14 @@ function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatal
   hydrateDepth += 1;
   try {
     persistenceNotice.value = '';
-    const remapped = applyEditorDraft(draft, cat);
+    const hist = state.activeHistory;
+    const remapped = applyEditorDraft(
+      draft,
+      cat,
+      parseSafetyMode(hist?.plan?.solve_request?.safety_mode) ?? 'economic',
+    );
     const currentSig = computeCatalogSig(cat);
     const currentWeightsSig = computeWeightsSig(cat);
-    const hist = state.activeHistory;
     const histStructSig = normalizeCatalogSig(hist?.catalog_sig);
 
     if (
@@ -2323,10 +2346,14 @@ function applyServerSession(state: InitialCraftRestoreState): void {
   try {
     solveError.value = '';
     persistenceNotice.value = '';
-    const remapped = applyEditorDraft(draft, cat);
+    const hist = state.activeHistory;
+    const remapped = applyEditorDraft(
+      draft,
+      cat,
+      parseSafetyMode(hist?.plan?.solve_request?.safety_mode) ?? 'economic',
+    );
     const currentSig = computeCatalogSig(cat);
     const currentWeightsSig = computeWeightsSig(cat);
-    const hist = state.activeHistory;
     const histStructSig = normalizeCatalogSig(hist?.catalog_sig);
 
     if (
@@ -2407,7 +2434,12 @@ function applyPreparedHistoryResume(entry: CraftHistoryEntryDto): void {
     solveError.value = '';
     persistenceNotice.value = '';
     const draft = entry.plan?.goal_draft;
-    const remapped = draft ? applyEditorDraft(draft, cat) : null;
+    const historyFallbackSafetyMode =
+      parseSafetyMode(entry.plan?.solve_request?.safety_mode) ?? 'economic';
+    const remapped = draft ? applyEditorDraft(draft, cat, historyFallbackSafetyMode) : null;
+    if (!draft) {
+      safetyMode.value = historyFallbackSafetyMode;
+    }
     const currentSig = computeCatalogSig(cat);
     const currentWeightsSig = computeWeightsSig(cat);
     const entryStructSig = normalizeCatalogSig(entry.catalog_sig);
@@ -2753,6 +2785,8 @@ watch(
     allowWhittling,
     allowLegacy,
     allowAstridsCreativity,
+    allowForgemarkWhittling,
+    safetyMode,
     allowPutrefaction,
     allowSanctification,
     allowVaal,
@@ -3455,6 +3489,8 @@ function buildSolveRequest(): SolveRequest {
     auto_ilvl: !isContinue && autoIlvl.value,
     check_trade_bases: checkTradeBases.value,
     use_neural_guide: useNeuralGuide.value,
+    safety_mode: safetyMode.value,
+    allow_forgemark_whittling: allowForgemarkWhittling.value,
     mc_rollouts: 0,
     max_states: maxStatesDepth.value,
   };
@@ -3518,6 +3554,55 @@ function handleJumpToWizard(step: PlanStep): void {
   activeGraphStateId.value = step.state_id;
   focusedWizardStep.value = step;
   resultsTab.value = 'wizard';
+}
+
+function handleWizardResolveRequested(
+  nextMode?: CraftSafetyMode,
+  wizardItem?: CurrentItemInput | null,
+): void {
+  if (nextMode) {
+    safetyMode.value = nextMode;
+  }
+  if (wizardItem) {
+    const clip = props.liveClipboard;
+    const clipSameClass =
+      !clip?.detected_item_class || clip.detected_item_class === activeClassId.value;
+    if (
+      clip &&
+      clipSameClass &&
+      clip.can_use_as_start &&
+      clip.starting_item &&
+      clipboardStartValidation.value?.valid &&
+      computeLiveItemSig(clip.starting_item) === computeLiveItemSig(wizardItem)
+    ) {
+      pendingSameClassClipboard.value = null;
+      craftMode.value = 'continue';
+      continueSource.value = 'clipboard';
+    } else {
+      const cloned = cloneCurrentItem(wizardItem);
+      if (cloned) {
+        if (cloned.base_id == null && props.catalog?.bases.length) {
+          const fallbackBase =
+            props.catalog.bases.find((b) => b.base_id === solveResult.value?.best_base_id) ??
+            props.catalog.bases[0];
+          if (fallbackBase) {
+            cloned.base_id = fallbackBase.base_id;
+            cloned.base_key = fallbackBase.id;
+          }
+        }
+        if (cloned.ilvl == null) {
+          cloned.ilvl = solveResult.value?.auto_ilvl_chosen ?? normalizeIlvl(ilvl.value);
+        }
+        manualStartItem.value = cloned;
+        manualAffixError.value = '';
+        preservedRawManualStartItem = null;
+        pendingSameClassClipboard.value = null;
+        craftMode.value = 'continue';
+        continueSource.value = 'manual';
+      }
+    }
+  }
+  handleStartSolve();
 }
 
 async function runSolve(
@@ -4646,6 +4731,77 @@ const topBreakEvens = computed(() =>
 const discoveredTechniques = computed(
   () => solveResult.value?.report.discovered_techniques ?? [],
 );
+
+const deterministicStatus = computed(
+  () => solveResult.value?.report.deterministic_status ?? null,
+);
+
+const deterministicHints = computed(
+  () => solveResult.value?.report.deterministic_hints ?? [],
+);
+
+const truncatedMechanics = computed(
+  () => solveResult.value?.report.truncated_mechanics ?? [],
+);
+
+function safetyModeShortLabel(mode: CraftSafetyMode): string {
+  switch (mode) {
+    case 'safe':
+      return 'Безопасный';
+    case 'deterministic':
+      return 'Детерминированный';
+    default:
+      return 'Экономичный';
+  }
+}
+
+function isFiniteRiskProb(prob: number | null | undefined): prob is number {
+  return typeof prob === 'number' && Number.isFinite(prob);
+}
+
+function formatRiskPct(prob: number | null | undefined): string {
+  if (!isFiniteRiskProb(prob)) return '—';
+  if (prob <= 0) return '0%';
+  const pct = Math.min(100, prob * 100);
+  if (pct < 0.1) return '<0.1%';
+  return `${pct < 10 && Math.abs(pct - Math.round(pct)) > 0.05 ? pct.toFixed(1) : Math.round(pct)}%`;
+}
+
+const solvedSafetyMode = computed<CraftSafetyMode | null>(() =>
+  parseSafetyMode(lastSolvedRequest.value?.safety_mode),
+);
+
+function hasStrategyRisk(strategy: StrategyReport): boolean {
+  return (
+    isFiniteRiskProb(strategy.max_step_loss_prob) ||
+    isFiniteRiskProb(strategy.total_brick_prob)
+  );
+}
+
+function shouldShowStrategyRiskRow(strategy: StrategyReport): boolean {
+  if (!hasStrategyRisk(strategy)) return false;
+  const loss = isFiniteRiskProb(strategy.max_step_loss_prob) ? strategy.max_step_loss_prob : 0;
+  const brick = isFiniteRiskProb(strategy.total_brick_prob) ? strategy.total_brick_prob : 0;
+  const uncertifiedBrick =
+    isFiniteRiskProb(strategy.max_step_loss_prob) && !isFiniteRiskProb(strategy.total_brick_prob);
+  return (
+    loss > 0 ||
+    brick > 0 ||
+    uncertifiedBrick ||
+    solvedSafetyMode.value === 'safe' ||
+    solvedSafetyMode.value === 'deterministic'
+  );
+}
+
+function hasStepRisk(risk: StepRiskSummary | null | undefined): risk is StepRiskSummary {
+  if (!risk) return false;
+  return (
+    (isFiniteRiskProb(risk.progress_prob) && risk.progress_prob > 0) ||
+    (isFiniteRiskProb(risk.loss_prob) && risk.loss_prob > 0) ||
+    (isFiniteRiskProb(risk.recoverable_miss_prob) && risk.recoverable_miss_prob > 0) ||
+    (isFiniteRiskProb(risk.brick_prob) && risk.brick_prob > 0)
+  );
+}
 
 const hiddenSnipes = computed(
   () => (solveResult.value?.report.hidden_snipe_bases ?? []).slice(0, 4),
@@ -6025,6 +6181,60 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             </div>
           </div>
 
+          <!-- Planning Safety Mode Segmented Control -->
+          <div class="safety-mode-block">
+            <div class="row-between" style="gap: 8px; margin-bottom: 5px">
+              <span class="field-label" style="margin-bottom: 0">Режим планирования</span>
+              <span class="muted" style="font-size: 0.71rem">
+                {{
+                  safetyMode === 'safe'
+                    ? 'P(loss) = 0% — не ломает готовые целевые моды'
+                    : safetyMode === 'deterministic'
+                      ? '100% защита прогресса (loss = 0%, brick = 0%)'
+                      : 'Минимум ожидаемых затрат (разрешает рискованный Annul)'
+                }}
+              </span>
+            </div>
+            <div class="safety-seg-group" role="radiogroup" aria-label="Режим планирования">
+              <button
+                type="button"
+                role="radio"
+                :aria-checked="safetyMode === 'economic'"
+                class="safety-seg-btn"
+                :class="{ active: safetyMode === 'economic' }"
+                title="Оптимизация по средней стоимости валюты (разрешает рискованные аннулы и рестарты)"
+                @click="safetyMode = 'economic'"
+              >
+                <span class="safety-seg-title">Экономичный</span>
+                <span class="safety-seg-sub">мин. цена</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                :aria-checked="safetyMode === 'safe'"
+                class="safety-seg-btn"
+                :class="{ active: safetyMode === 'safe' }"
+                title="Запрещает действия с шансом потерять уже полученные целевые моды (P(loss) = 0)"
+                @click="safetyMode = 'safe'"
+              >
+                <span class="safety-seg-title">Безопасный</span>
+                <span class="safety-seg-sub">P(loss) = 0</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                :aria-checked="safetyMode === 'deterministic'"
+                class="safety-seg-btn"
+                :class="{ active: safetyMode === 'deterministic' }"
+                title="Строго 100% защита прогресса (loss = 0%, brick = 0%); не подставляет случайный Regal+Annul"
+                @click="safetyMode = 'deterministic'"
+              >
+                <span class="safety-seg-title">Детерминированный</span>
+                <span class="safety-seg-sub">100% защита</span>
+              </button>
+            </div>
+          </div>
+
           <!-- Collapsible Solver Parameters Drawer (No duplicate mod stack!) -->
           <div class="params-drawer">
             <button
@@ -6051,6 +6261,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 <span>Параметры расчёта</span>
               </span>
               <span class="muted mono" style="font-size: 0.72rem">
+                {{ safetyModeShortLabel(safetyMode) }} ·
                 {{ ruleProfile === 'Patch10' ? '1.0' : '0.5' }} ·
                 {{ effectiveBudget !== null ? `${effectiveBudget}${budgetUnit === 'div' ? ' Div' : ' Ex'}` : 'Безлимит' }} ·
                 Авто-поиск
@@ -6177,6 +6388,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   <input v-model="allowWhittling" type="checkbox" /> Обтачивание (Whittling)
                 </label>
                 <label
+                  title="Нераскрытая метка Forgemark (lvl 1) → снятие через Whittling+Chaos до верстака. Перед тратой проверь в игре наведением Chaos Orb с активным Whittling."
+                >
+                  <input v-model="allowForgemarkWhittling" type="checkbox" /> Forgemark → Whittling (эксп. 1.0)
+                </label>
+                <label
                   title="Legacy-предзнаменования (Homogenising Exaltation/Coronation, Greater Annulment, Sinistral/Dextral Alchemy). По умолчанию выключено."
                 >
                   <input v-model="allowLegacy" type="checkbox" /> Legacy-омены (Homogenising / Greater Annul)
@@ -6206,6 +6422,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 >
                   <input v-model="useNeuralGuide" type="checkbox" /> CraftNet v1
                 </label>
+              </div>
+              <div v-if="allowForgemarkWhittling" class="forgemark-whittling-hint">
+                Нераскрытая метка Forgemark (lvl 1) → снятие через Whittling+Chaos до верстака. Перед тратой проверь в игре наведением Chaos Orb с активным Whittling.
               </div>
             </div>
           </div>
@@ -6606,6 +6825,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               @clipboard-updated="(p) => emit('clipboard-updated', p)"
               @progress-changed="handleWizardProgressChanged"
               @new-session="handleWizardNewSession"
+              @resolve-requested="handleWizardResolveRequested"
             />
           </section>
 
@@ -6638,7 +6858,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
         <!-- TAB 2: FULL PLAN, CURRENCY BREAKDOWN, RISK, BREAK-EVENS & HIDDEN SNIPES -->
         <div v-if="resultsTab === 'plan'" class="results-pane-scroll stack-v">
-          <section v-if="!solveResult || !activeStrategy" class="panel results-empty-state">
+          <section v-if="!solveResult" class="panel results-empty-state">
             <h3>План крафта ещё не рассчитан</h3>
             <p class="muted">
               Нажмите «Рассчитать оптимальный крафт», чтобы увидеть IF/ELSE дерево шагов, таблицу валют и оценку риска.
@@ -6662,6 +6882,43 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               </svg>
               <span>Рассчитать оптимальный крафт</span>
             </button>
+          </section>
+
+          <section v-else-if="!activeStrategy" class="panel stack-v">
+            <div v-if="deterministicStatus" class="alert alert-warn" style="font-size: 0.88rem">
+              <strong>Защищённый режим:</strong> {{ deterministicStatus }}
+            </div>
+            <div v-else class="alert alert-warn">
+              Подходящий маршрут для выбранного режима планирования не найден.
+            </div>
+            <div v-if="truncatedMechanics.length" class="row-wrap" style="gap: 6px">
+              <span
+                v-for="(mech, mi) in truncatedMechanics"
+                :key="`tm-empty-${mi}`"
+                class="badge badge-warn"
+              >
+                Усечено: {{ mech }}
+              </span>
+            </div>
+            <div v-if="deterministicHints.length" class="det-hints-box">
+              <div class="det-hints-title">Как открыть гарантированный шаг через Эссенцию / Сплав</div>
+              <div class="det-hints-grid">
+                <div
+                  v-for="(hint, hi) in deterministicHints"
+                  :key="`dh-empty-${hi}`"
+                  class="det-hint-card"
+                >
+                  <div class="row-between" style="gap: 8px; margin-bottom: 4px">
+                    <strong class="det-hint-essence">{{ hint.essence_name }}</strong>
+                    <span class="badge badge-ok mono">
+                      T{{ hint.required_tier }} → T{{ hint.essence_tier }}
+                    </span>
+                  </div>
+                  <div class="det-hint-target">{{ hint.target_label }}</div>
+                  <div class="muted det-hint-msg">{{ hint.message }}</div>
+                </div>
+              </div>
+            </div>
           </section>
 
           <template v-else>
@@ -6788,6 +7045,14 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             </button>
             <span v-if="weightsMessage" role="status">{{ weightsMessage }}</span>
             <span
+              v-for="(mech, mi) in truncatedMechanics"
+              :key="`tm-${mi}`"
+              class="badge badge-warn"
+              title="Механика была частично усечена из-за лимита состояний, исходов, памяти или времени поиска."
+            >
+              Усечено: {{ mech }}
+            </span>
+            <span
               v-if="activeNeuralStats?.enabled"
               class="badge badge-neural"
               title="Локальная zero-alloc нейросеть на Rust ранжирует ветви LAO* и порядок широких сфер. Точность и сертификация L ≤ V* ≤ U остаются 100% математически строгими — без галлюцинаций."
@@ -6796,6 +7061,35 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               {{ activeNeuralStats.states_scored.toLocaleString('ru-RU') }} сост.
               (переранжировано {{ activeNeuralStats.fringe_reranks.toLocaleString('ru-RU') }})
             </span>
+          </div>
+        </div>
+
+        <!-- Deterministic / Safe Mode Status & Essence Relaxation Hints -->
+        <div
+          v-if="deterministicStatus"
+          class="alert"
+          :class="solveResult.report.strategies.length ? 'alert-ok' : 'alert-warn'"
+          style="margin-top: 10px; font-size: 0.84rem"
+        >
+          {{ deterministicStatus }}
+        </div>
+        <div v-if="deterministicHints.length" class="det-hints-box" style="margin-top: 10px">
+          <div class="det-hints-title">Подсказки: ослабление тира под гарантированную Эссенцию / Сплав</div>
+          <div class="det-hints-grid">
+            <div
+              v-for="(hint, hi) in deterministicHints"
+              :key="`dh-${hi}`"
+              class="det-hint-card"
+            >
+              <div class="row-between" style="gap: 8px; margin-bottom: 4px">
+                <strong class="det-hint-essence">{{ hint.essence_name }}</strong>
+                <span class="badge badge-ok mono">
+                  T{{ hint.required_tier }} → T{{ hint.essence_tier }}
+                </span>
+              </div>
+              <div class="det-hint-target">{{ hint.target_label }}</div>
+              <div class="muted det-hint-msg">{{ hint.message }}</div>
+            </div>
           </div>
         </div>
 
@@ -7015,6 +7309,35 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                 · В бюджет: <strong>{{ (g.primary.monte_carlo.prob_within_budget * 100).toFixed(1) }}%</strong>
               </template>
             </div>
+            <div
+              v-if="shouldShowStrategyRiskRow(g.primary)"
+              class="strategy-risk-row"
+            >
+              <span
+                v-if="isFiniteRiskProb(g.primary.max_step_loss_prob)"
+                class="risk-pill"
+                :class="g.primary.max_step_loss_prob > 0 ? 'risk-pill--loss' : 'risk-pill--ok'"
+              >
+                Риск потери: {{ formatRiskPct(g.primary.max_step_loss_prob) }}
+              </span>
+              <span
+                v-if="isFiniteRiskProb(g.primary.total_brick_prob)"
+                class="risk-pill"
+                :class="g.primary.total_brick_prob > 0 ? 'risk-pill--brick' : 'risk-pill--ok'"
+              >
+                Брик: {{ formatRiskPct(g.primary.total_brick_prob) }}
+              </span>
+              <span
+                v-else-if="isFiniteRiskProb(g.primary.max_step_loss_prob)"
+                class="risk-pill risk-pill--muted"
+                title="Оценка вероятности брика не прошла проверку точности на этом графе"
+              >
+                Брик: н/д
+              </span>
+            </div>
+            <div v-else-if="!hasStrategyRisk(g.primary)" class="strategy-risk-row">
+              <span class="risk-pill risk-pill--muted">Нет данных о риске (старый расчёт)</span>
+            </div>
           </button>
         </section>
 
@@ -7111,6 +7434,28 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   <div class="step-state-line">
                     <span class="step-field-label">Когда предмет в состоянии:</span>
                     <span>{{ annotateText(formatLabel(card.step.state_summary_en, card.step.state_summary_ru, modLang)) }}</span>
+                  </div>
+                  <div v-if="hasStepRisk(card.step.risk)" class="step-risk-row">
+                    <span
+                      v-if="isFiniteRiskProb(card.step.risk.progress_prob)"
+                      class="risk-pill risk-pill--progress"
+                    >
+                      Прогресс {{ formatRiskPct(card.step.risk.progress_prob) }}
+                    </span>
+                    <span
+                      v-if="isFiniteRiskProb(card.step.risk.loss_prob)"
+                      class="risk-pill"
+                      :class="card.step.risk.loss_prob > 0 ? 'risk-pill--loss' : 'risk-pill--ok'"
+                    >
+                      Риск потери {{ formatRiskPct(card.step.risk.loss_prob) }}
+                    </span>
+                    <span
+                      v-if="isFiniteRiskProb(card.step.risk.brick_prob)"
+                      class="risk-pill"
+                      :class="card.step.risk.brick_prob > 0 ? 'risk-pill--brick' : 'risk-pill--muted'"
+                    >
+                      Брик {{ formatRiskPct(card.step.risk.brick_prob) }}
+                    </span>
                   </div>
                 </div>
                 <div class="row-wrap" style="gap: 8px">
@@ -7274,6 +7619,28 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                       </span>
                     </div>
                     <div class="row-wrap" style="gap: 8px">
+                      <template v-if="hasStepRisk(step.risk)">
+                        <span
+                          v-if="isFiniteRiskProb(step.risk.progress_prob)"
+                          class="risk-pill risk-pill--progress"
+                        >
+                          Прогресс {{ formatRiskPct(step.risk.progress_prob) }}
+                        </span>
+                        <span
+                          v-if="isFiniteRiskProb(step.risk.loss_prob)"
+                          class="risk-pill"
+                          :class="step.risk.loss_prob > 0 ? 'risk-pill--loss' : 'risk-pill--ok'"
+                        >
+                          Риск потери {{ formatRiskPct(step.risk.loss_prob) }}
+                        </span>
+                        <span
+                          v-if="isFiniteRiskProb(step.risk.brick_prob)"
+                          class="risk-pill"
+                          :class="step.risk.brick_prob > 0 ? 'risk-pill--brick' : 'risk-pill--muted'"
+                        >
+                          Брик {{ formatRiskPct(step.risk.brick_prob) }}
+                        </span>
+                      </template>
                       <span class="mono muted" style="font-size: 0.78rem">
                         в среднем {{ step.expected_visits.toFixed(2) }} применений за крафт · шаг
                         {{ formatDivShort(step.step_cost, divRate) }}
@@ -9572,5 +9939,155 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   flex-wrap: wrap;
   justify-content: center;
   gap: 5px;
+}
+
+/* Planning Safety Mode Segmented Control */
+.safety-mode-block {
+  border: 1px solid #3d3021;
+  background: #100d0b;
+  padding: 8px 9px;
+}
+
+.safety-seg-group {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.safety-seg-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  padding: 6px 6px;
+  border: 1px solid #3f3120;
+  background: var(--bg-input);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.safety-seg-btn:hover {
+  border-color: #7c6340;
+  color: var(--text-main);
+}
+
+.safety-seg-btn.active {
+  border-color: var(--border-bright);
+  background: rgba(184, 148, 86, 0.2);
+  color: var(--text-gold);
+}
+
+.safety-seg-title {
+  font-size: 0.76rem;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.safety-seg-sub {
+  font-size: 0.66rem;
+  opacity: 0.82;
+}
+
+.forgemark-whittling-hint {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid rgba(212, 160, 74, 0.45);
+  background: rgba(212, 160, 74, 0.08);
+  color: #ebd09c;
+  font-size: 0.74rem;
+  line-height: 1.35;
+}
+
+/* Deterministic Essence Relaxation Hints & Risk Badges */
+.det-hints-box {
+  border: 1px solid #4c3b26;
+  background: rgba(20, 16, 12, 0.78);
+  padding: 9px 11px;
+}
+
+.det-hints-title {
+  font-size: 0.77rem;
+  font-weight: 600;
+  color: var(--text-gold);
+  margin-bottom: 7px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.det-hints-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 8px;
+}
+
+.det-hint-card {
+  border: 1px solid #3f3120;
+  background: var(--bg-input);
+  padding: 7px 9px;
+}
+
+.det-hint-essence {
+  font-size: 0.82rem;
+  color: var(--text-main);
+}
+
+.det-hint-target {
+  font-size: 0.76rem;
+  color: #a9c6ff;
+  margin-bottom: 3px;
+}
+
+.det-hint-msg {
+  font-size: 0.74rem;
+  line-height: 1.35;
+}
+
+.strategy-risk-row,
+.step-risk-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+}
+
+.risk-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  font-size: 0.7rem;
+  font-family: var(--font-mono, monospace);
+  border: 1px solid #3f3120;
+  background: rgba(22, 18, 14, 0.85);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.risk-pill--progress {
+  border-color: rgba(88, 178, 118, 0.45);
+  color: #8ee3aa;
+  background: rgba(40, 112, 66, 0.18);
+}
+
+.risk-pill--ok {
+  border-color: rgba(88, 178, 118, 0.35);
+  color: #9ad8ae;
+}
+
+.risk-pill--loss {
+  border-color: rgba(220, 98, 92, 0.55);
+  color: #f6a29e;
+  background: rgba(155, 42, 38, 0.22);
+}
+
+.risk-pill--brick {
+  border-color: rgba(235, 168, 72, 0.55);
+  color: #f7c97e;
+  background: rgba(168, 102, 24, 0.2);
+}
+
+.risk-pill--muted {
+  opacity: 0.75;
 }
 </style>

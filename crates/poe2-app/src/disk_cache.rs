@@ -442,6 +442,7 @@ const fn encode_special(sp: AffixSpecial) -> (u8, u8, u8) {
         AffixSpecial::None => (0, 0, 0),
         AffixSpecial::PendingDesecrate { bone, lich } => (1, bone as u8, lich as u8),
         AffixSpecial::MarkOfAbyssalLord => (2, 0, 0),
+        AffixSpecial::PendingForgemark { kind } => (3, kind, 0),
     }
 }
 
@@ -466,6 +467,7 @@ fn decode_special(tag: u8, a: u8, b: u8) -> Result<AffixSpecial, String> {
             Ok(AffixSpecial::PendingDesecrate { bone, lich })
         }
         2 => Ok(AffixSpecial::MarkOfAbyssalLord),
+        3 => Ok(AffixSpecial::PendingForgemark { kind: a }),
         other => Err(format!("invalid AffixSpecial tag: {other}")),
     }
 }

@@ -420,9 +420,9 @@ const CURRENCY_META: Record<string, CurrencyMeta> = {
     descRu: 'Совершенное клеймо кузни 1.0 (оружие/колчаны, мин. тир ≥ ilvl 50): перековывает выбранный мод с порогом ilvl 50.',
     descEn: 'Perfect Forgemark 1.0 (Weapons/Quivers, min mod level 50): reforges a chosen modifier with tier floor 50.',
   },
-  'crimson-copper': {
-    en: 'Crimson Copper',
-    ru: 'Багровая медь',
+  'sanguar-resin': {
+    en: 'Sanguar Resin',
+    ru: 'Смола сангвара',
     descRu: 'Улучшающее клеймо кузни 1.0 (оружие/колчаны, ilvl ≤ 35): повышает выбранный мод ровно на +1 тир.',
     descEn: 'Upgrading Forgemark 1.0 (Weapons/Quivers, ilvl ≤ 35): upgrades a chosen modifier by +1 tier.',
   },
@@ -444,9 +444,9 @@ const CURRENCY_META: Record<string, CurrencyMeta> = {
     descRu: 'Совершенное клеймо кузни 1.0 (броня/фокусы/пояса/щиты, мин. тир ≥ ilvl 50): перековывает выбранный мод с порогом ilvl 50.',
     descEn: 'Perfect Forgemark 1.0 (Armour/Foci/Belts/Shields, min mod level 50): reforges a chosen modifier with tier floor 50.',
   },
-  'crimson-leather': {
-    en: 'Crimson Leather',
-    ru: 'Багровая кожа',
+  'sanguar-thread': {
+    en: 'Sanguar Thread',
+    ru: 'Нить сангвара',
     descRu: 'Улучшающее клеймо кузни 1.0 (броня/фокусы/пояса/щиты, ilvl ≤ 35): повышает выбранный мод ровно на +1 тир.',
     descEn: 'Upgrading Forgemark 1.0 (Armour/Foci/Belts/Shields, ilvl ≤ 35): upgrades a chosen modifier by +1 tier.',
   },
@@ -468,9 +468,9 @@ const CURRENCY_META: Record<string, CurrencyMeta> = {
     descRu: 'Совершенное клеймо кузни 1.0 (кольца/амулеты, мин. тир ≥ ilvl 50): перековывает выбранный мод с порогом ilvl 50.',
     descEn: 'Perfect Forgemark 1.0 (Rings/Amulets, min mod level 50): reforges a chosen modifier with tier floor 50.',
   },
-  'crimson-silver': {
-    en: 'Crimson Silver',
-    ru: 'Багровое серебро',
+  'sanguar-oil': {
+    en: 'Sanguar Oil',
+    ru: 'Масло сангвара',
     descRu: 'Улучшающее клеймо кузни 1.0 (кольца/амулеты, ilvl ≤ 35): повышает выбранный мод ровно на +1 тир.',
     descEn: 'Upgrading Forgemark 1.0 (Rings/Amulets, ilvl ≤ 35): upgrades a chosen modifier by +1 tier.',
   },
@@ -612,12 +612,12 @@ function boneSlugsForClass(itemClassId?: string): [string, string, string] {
 
 function forgemarkSlugForClass(tierIdx: number, itemClassId?: string): string {
   if (itemClassId === 'Ring' || itemClassId === 'Amulet') {
-    return ['vermilion-gold', 'auric-gold', 'eternal-gold', 'crimson-silver'][tierIdx] ?? 'vermilion-gold';
+    return ['vermilion-gold', 'auric-gold', 'eternal-gold', 'sanguar-oil'][tierIdx] ?? 'vermilion-gold';
   }
   if (!itemClassId || WEAPON_FORGEMARK_CLASSES.has(itemClassId)) {
-    return ['crimson-iron', 'sanguine-iron', 'sovereign-iron', 'crimson-copper'][tierIdx] ?? 'crimson-iron';
+    return ['crimson-iron', 'sanguine-iron', 'sovereign-iron', 'sanguar-resin'][tierIdx] ?? 'crimson-iron';
   }
-  return ['scarlet-hide', 'incurable-hide', 'undying-hide', 'crimson-leather'][tierIdx] ?? 'scarlet-hide';
+  return ['scarlet-hide', 'incurable-hide', 'undying-hide', 'sanguar-thread'][tierIdx] ?? 'scarlet-hide';
 }
 
 function regalOrbSlug(suffix: string): string {

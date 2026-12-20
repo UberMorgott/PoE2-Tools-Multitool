@@ -19,9 +19,9 @@ use poe2_market::{
 };
 use poe2_solver::{
     BuiltWandGraph, CachedStrategyPolicy, CatalystKind, CopilotDesecrationChoice,
-    CopilotStepEvaluation, CraftCurrency, CraftPool, CraftSolveConfig, CurrencyPriceTable,
-    EntryBaseKind, EntryBaseOffer, EssenceMode, EssenceSpec, MinCostSolveInfo, ModFamilySpec,
-    ModTierSpec, SanctifyTargetSpec, StartingAffixSpec, StrategyKind,
+    CopilotStepEvaluation, CraftCurrency, CraftPool, CraftSafetyMode, CraftSolveConfig,
+    CurrencyPriceTable, EntryBaseKind, EntryBaseOffer, EssenceMode, EssenceSpec, MinCostSolveInfo,
+    ModFamilySpec, ModTierSpec, SanctifyTargetSpec, StartingAffixSpec, StrategyKind,
     recommend_copilot_step_from_cached, sanctify_hit_probability, sanctify_min_pre_roll,
     solve_copilot_recommendation_for_strategy, solve_wand_craft_min_cost_info,
 };
@@ -918,8 +918,8 @@ pub struct SolveRequest {
     /// Legacy 0.3 Homogenising Omens (stopped dropping in `PoE` 2 0.4; default `false`).
     #[serde(default)]
     pub allow_homogenising: bool,
-    /// Opt-in Omen of Whittling (default `false` so Rare junk `ilvl` can be quotiented losslessly).
-    #[serde(default)]
+    /// Omen of Whittling (`Chaos Orb` targets lowest-ilvl explicit mod; default `true`).
+    #[serde(default = "default_true")]
     pub allow_whittling: bool,
     #[serde(default = "default_true")]
     pub allow_fracturing: bool,
@@ -943,8 +943,8 @@ pub struct SolveRequest {
     /// Opt-in legacy Omens (`Omen of Greater Annulment`, `Omen of Sinistral/Dextral Alchemy`).
     #[serde(default)]
     pub allow_legacy_omens: bool,
-    /// Allow socketing `Astrid's Creativity` rune (`+1` crafted/alloy mod cap on socketable equipment; 0.5.3).
-    #[serde(default)]
+    /// Allow socketing `Astrid's Creativity` rune (`+1` crafted/alloy mod cap on socketable equipment; default `true`).
+    #[serde(default = "default_true")]
     pub allow_astrids_creativity: bool,
     /// Opt-in `Omen of Putrefaction` (replaces all non-fractured mods with up to 6 unrevealed normal-pool mods and corrupts; default `false`).
     #[serde(default)]
@@ -967,6 +967,12 @@ pub struct SolveRequest {
     /// Enables opt-in `CraftNet` LAO* frontier & deferred-action ordering (default `false`).
     #[serde(default)]
     pub use_neural_guide: bool,
+    /// Progress-protection safety mode (`economic` default in Rust serde; UI defaults to `safe`).
+    #[serde(default)]
+    pub safety_mode: CraftSafetyMode,
+    /// Experimental Patch 1.0: allows `Omen of Whittling + Chaos` to remove unrevealed `PendingForgemark` (`ilvl = 1`).
+    #[serde(default)]
+    pub allow_forgemark_whittling: bool,
     #[serde(default = "default_mc_rollouts")]
     pub mc_rollouts: usize,
     #[serde(default = "default_max_states")]
@@ -2351,6 +2357,34 @@ fn is_mod_allowed_on_base(
         && !is_essence_mod_banned_on_base(m, base_tags, true)
 }
 
+/// Returns `true` iff `m` is a `PoE` 2 Genesis Tree drop-only jewellery mod (`genesis_tree_caster`
+/// or `genesis_tree_minion`) allowed on a Ring or Belt carrying `base_tags`, honoring exact
+/// `.datc64` rule order (`belt: 0` bans Belts, `ring: 0` bans Rings).
+fn is_genesis_tree_mod_allowed_on_base(m: &ModRecord, base_tags: &[String]) -> bool {
+    if m.domain != DOMAIN_ITEM || m.is_essence_only {
+        return false;
+    }
+    if !base_tags.iter().any(|t| t == "ring" || t == "belt") {
+        return false;
+    }
+    for rule in &m.spawn_weights {
+        if rule.tag_id == "default" {
+            return false;
+        }
+        if base_tags.iter().any(|t| t == &rule.tag_id) {
+            // Either explicitly banned (`weight == 0`) or already handled by normal spawn weights.
+            return false;
+        }
+        if matches!(
+            rule.tag_id.as_str(),
+            "genesis_tree_caster" | "genesis_tree_minion"
+        ) {
+            return rule.weight != 0;
+        }
+    }
+    false
+}
+
 fn primary_family_of(m: &ModRecord) -> String {
     m.families.first().cloned().unwrap_or_else(|| m.id.clone())
 }
@@ -2483,8 +2517,10 @@ pub fn build_item_catalog_dto(
         }
     }
 
-    // Group eligible class mods into `(slot, primary_family, stat_sig)` series.
-    let mut grouped: BTreeMap<(u8, String, String), Vec<&ModRecord>> = BTreeMap::new();
+    // Group eligible class mods into `(slot, primary_family, stat_sig, is_drop_only)` series.
+    // Keeping drop-only Genesis Tree mods in a separate bucket prevents them from displacing
+    // normal/Desecrated tier numbering while still sharing exact `exclusion_groups`.
+    let mut grouped: BTreeMap<(u8, String, String, bool), Vec<&ModRecord>> = BTreeMap::new();
     for m in &catalog.mods {
         if m.domain != DOMAIN_ITEM && m.domain != DOMAIN_UNVEILED {
             continue;
@@ -2493,7 +2529,7 @@ pub fn build_item_catalog_dto(
             continue;
         }
 
-        let eligible_any_base = if unique_tag_groups.is_empty() {
+        let eligible_standard_or_essence = if unique_tag_groups.is_empty() {
             is_mod_allowed_on_base(
                 &direct_essence_mod_ids,
                 &multi_essence_mod_ids,
@@ -2512,12 +2548,25 @@ pub fn build_item_catalog_dto(
                 )
             })
         };
-        if !eligible_any_base {
+        let eligible_genesis_tree = !eligible_standard_or_essence
+            && if unique_tag_groups.is_empty() {
+                is_genesis_tree_mod_allowed_on_base(m, &generic_class_tags)
+            } else {
+                unique_tag_groups
+                    .iter()
+                    .any(|(tags, _)| is_genesis_tree_mod_allowed_on_base(m, tags))
+            };
+        if !eligible_standard_or_essence && !eligible_genesis_tree {
             continue;
         }
 
         let slot_ord = u8::from(m.generation_type != GEN_PREFIX);
-        let key = (slot_ord, primary_family_of(m), stat_signature_of(m));
+        let key = (
+            slot_ord,
+            primary_family_of(m),
+            stat_signature_of(m),
+            eligible_genesis_tree,
+        );
         grouped.entry(key).or_default().push(m);
     }
 
@@ -2529,7 +2578,7 @@ pub fn build_item_catalog_dto(
     let mut unknown_weight_tiers = 0usize;
     let mut families = Vec::with_capacity(grouped.len());
 
-    for ((slot_ord, primary_fam, stat_sig), mut mods) in grouped {
+    for ((slot_ord, primary_fam, stat_sig, is_drop_only), mut mods) in grouped {
         let mut exclusion_groups: Vec<u16> = Vec::new();
         for m in &mods {
             let fams: Vec<&str> = if m.families.is_empty() {
@@ -2593,7 +2642,8 @@ pub fn build_item_catalog_dto(
                     m,
                     tags,
                     weights,
-                ) {
+                ) || (is_drop_only && is_genesis_tree_mod_allowed_on_base(m, tags))
+                {
                     tier_compatible_base_ids.extend_from_slice(base_ids);
                 }
             }
@@ -2638,8 +2688,9 @@ pub fn build_item_catalog_dto(
                     )
                 }
                 ResolvedWeight::Forbidden { .. } | ResolvedWeight::Missing => {
-                    // Eligible on a specific base (e.g. essence-only or restricted base).
-                    let w = if effective_essence_only {
+                    // Eligible on a specific base (essence-only, drop-only Genesis Tree, or restricted base).
+                    let zero_weight = effective_essence_only || is_drop_only;
+                    let w = if zero_weight {
                         0.0
                     } else {
                         unknown_weight_tiers += 1;
@@ -2649,12 +2700,14 @@ pub fn build_item_catalog_dto(
                         w,
                         if effective_essence_only {
                             "essence_only".to_owned()
+                        } else if is_drop_only {
+                            "genesis_tree".to_owned()
                         } else {
                             "calibrated_curve".to_owned()
                         },
                         WeightConfidence::CalibratedEstimate.as_str().to_owned(),
                         false,
-                        !effective_essence_only,
+                        !zero_weight,
                     )
                 }
             };
@@ -2743,7 +2796,11 @@ pub fn build_item_catalog_dto(
         families.push(WandModFamilyDto {
             mod_group,
             exclusion_groups,
-            family_key: format!("{primary_fam}:{stat_sig}"),
+            family_key: if is_drop_only {
+                format!("{primary_fam}:{stat_sig}:genesis_tree")
+            } else {
+                format!("{primary_fam}:{stat_sig}")
+            },
             label_en,
             label_ru,
             slot,
@@ -3655,7 +3712,7 @@ pub fn market_to_price_table_for_class(
         forgemarks: CraftCurrency::FORGEMARKS.map(|currency| {
             get(
                 &[craft_currency_slug_for_class(currency, item_class_id)],
-                0.0,
+                default_forgemark_fallback_ex(currency),
             )
         }),
         omen_sinistral_exalt: get(&["omen-of-sinistral-exaltation"], def.omen_sinistral_exalt),
@@ -3829,6 +3886,18 @@ pub fn craft_currency_slug(c: CraftCurrency) -> &'static str {
     }
 }
 
+/// Conservative baseline (120 Ex/Div) fallback prices for `PoE` 2 1.0 Forgemarks when live
+/// market feeds have no quote; always overridden by live quotes or manual overrides.
+const fn default_forgemark_fallback_ex(currency: CraftCurrency) -> f64 {
+    match currency {
+        CraftCurrency::Forgemark => 25.0,
+        CraftCurrency::GreaterForgemark => 90.0,
+        CraftCurrency::PerfectForgemark => 300.0,
+        CraftCurrency::UpgradingForgemark => 180.0,
+        _ => 0.0,
+    }
+}
+
 /// Maps `CraftCurrency` to its class-appropriate slug (resolving Jawbone / Rib / Collarbone).
 #[must_use]
 pub fn craft_currency_slug_for_class(c: CraftCurrency, item_class_id: &str) -> &'static str {
@@ -3838,19 +3907,19 @@ pub fn craft_currency_slug_for_class(c: CraftCurrency, item_class_id: &str) -> &
                 "vermilion-gold",
                 "auric-gold",
                 "eternal-gold",
-                "crimson-silver",
+                "sanguar-oil",
             ][i],
             Some("Wand" | "Staff" | "Sceptre" | "Bow" | "Crossbow" | "Warstaff" | "Quiver") => [
                 "crimson-iron",
                 "sanguine-iron",
                 "sovereign-iron",
-                "crimson-copper",
+                "sanguar-resin",
             ][i],
             Some(_) => [
                 "scarlet-hide",
                 "incurable-hide",
                 "undying-hide",
-                "crimson-leather",
+                "sanguar-thread",
             ][i],
             None => "",
         };
@@ -4894,6 +4963,7 @@ pub fn build_solve_inputs_for_base_at_ilvl(
             &solver_families,
             &roll_thresholds,
             req.rule_profile,
+            req.allow_fracturing,
         )?
     } else {
         (None, Vec::new())
@@ -5113,6 +5183,8 @@ pub fn build_solve_inputs_for_base_at_ilvl(
         sensitivity_pct: req.sensitivity_pct.clamp(0.0, 0.50),
         salvage_good_miss_ex: req.salvage_good_miss_ex.max(0.0),
         use_neural_guide: req.use_neural_guide,
+        safety_mode: req.safety_mode,
+        allow_forgemark_whittling: req.allow_forgemark_whittling,
         // The UI requests a larger graph only on explicit refinement (AUTO_SEARCH_STATES).
         recovery: if req.max_states > 32_000 {
             poe2_solver::RecoveryMode::Refine
@@ -5125,6 +5197,24 @@ pub fn build_solve_inputs_for_base_at_ilvl(
     config.max_outcomes = config.max_outcomes.min(config.memory_outcome_capacity());
 
     Ok((pool, config))
+}
+
+fn is_affix_on_item_rerollable(
+    req: &SolveRequest,
+    mod_group: u16,
+    dto_tier: &WandModTierDto,
+) -> bool {
+    req.current_item.as_ref().is_some_and(|cur| {
+        !cur.corrupted
+            && !cur.mirrored
+            && cur.affixes.iter().any(|a| {
+                a.special == AffixSpecial::None
+                    && a.mod_group == mod_group
+                    && a.tier == dto_tier.tier
+                    && a.provenance != Provenance::Fractured
+                    && !(req.rule_profile == RuleProfile::Patch10 && dto_tier.is_breach())
+            })
+    })
 }
 
 type SanctifyTargetKey = (u16, Option<u8>, Option<(u8, i32, i32)>, Option<u8>);
@@ -5174,6 +5264,7 @@ fn build_sanctify_targets_for_request(
             });
             let hi = stat.min.max(stat.max);
             let eligible = has_essence_source
+                || is_affix_on_item_rerollable(req, r.mod_group, dto_tier)
                 || solver_fam
                     .tiers
                     .iter()
@@ -5376,6 +5467,7 @@ fn validate_single_mod_req_on_base<S: std::hash::BuildHasher>(
                     .iter()
                     .any(|&(mg, tier)| mg == fam.mod_group && tier == dto_tier.tier)
         });
+        let on_item_rerollable = is_affix_on_item_rerollable(req, r.mod_group, dto_tier);
         let is_base_forbidden = if let Some(&raw_mod) = mod_by_id.get(dto_tier.mod_id.as_str())
             && let ResolvedWeight::Forbidden { matched_tag } =
                 resolve_item_mod_weight(raw_mod, base_tags, weights)
@@ -5385,20 +5477,22 @@ fn validate_single_mod_req_on_base<S: std::hash::BuildHasher>(
         } else {
             false
         };
-        if is_base_forbidden && !has_essence_source {
+        if is_base_forbidden && !has_essence_source && !on_item_rerollable {
             continue;
         }
         let Some(stier) = solver_fam.tiers.iter().find(|t| t.tier == dto_tier.tier) else {
             continue;
         };
         let has_source = has_essence_source
+            || on_item_rerollable
             || (!is_base_forbidden
                 && (stier.weight > 0.0
                     || (req.allow_desecration && stier.desecration_weight > 0.0)));
         if !has_source {
             continue;
         }
-        let upgrade_only = !has_essence_source && stier.ilvl_req > effective_ilvl;
+        let upgrade_only =
+            !has_essence_source && !on_item_rerollable && stier.ilvl_req > effective_ilvl;
         if upgrade_only && !can_upgrade_tier(req, dto, effective_ilvl, solver_fam, stier) {
             min_needed_ilvl =
                 Some(min_needed_ilvl.map_or(stier.ilvl_req, |cur| cur.min(stier.ilvl_req)));
@@ -7189,6 +7283,44 @@ pub fn select_optimal_base_and_ilvl_with_progress(
     }
 
     let Some((win_idx, win_ilvl, win_cost, win_truncated)) = best_winner else {
+        // In Safe / Deterministic mode, let the main solve run on a valid representative base so
+        // `/api/solve` returns the structured `CraftReport` (`deterministic_status` + hints)
+        // instead of failing with HTTP 422 before hints are generated.
+        if req.safety_mode != CraftSafetyMode::Economic
+            && (saw_search_limit
+                || matches!(
+                    first_solver_err,
+                    Some(AppError::Solver(poe2_solver::SolverError::GoalUnreachable))
+                ))
+            && let Some(&(fallback_idx, fallback_lv, _, _)) = eval_jobs
+                .iter()
+                .find(|&&(_, _, _, is_gen)| is_gen)
+                .or_else(|| eval_jobs.first())
+        {
+            let arch = &archetypes[fallback_idx];
+            let junk_cut = count_junk_tiers_at_ilvl(req, &arch.solver_families, 82).saturating_sub(
+                count_junk_tiers_at_ilvl(req, &arch.solver_families, fallback_lv),
+            );
+            return Ok(AutoSelectionResult {
+                chosen_base_id: arch.rep.base_id,
+                chosen_base_key: arch.rep.id.clone(),
+                chosen_base_name_en: arch.rep.name_en.clone(),
+                chosen_base_name_ru: arch.rep.name_ru.clone(),
+                auto_ilvl_chosen: fallback_lv,
+                junk_tiers_cut_vs_82: junk_cut,
+                considered_bases_count,
+                evaluated_archetypes_count,
+                evaluated_ilvl_points,
+                selection_explanation_ru: format!(
+                    "Выбрана база «{}» (ilvl {fallback_lv}) для диагностики защищённого режима.",
+                    arch.rep.name_ru
+                ),
+                selection_explanation_en: format!(
+                    "Selected base {} (ilvl {fallback_lv}) for protected-mode diagnostics.",
+                    arch.rep.name_en
+                ),
+            });
+        }
         if saw_search_limit {
             return Err(AppError::Solver(
                 poe2_solver::SolverError::SearchLimitReached,
@@ -7509,12 +7641,82 @@ fn match_hybrid_mod_pair<'a>(
         None,
         ModOriginFilter::Any,
         None,
+        ModHeaderHint::default(),
         false,
         strict_tiers,
     ) {
         LineMatch::Matched(fam, tier, vals) => Some((fam, tier, vals.first().copied())),
         LineMatch::Unmatched | LineMatch::Ambiguous(_) => None,
     }
+}
+
+#[derive(Copy, Clone, Default, Debug)]
+struct ModHeaderHint<'a> {
+    slot: Option<AffixSlot>,
+    name: Option<&'a str>,
+}
+
+fn mod_header_hint(line: &poe2_core::ParsedModLine) -> ModHeaderHint<'_> {
+    ModHeaderHint {
+        slot: line.header_slot,
+        name: line.header_name.as_deref(),
+    }
+}
+
+fn strip_ru_nom_adj_ending(word: &str) -> Option<&str> {
+    const ENDINGS: [&str; 9] = ["ый", "ий", "ой", "ая", "яя", "ое", "ее", "ые", "ие"];
+    let mut has_cyrillic = false;
+    for ch in word.chars() {
+        if ('\u{0400}'..='\u{04FF}').contains(&ch) {
+            has_cyrillic = true;
+        } else if ch.is_alphabetic() {
+            return None;
+        }
+    }
+    if !has_cyrillic {
+        return None;
+    }
+    for ending in ENDINGS {
+        if let Some(stem) = word.strip_suffix(ending)
+            && stem.chars().count() >= 4
+        {
+            return Some(stem);
+        }
+    }
+    None
+}
+
+fn ru_header_names_match(catalog_ru: &str, want: &str) -> bool {
+    let cat_low = catalog_ru.trim().to_lowercase().replace('ё', "е");
+    let want_low = want.trim().to_lowercase().replace('ё', "е");
+    if cat_low == want_low {
+        return true;
+    }
+    let cat_words: Vec<&str> = cat_low.split_whitespace().collect();
+    let want_words: Vec<&str> = want_low.split_whitespace().collect();
+    if cat_words.is_empty() || cat_words.len() != want_words.len() {
+        return false;
+    }
+    cat_words.iter().zip(want_words.iter()).all(|(&cw, &ww)| {
+        if cw == ww {
+            return true;
+        }
+        matches!(
+            (strip_ru_nom_adj_ending(cw), strip_ru_nom_adj_ending(ww)),
+            (Some(sc), Some(sw)) if sc == sw
+        )
+    })
+}
+
+fn tier_matches_header_name(tier: &WandModTierDto, want_name: &str) -> bool {
+    let want = want_name.trim();
+    if want.is_empty() {
+        return false;
+    }
+    if tier.name_en.eq_ignore_ascii_case(want) {
+        return true;
+    }
+    ru_header_names_match(&tier.name_ru, want)
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -7622,6 +7824,7 @@ fn resolve_mod_candidates<'a>(
     raw_candidates: Vec<(&'a WandModFamilyDto, &'a WandModTierDto, Vec<i32>)>,
     origin: ModOriginFilter,
     item_level: Option<u8>,
+    header: ModHeaderHint<'_>,
     strict_tiers: bool,
 ) -> LineMatch<'a> {
     if raw_candidates.is_empty() {
@@ -7716,6 +7919,14 @@ fn resolve_mod_candidates<'a>(
         }
     }
 
+    if let Some(want_slot) = header.slot {
+        distinct.retain(|(f, _, _)| f.slot == want_slot);
+    }
+
+    if let Some(want_name) = header.name.map(str::trim).filter(|s| !s.is_empty()) {
+        distinct.retain(|(_, t, _)| tier_matches_header_name(t, want_name));
+    }
+
     if distinct.len() > 1
         && let Some(lv) = item_level
     {
@@ -7756,6 +7967,7 @@ fn match_hybrid_mod_pair_filtered<'a>(
     base_id: Option<u16>,
     origin: ModOriginFilter,
     item_level: Option<u8>,
+    header: ModHeaderHint<'_>,
     enforce_ilvl: bool,
     strict_tiers: bool,
 ) -> LineMatch<'a> {
@@ -7764,8 +7976,10 @@ fn match_hybrid_mod_pair_filtered<'a>(
     if hints_a.is_empty() || hints_b.is_empty() {
         return LineMatch::Unmatched;
     }
-    let val_a = extract_integers(line_a).first().copied();
-    let val_b = extract_integers(line_b).first().copied();
+    let cleaned_a = strip_inline_roll_hints(line_a);
+    let cleaned_b = strip_inline_roll_hints(line_b);
+    let val_a = extract_integers(&cleaned_a).first().copied();
+    let val_b = extract_integers(&cleaned_b).first().copied();
 
     let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Vec<i32>)> = Vec::new();
     for fam in &dto.families {
@@ -7807,7 +8021,7 @@ fn match_hybrid_mod_pair_filtered<'a>(
         }
     }
 
-    resolve_mod_candidates(candidates, origin, item_level, strict_tiers)
+    resolve_mod_candidates(candidates, origin, item_level, header, strict_tiers)
 }
 
 /// Parses a single Trade2 mod line into `(mod_group, tier, rolled_value)` against `dto.families`.
@@ -8078,6 +8292,54 @@ fn match_tier_against_csd_single(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn match_single_mod_line_by_header_name<'a>(
+    line: &str,
+    dto: &'a WandCatalogDto,
+    base_id: Option<u16>,
+    origin: ModOriginFilter,
+    item_level: Option<u8>,
+    header: ModHeaderHint<'_>,
+    strict_tiers: bool,
+) -> LineMatch<'a> {
+    let Some(want_name) = header.name else {
+        return LineMatch::Unmatched;
+    };
+    let cleaned = strip_inline_roll_hints(line);
+    let nums = extract_integers(&cleaned);
+    let mut candidates: Vec<(&WandModFamilyDto, &WandModTierDto, Vec<i32>)> = Vec::new();
+    for fam in &dto.families {
+        if header.slot.is_some_and(|want| fam.slot != want) {
+            continue;
+        }
+        for tier in &fam.tiers {
+            if !family_and_tier_match_base(fam, tier, base_id)
+                || !tier_matches_header_name(tier, want_name)
+                || tier.stats.is_empty()
+            {
+                continue;
+            }
+            if tier.stats.len() == 1 {
+                let st = &tier.stats[0];
+                let lo = st.min.min(st.max);
+                let hi = st.min.max(st.max);
+                if nums.first().is_none_or(|&v| v >= lo && v <= hi) {
+                    candidates.push((fam, tier, nums.clone()));
+                }
+            } else if nums.len() == tier.stats.len()
+                && tier
+                    .stats
+                    .iter()
+                    .zip(nums.iter())
+                    .all(|(st, &v)| v >= st.min.min(st.max) && v <= st.min.max(st.max))
+            {
+                candidates.push((fam, tier, nums.clone()));
+            }
+        }
+    }
+    resolve_mod_candidates(candidates, origin, item_level, header, strict_tiers)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn match_single_mod_line_with_csd<'a>(
     line: &str,
     dto: &'a WandCatalogDto,
@@ -8085,6 +8347,7 @@ fn match_single_mod_line_with_csd<'a>(
     base_id: Option<u16>,
     origin: ModOriginFilter,
     item_level: Option<u8>,
+    header: ModHeaderHint<'_>,
     strict_tiers: bool,
 ) -> LineMatch<'a> {
     if let Some(descs) = mod_descriptions
@@ -8105,13 +8368,34 @@ fn match_single_mod_line_with_csd<'a>(
             }
         }
         if !csd_candidates.is_empty() {
-            let resolved = resolve_mod_candidates(csd_candidates, origin, item_level, strict_tiers);
+            let resolved =
+                resolve_mod_candidates(csd_candidates, origin, item_level, header, strict_tiers);
             if !matches!(resolved, LineMatch::Unmatched) {
                 return resolved;
             }
         }
     }
-    match_single_mod_line_filtered(line, dto, base_id, origin, item_level, strict_tiers)
+    let fallback = match_single_mod_line_filtered(
+        line,
+        dto,
+        base_id,
+        origin,
+        item_level,
+        header,
+        strict_tiers,
+    );
+    if !matches!(fallback, LineMatch::Unmatched) {
+        return fallback;
+    }
+    match_single_mod_line_by_header_name(
+        line,
+        dto,
+        base_id,
+        origin,
+        item_level,
+        header,
+        strict_tiers,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8123,6 +8407,7 @@ fn match_hybrid_mod_pair_with_csd<'a>(
     base_id: Option<u16>,
     origin: ModOriginFilter,
     item_level: Option<u8>,
+    header: ModHeaderHint<'_>,
     enforce_ilvl: bool,
     strict_tiers: bool,
 ) -> LineMatch<'a> {
@@ -8185,7 +8470,8 @@ fn match_hybrid_mod_pair_with_csd<'a>(
             }
         }
         if !candidates.is_empty() {
-            let resolved = resolve_mod_candidates(candidates, origin, item_level, strict_tiers);
+            let resolved =
+                resolve_mod_candidates(candidates, origin, item_level, header, strict_tiers);
             if !matches!(resolved, LineMatch::Unmatched) {
                 return resolved;
             }
@@ -8198,6 +8484,7 @@ fn match_hybrid_mod_pair_with_csd<'a>(
         base_id,
         origin,
         item_level,
+        header,
         enforce_ilvl,
         strict_tiers,
     )
@@ -8349,7 +8636,15 @@ fn match_single_mod_line<'a>(
     dto: &'a WandCatalogDto,
     strict_tiers: bool,
 ) -> LineMatch<'a> {
-    match_single_mod_line_filtered(line, dto, None, ModOriginFilter::Any, None, strict_tiers)
+    match_single_mod_line_filtered(
+        line,
+        dto,
+        None,
+        ModOriginFilter::Any,
+        None,
+        ModHeaderHint::default(),
+        strict_tiers,
+    )
 }
 
 fn match_single_mod_line_filtered<'a>(
@@ -8358,9 +8653,11 @@ fn match_single_mod_line_filtered<'a>(
     base_id: Option<u16>,
     origin: ModOriginFilter,
     item_level: Option<u8>,
+    header: ModHeaderHint<'_>,
     strict_tiers: bool,
 ) -> LineMatch<'a> {
-    let nums = extract_integers(line);
+    let cleaned = strip_inline_roll_hints(line);
+    let nums = extract_integers(&cleaned);
     let stat_hints = infer_stat_ids_from_mod_line(line);
     if stat_hints.is_empty() {
         return LineMatch::Unmatched;
@@ -8389,7 +8686,7 @@ fn match_single_mod_line_filtered<'a>(
         }
     }
 
-    resolve_mod_candidates(candidates, origin, item_level, strict_tiers)
+    resolve_mod_candidates(candidates, origin, item_level, header, strict_tiers)
 }
 
 /// Parses all explicit, fractured, desecrated, and crafted mod lines on a fetched Trade2 listing
@@ -9030,6 +9327,7 @@ pub fn evaluate_copilot_step_cached(
         &pool.families,
         &roll_thresholds,
         pool.rule_profile,
+        pool.allow_fracturing,
     )?;
     let Some(curr_raw) = curr_key_opt else {
         return Ok(None);
@@ -10049,7 +10347,7 @@ fn validate_current_item_roll_bounds(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn encode_current_item(
     cur: &CurrentItemInput,
     class_id: &str,
@@ -10058,6 +10356,7 @@ fn encode_current_item(
     families: &[ModFamilySpec],
     roll_thresholds: &HashMap<u16, Vec<i32>>,
     rule_profile: RuleProfile,
+    allow_fracturing: bool,
 ) -> Result<(Option<ItemKey>, Vec<AffixDef>), AppError> {
     if let Some(catalog_dto) = dto {
         validate_current_item_roll_bounds(cur, catalog_dto)?;
@@ -10087,6 +10386,7 @@ fn encode_current_item(
     let mut s_cnt = 0usize;
     let mut has_fractured = false;
     let mut has_unrevealed_desecrated = false;
+    let mut pending_forgemark_cnt = 0usize;
     let mut seen_excl: HashSet<u16> = HashSet::new();
 
     for a in &cur.affixes {
@@ -10116,6 +10416,39 @@ fn encode_current_item(
                         is_frac,
                         true,
                     )
+                }
+                AffixSpecial::PendingForgemark { kind } => {
+                    if kind > 2 {
+                        return Err(AppError::BadRequest(format!(
+                            "Неизвестный тип клейма кузни (PendingForgemark kind={kind}; допустимо 0..=2)."
+                        )));
+                    }
+                    if rule_profile != RuleProfile::Patch10 || !allow_fracturing {
+                        return Err(AppError::BadRequest(
+                            "Нераскрытое клеймо кузни (PendingForgemark) допустимо только в профиле PoE 2 1.0 при разрешённом раскалывании."
+                                .to_owned(),
+                        ));
+                    }
+                    if a.provenance == Provenance::Fractured {
+                        return Err(AppError::BadRequest(
+                            "Нераскрытое клеймо кузни (PendingForgemark) не может быть расколотым."
+                                .to_owned(),
+                        ));
+                    }
+                    if cur.rarity != Rarity::Rare {
+                        return Err(AppError::BadRequest(
+                            "Нераскрытое клеймо кузни (PendingForgemark) допустимо только на редком предмете."
+                                .to_owned(),
+                        ));
+                    }
+                    pending_forgemark_cnt += 1;
+                    if pending_forgemark_cnt > 1 {
+                        return Err(AppError::BadRequest(
+                            "Предмет может содержать не более одного нераскрытого клейма кузни."
+                                .to_owned(),
+                        ));
+                    }
+                    (u16::MAX - 2, Provenance::Normal, false, false)
                 }
                 AffixSpecial::None => unreachable!(),
             };
@@ -10614,10 +10947,11 @@ pub fn parse_and_match_clipboard(
     }
 
     // Pass 1: match each headered hybrid line or individual explicit line respecting base
-    // compatibility and `(crafted)` / `(desecrated)` / natural origin.
+    // compatibility, `Ctrl+Alt+C` header slot/name, and `(crafted)` / `(desecrated)` / natural origin.
     let mut line_matches: Vec<LineMatch<'_>> = Vec::with_capacity(active_lines.len());
     for line in &active_lines {
         let origin = line_origin_filter(line);
+        let header = mod_header_hint(line);
         // Never split one advanced hybrid header into multiple independent affixes.
         let matched = if let Some((a, b)) = line.text.split_once('\n') {
             if b.contains('\n') {
@@ -10631,6 +10965,7 @@ pub fn parse_and_match_clipboard(
                     matched_base_id,
                     origin,
                     parsed.item_level,
+                    header,
                     false,
                     true,
                 )
@@ -10643,6 +10978,7 @@ pub fn parse_and_match_clipboard(
                 matched_base_id,
                 origin,
                 parsed.item_level,
+                header,
                 true,
             )
         };
@@ -10681,6 +11017,7 @@ pub fn parse_and_match_clipboard(
                 matched_base_id,
                 origin,
                 parsed.item_level,
+                ModHeaderHint::default(),
                 true,
                 true,
             );
@@ -10934,6 +11271,7 @@ pub fn parse_and_match_clipboard(
                 matched_base_id,
                 pair.origin,
                 parsed.item_level,
+                ModHeaderHint::default(),
                 true,
                 true,
             );
@@ -11270,8 +11608,20 @@ fn infer_stat_ids_from_mod_line(line: &str) -> &'static [&'static str] {
     }
     if (low.contains("curse") && (low.contains("magnitude") || low.contains("effect")))
         || line.contains("эффекта проклятий")
+        || line.contains("силы проклятий")
     {
         return &["curse_effect_+%"];
+    }
+    if low.contains("mana cost efficiency of spells")
+        || line.contains("эффективности расхода маны чарами")
+    {
+        return &["base_spell_mana_cost_efficiency_+%"];
+    }
+    if (low.contains("remnants can be collected") && low.contains("further away"))
+        || line.contains("Сгустки можно собрать")
+        || line.contains("сгустки можно собрать")
+    {
+        return &["remnant_pickup_range_+%"];
     }
     if low.contains("exposure effect") || line.contains("восприимчивости") {
         return &["exposure_effect_+%"];
@@ -11751,6 +12101,8 @@ mod tests {
             auto_base: false,
             check_trade_bases: false,
             use_neural_guide: true,
+            safety_mode: CraftSafetyMode::Economic,
+            allow_forgemark_whittling: false,
             mc_rollouts: 500,
             max_states: 1000,
         };
@@ -11948,6 +12300,8 @@ mod tests {
             auto_base: false,
             check_trade_bases: false,
             use_neural_guide: true,
+            safety_mode: CraftSafetyMode::Economic,
+            allow_forgemark_whittling: false,
             mc_rollouts: 100,
             max_states: 500,
         };
@@ -12124,6 +12478,8 @@ mod tests {
             auto_base: false,
             check_trade_bases: false,
             use_neural_guide: true,
+            safety_mode: CraftSafetyMode::Economic,
+            allow_forgemark_whittling: false,
             mc_rollouts: 500,
             max_states: 2_000,
         };
@@ -12262,6 +12618,8 @@ mod tests {
             auto_base: true,
             check_trade_bases: false,
             use_neural_guide: true,
+            safety_mode: CraftSafetyMode::Economic,
+            allow_forgemark_whittling: false,
             mc_rollouts: 500,
             max_states: 2_000,
         };
@@ -12459,6 +12817,8 @@ mod tests {
             auto_base: false,
             check_trade_bases: false,
             use_neural_guide: true,
+            safety_mode: CraftSafetyMode::Economic,
+            allow_forgemark_whittling: false,
             mc_rollouts: 500,
             max_states: 1_500,
         };
@@ -12875,7 +13235,10 @@ mod tests {
         assert!((default_white_base_price_ex(81) - 15.0).abs() < 1e-9);
         let default_req: SolveRequest = serde_json::from_str("{}").unwrap();
         assert!(!default_req.allow_homogenising);
-        assert!(!default_req.allow_whittling);
+        assert!(default_req.allow_whittling);
+        assert!(default_req.allow_astrids_creativity);
+        assert_eq!(default_req.safety_mode, CraftSafetyMode::Economic);
+        assert!(!default_req.allow_forgemark_whittling);
         assert!(default_req.white_base_price_ex.is_none());
 
         // 2. Verify unified price_status ("live" / "estimated" / "unavailable") and exact tiny
@@ -13034,6 +13397,8 @@ mod tests {
             auto_base: false,
             check_trade_bases: false,
             use_neural_guide: true,
+            safety_mode: CraftSafetyMode::Economic,
+            allow_forgemark_whittling: false,
             mc_rollouts: 1_500,
             max_states: 6_000,
         };
@@ -13211,6 +13576,8 @@ mod tests {
                     auto_base: false,
                     check_trade_bases: false,
                     use_neural_guide: true,
+                    safety_mode: CraftSafetyMode::Economic,
+                    allow_forgemark_whittling: false,
                     mc_rollouts: if cfg!(debug_assertions) { 200 } else { 1_500 },
                     max_states: if cfg!(debug_assertions) {
                         3_000
@@ -13507,6 +13874,8 @@ mod tests {
             auto_base: false,
             check_trade_bases: false,
             use_neural_guide: true,
+            safety_mode: CraftSafetyMode::Economic,
+            allow_forgemark_whittling: false,
             mc_rollouts: if cfg!(debug_assertions) { 200 } else { 1_000 },
             max_states: if cfg!(debug_assertions) {
                 4_000
@@ -13859,6 +14228,8 @@ mod tests {
             auto_base: false,
             check_trade_bases: false,
             use_neural_guide: true,
+            safety_mode: CraftSafetyMode::Economic,
+            allow_forgemark_whittling: false,
             mc_rollouts: 500,
             max_states: 512,
         };
@@ -14071,6 +14442,7 @@ mod tests {
             &pool.families,
             &HashMap::new(),
             RuleProfile::Patch10,
+            true,
         )
         .unwrap();
         let enc_key = enc_key.unwrap();
@@ -14359,6 +14731,8 @@ mod tests {
             auto_base: true,
             check_trade_bases: false,
             use_neural_guide: true,
+            safety_mode: CraftSafetyMode::Economic,
+            allow_forgemark_whittling: false,
             mc_rollouts: 500,
             max_states: 2_000,
         };
@@ -14480,6 +14854,7 @@ mod tests {
             &[],
             &HashMap::new(),
             RuleProfile::Patch10,
+            true,
         )
         .unwrap_err();
         assert!(
@@ -14494,6 +14869,7 @@ mod tests {
             &[],
             &HashMap::new(),
             RuleProfile::Patch10,
+            true,
         )
         .unwrap();
         assert!(sceptre_key.unwrap().is_astrid_socketed());
@@ -14593,6 +14969,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             &[],
             &HashMap::new(),
             RuleProfile::Patch10,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -14646,6 +15023,8 @@ Socket-bound: +15% increased Spell Damage (rune)
             auto_base: false,
             check_trade_bases: false,
             use_neural_guide: true,
+            safety_mode: CraftSafetyMode::Economic,
+            allow_forgemark_whittling: false,
             mc_rollouts: 16,
             max_states: 512,
         };
@@ -18357,7 +18736,42 @@ Socket-bound: +15% increased Spell Damage (rune)
 
     #[test]
     fn forgemark_prices_and_icons_use_the_selected_material() {
+        assert_eq!(
+            craft_currency_slug_for_class(CraftCurrency::UpgradingForgemark, "Wand"),
+            "sanguar-resin"
+        );
+        assert_eq!(
+            craft_currency_slug_for_class(CraftCurrency::UpgradingForgemark, "Quiver"),
+            "sanguar-resin"
+        );
+        assert_eq!(
+            craft_currency_slug_for_class(CraftCurrency::UpgradingForgemark, "Body Armour"),
+            "sanguar-thread"
+        );
+        assert_eq!(
+            craft_currency_slug_for_class(CraftCurrency::UpgradingForgemark, "Belt"),
+            "sanguar-thread"
+        );
+        assert_eq!(
+            craft_currency_slug_for_class(CraftCurrency::UpgradingForgemark, "Ring"),
+            "sanguar-oil"
+        );
+        assert_eq!(
+            craft_currency_slug_for_class(CraftCurrency::UpgradingForgemark, "Amulet"),
+            "sanguar-oil"
+        );
+
         let mut prices = poe2_market::default_fallback_prices("Standard");
+        let base_table = market_to_price_table_for_class(&prices, "Wand");
+        assert!(
+            base_table
+                .forgemarks
+                .iter()
+                .all(|&p| p.is_finite() && p > 0.0),
+            "unquoted Forgemarks must use conservative positive fallback prices: {:?}",
+            base_table.forgemarks
+        );
+
         for (class, slug, cost) in [
             ("Quiver", "sovereign-iron", 2.0),
             ("Belt", "undying-hide", 3.0),
@@ -18369,7 +18783,14 @@ Socket-bound: +15% increased Spell Damage (rune)
             entry.exalted_value = cost;
             prices.items.insert(slug.to_owned(), entry);
             let table = market_to_price_table_for_class(&prices, class);
-            assert_eq!(table.forgemarks, [0.0, 0.0, cost, 0.0]);
+            assert!(
+                (table.forgemarks[2] - cost).abs() < 1e-9,
+                "live quote must override fallback for {slug}"
+            );
+            assert!(
+                table.forgemarks[0] > 0.0 && table.forgemarks[1] > 0.0 && table.forgemarks[3] > 0.0,
+                "unquoted Forgemark tiers must stay active with positive fallbacks"
+            );
             let icons = HashMap::from([(slug.to_owned(), "icon.png".to_owned())]);
             assert_eq!(
                 resolve_action_icons_for_class("perfect_forgemark_42", class, &icons, None),
@@ -21311,5 +21732,759 @@ Item Level: 81
             ),
             "contradictory duplicate required mods must fail validation even with allow_essence_equivalents=true"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn clipboard_spirit_grasp_genesis_tree_ring_and_alt_header_matching() {
+        let mut cat = build_fallback_wand_catalog();
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Rings/FourRing3".to_owned(),
+            item_class_id: "Ring".to_owned(),
+            name_en: "Ruby Ring".to_owned(),
+            name_ru: Some("Кольцо с рубином".to_owned()),
+            inherits_from: "Metadata/Items/Rings/AbstractRing".to_owned(),
+            drop_level: 16,
+            mod_domain: 1,
+            tags: vec!["ring".to_owned(), "default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: vec!["+20–30% to Fire Resistance".to_owned()],
+            implicit_mods_ru: vec!["+20–30% к сопротивлению огню".to_owned()],
+        });
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Belts/Belt1".to_owned(),
+            item_class_id: "Belt".to_owned(),
+            name_en: "Rawhide Belt".to_owned(),
+            name_ru: Some("Ремень из сыромятной кожи".to_owned()),
+            inherits_from: "Metadata/Items/Belts/AbstractBelt".to_owned(),
+            drop_level: 1,
+            mod_domain: 1,
+            tags: vec!["belt".to_owned(), "default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+
+        let add_mod = |cat: &mut CatalogData,
+                       id: &str,
+                       name_en: &str,
+                       domain: i32,
+                       gen_type: i32,
+                       level: i32,
+                       fam: &str,
+                       stat_id: &str,
+                       min: i32,
+                       max: i32,
+                       weights: &[(&str, i32)],
+                       tmpl_en: &str| {
+            cat.mods.push(ModRecord {
+                id: id.to_owned(),
+                name_en: name_en.to_owned(),
+                name_ru: None,
+                domain,
+                generation_type: gen_type,
+                level,
+                families: vec![fam.to_owned()],
+                tags: Vec::new(),
+                stats: vec![ModStatBound {
+                    stat_id: stat_id.to_owned(),
+                    min,
+                    max,
+                }],
+                spawn_weights: weights
+                    .iter()
+                    .map(|&(t, w)| poe2_data::SpawnWeightRule {
+                        tag_id: t.to_owned(),
+                        weight: w,
+                    })
+                    .collect(),
+                is_essence_only: false,
+                spawn_level_override: 0,
+            });
+            if !tmpl_en.is_empty() {
+                cat.mod_descriptions.insert(
+                    id.to_owned(),
+                    ModDisplayInfo {
+                        template_en: tmpl_en.to_owned(),
+                        template_ru: String::new(),
+                        text_en: tmpl_en.to_owned(),
+                        text_ru: String::new(),
+                        roll_summary: format!("{min}–{max}%"),
+                        stats_display: vec![StatDisplayTransform {
+                            stat_id: stat_id.to_owned(),
+                            scale_num: 1,
+                            scale_den: 1,
+                            divisor: 1.0,
+                            offset: 0,
+                            negated: false,
+                            unit: "%".to_owned(),
+                            is_flag: false,
+                        }],
+                        is_fallback: false,
+                    },
+                );
+            }
+        };
+
+        // Exact `.datc64` records for Spirit Grasp's 4 explicit mods + Amanamu unveiled + Belt Genesis mod.
+        add_mod(
+            &mut cat,
+            "CurseEffectiveness4",
+            "Dooming",
+            1,
+            1,
+            77,
+            "CurseEffectiveness",
+            "curse_effect_+%",
+            10,
+            12,
+            &[("belt", 0), ("genesis_tree_caster", 1), ("default", 0)],
+            "#% increased Curse Magnitudes",
+        );
+        // Add an overlapping lower tier to prove Ctrl+Alt+C header name disambiguates exact tier.
+        add_mod(
+            &mut cat,
+            "CurseEffectiveness3",
+            "Maledicting",
+            1,
+            1,
+            61,
+            "CurseEffectiveness",
+            "curse_effect_+%",
+            7,
+            12,
+            &[("belt", 0), ("genesis_tree_caster", 1), ("default", 0)],
+            "#% increased Curse Magnitudes",
+        );
+        add_mod(
+            &mut cat,
+            "SpellCostEfficiency6",
+            "Calculating",
+            1,
+            1,
+            77,
+            "SpellManaCostEfficiency",
+            "base_spell_mana_cost_efficiency_+%",
+            23,
+            26,
+            &[("belt", 0), ("genesis_tree_caster", 1), ("default", 0)],
+            "#% increased Mana Cost Efficiency of Spells",
+        );
+        add_mod(
+            &mut cat,
+            "ChaosDamagePercent6",
+            "Vile",
+            1,
+            1,
+            75,
+            "IncreasedChaosDamage",
+            "chaos_damage_+%",
+            35,
+            40,
+            &[("ring", 1), ("default", 0)],
+            "#% increased Chaos Damage",
+        );
+        add_mod(
+            &mut cat,
+            "RemnantPickupRadiusIncrease1",
+            "of Receiving",
+            1,
+            2,
+            26,
+            "RemnantPickupRadius",
+            "remnant_pickup_range_+%",
+            12,
+            19,
+            &[("belt", 0), ("genesis_tree_caster", 1), ("default", 0)],
+            "Remnants can be collected from #% further away",
+        );
+        add_mod(
+            &mut cat,
+            "AbyssModRingAmuletAmanamuSuffixRemnantCollectionRange",
+            "of Amanamu",
+            28,
+            2,
+            65,
+            "RemnantPickupRadius",
+            "remnant_pickup_range_+%",
+            20,
+            30,
+            &[("ring", 1), ("amulet", 1), ("default", 0)],
+            "Remnants can be collected from #% further away",
+        );
+        add_mod(
+            &mut cat,
+            "MinionGemLevelBelt1",
+            "of the Taskmaster",
+            1,
+            2,
+            36,
+            "IncreaseSocketedGemLevel",
+            "minion_skill_gem_level_+",
+            1,
+            1,
+            &[("ring", 0), ("genesis_tree_minion", 1), ("default", 0)],
+            "+# to Level of all Minion Skills",
+        );
+        // Normal suffix with no CSD and non-heuristic stat text to verify Alt+Ctrl+C header-name rescue.
+        add_mod(
+            &mut cat,
+            "ArcaneSurgeEffect4",
+            "Passionate",
+            1,
+            1,
+            77,
+            "ArcaneSurgeEffect",
+            "custom_unmapped_arcane_surge_stat",
+            16,
+            20,
+            &[("belt", 0), ("genesis_tree_caster", 1), ("default", 0)],
+            "",
+        );
+
+        let prices = default_fallback_prices("Standard");
+        let clip = "\
+Item Class: Rings
+Rarity: Rare
+Spirit Grasp
+Ruby Ring
+--------
+Requires: Level 61
+--------
+Item Level: 81
+--------
+{ Implicit Modifier — Elemental, Fire, Resistance }
++24(20-30)% to Fire Resistance
+--------
+{ Prefix Modifier \"Dooming\" (Tier: 1) — Caster, Curse }
+12(10-12)% increased Curse Magnitudes
+{ Prefix Modifier \"Calculating\" (Tier: 1) — Mana, Caster }
+26(23-26)% increased Mana Cost Efficiency of Spells
+{ Prefix Modifier \"Vile\" (Tier: 1) — Damage, Chaos }
+40(35-40)% increased Chaos Damage
+{ Suffix Modifier \"of Receiving\" (Tier: 1) }
+Remnants can be collected from 15(12-19)% further away
+";
+
+        let res = parse_and_match_clipboard(clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert_eq!(res.detected_item_class.as_deref(), Some("Ring"));
+        assert_eq!(res.matched_base_name_en.as_deref(), Some("Ruby Ring"));
+        assert!(
+            res.unmatched_mods.is_empty(),
+            "expected 0 unmatched mods, got {:?}",
+            res.unmatched_mods
+        );
+        assert!(
+            res.ambiguous_mods.is_empty(),
+            "expected 0 ambiguous mods, got {:?}",
+            res.ambiguous_mods
+        );
+        assert!(
+            res.can_use_as_start,
+            "Spirit Grasp must be usable as start, block={:?}",
+            res.block_reason
+        );
+        assert_eq!(res.matched_affixes.len(), 4);
+        assert_eq!(
+            res.matched_affixes
+                .iter()
+                .map(|m| (m.mod_id.as_str(), m.slot, m.rolled_values.first().copied()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("CurseEffectiveness4", AffixSlot::Prefix, Some(12)),
+                ("SpellCostEfficiency6", AffixSlot::Prefix, Some(26)),
+                ("ChaosDamagePercent6", AffixSlot::Prefix, Some(40)),
+                ("RemnantPickupRadiusIncrease1", AffixSlot::Suffix, Some(15)),
+            ]
+        );
+        assert!(res.matched_affixes.iter().all(|m| !m.is_crafted));
+
+        // Verify Ring catalog invariants:
+        // 1. Amanamu Unveiled Remnant family stays its own T1 Desecrated family sharing exclusion_groups.
+        // 2. Genesis Tree mods have weight=0, can_desecrate=false, weight_source="genesis_tree",
+        //    and do NOT appear on Belt (`belt: 0`) while `ring: 0` mods stay off Ring.
+        let ring_dto = build_item_catalog_dto("Ring", &cat, &[], &prices, Path::new("."));
+        assert!(
+            !ring_dto
+                .families
+                .iter()
+                .any(|f| f.tiers.iter().any(|t| t.mod_id == "MinionGemLevelBelt1")),
+            "ring: 0 Genesis Tree mod must not appear on Ring"
+        );
+        let gen_remnant = ring_dto
+            .families
+            .iter()
+            .find(|f| {
+                f.tiers
+                    .iter()
+                    .any(|t| t.mod_id == "RemnantPickupRadiusIncrease1")
+            })
+            .unwrap();
+        let abyss_remnant = ring_dto
+            .families
+            .iter()
+            .find(|f| {
+                f.tiers
+                    .iter()
+                    .any(|t| t.mod_id == "AbyssModRingAmuletAmanamuSuffixRemnantCollectionRange")
+            })
+            .unwrap();
+        assert_ne!(gen_remnant.mod_group, abyss_remnant.mod_group);
+        assert_eq!(gen_remnant.exclusion_groups, abyss_remnant.exclusion_groups);
+        assert!(abyss_remnant.is_desecrated);
+        assert_eq!(abyss_remnant.tiers.len(), 1);
+        assert!(!gen_remnant.can_desecrate);
+        assert_eq!(gen_remnant.tiers[0].weight, 0.0);
+        assert_eq!(gen_remnant.tiers[0].weight_source, "genesis_tree");
+        assert!(!gen_remnant.tiers[0].is_unknown_weight);
+
+        let belt_dto = build_item_catalog_dto("Belt", &cat, &[], &prices, Path::new("."));
+        assert!(
+            !belt_dto
+                .families
+                .iter()
+                .any(|f| f.tiers.iter().any(|t| t.mod_id == "CurseEffectiveness4")),
+            "belt: 0 Genesis Tree mod must not appear on Belt"
+        );
+        assert!(
+            belt_dto
+                .families
+                .iter()
+                .any(|f| f.tiers.iter().any(|t| t.mod_id == "MinionGemLevelBelt1")),
+            "ring: 0 Genesis Tree mod must appear on Belt"
+        );
+
+        // Verify solver integration: Spirit Grasp can enter Continue Craft with CurseEffectiveness
+        // as a required mod, while crafting CurseEffectiveness from scratch is rejected as Unreachable.
+        let curse_mg = res.matched_affixes[0].mod_group;
+        let base_id = res.matched_base_id.unwrap();
+        let mut req_cont: SolveRequest = serde_json::from_str("{}").unwrap();
+        req_cont.ilvl = 81;
+        req_cont.required = vec![SolveModReqInput {
+            mod_group: curse_mg,
+            min_tier: 1,
+            max_tier: 1,
+            min_roll_value: Some(12),
+            allow_essence_equivalents: false,
+        }];
+        req_cont.current_item = res.starting_item;
+        let (pool, _cfg) = build_solve_inputs_for_base_at_ilvl(
+            &req_cont,
+            base_id,
+            Some(81),
+            &cat,
+            &[],
+            &prices,
+            &ring_dto,
+        )
+        .unwrap();
+        assert!(pool.current_item.is_some());
+        let solver_curse = pool
+            .families
+            .iter()
+            .find(|f| f.mod_group == curse_mg)
+            .unwrap();
+        assert!(
+            solver_curse
+                .tiers
+                .iter()
+                .all(|t| t.weight == 0.0 && t.desecration_weight == 0.0),
+            "Genesis Tree mods must have 0 standard and 0 desecration weight in solver pools"
+        );
+
+        let mut req_scratch = req_cont.clone();
+        req_scratch.current_item = None;
+        assert!(
+            matches!(
+                build_solve_inputs_for_base_at_ilvl(
+                    &req_scratch,
+                    base_id,
+                    Some(81),
+                    &cat,
+                    &[],
+                    &prices,
+                    &ring_dto,
+                ),
+                Err(AppError::Unreachable(_))
+            ),
+            "Crafting a drop-only Genesis Tree mod from scratch must be rejected as Unreachable"
+        );
+
+        // Verify Alt+Ctrl+C header-name rescue when CSD & heuristic text miss.
+        let rescue_clip = "\
+Item Class: Rings
+Rarity: Rare
+Arcane Coil
+Ruby Ring
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Passionate\" (Tier: 1) }
+18(16-20)% increased Arcane Surge Effect on You
+";
+        let res_rescue =
+            parse_and_match_clipboard(rescue_clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert!(
+            res_rescue.can_use_as_start,
+            "Alt+Ctrl+C header name should rescue mod missing CSD/heuristic: unmatched={:?} block={:?}",
+            res_rescue.unmatched_mods, res_rescue.block_reason
+        );
+        assert_eq!(res_rescue.matched_affixes.len(), 1);
+        assert_eq!(res_rescue.matched_affixes[0].mod_id, "ArcaneSurgeEffect4");
+        assert_eq!(res_rescue.matched_affixes[0].rolled_values, vec![18]);
+
+        // P1: Unfractured drop-only Genesis Tree mod (`weight == 0.0`) already on `current_item`
+        // (Dooming T1 roll 10) targeting roll 12 within T1's [10, 12] range MUST NOT be rejected as
+        // Unreachable — Divine Orb can reroll it in place.
+        let mut req_divine_genesis = req_cont.clone();
+        req_divine_genesis.current_item.as_mut().unwrap().affixes[0].rolled_value = Some(10);
+        let (pool_div, _cfg_div) = build_solve_inputs_for_base_at_ilvl(
+            &req_divine_genesis,
+            base_id,
+            Some(81),
+            &cat,
+            &[],
+            &prices,
+            &ring_dto,
+        )
+        .unwrap();
+        assert!(pool_div.current_item.is_some());
+
+        // Fractured Dooming roll 10 -> target 12 cannot be Divined and must still fail Unreachable.
+        let mut req_frac_genesis = req_divine_genesis.clone();
+        req_frac_genesis.current_item.as_mut().unwrap().affixes[0].provenance =
+            Provenance::Fractured;
+        assert!(
+            matches!(
+                build_solve_inputs_for_base_at_ilvl(
+                    &req_frac_genesis,
+                    base_id,
+                    Some(81),
+                    &cat,
+                    &[],
+                    &prices,
+                    &ring_dto,
+                ),
+                Err(AppError::Unreachable(_))
+            ),
+            "fractured Dooming roll 10 -> target 12 cannot be Divined and must be Unreachable"
+        );
+
+        // P1: Unfractured drop-only Genesis Tree mod (`weight == 0.0`) already on `current_item`
+        // (Dooming T1 roll 12, max 12) targeting roll 13 (> cap, <= sanctify_max_roll(12)=15)
+        // MUST auto-enable `allow_sanctification` even when `req.allow_sanctification == false`.
+        let mut req_sanc_genesis = req_cont;
+        req_sanc_genesis.allow_sanctification = false;
+        req_sanc_genesis.current_item.as_mut().unwrap().affixes[0].rolled_value = Some(12);
+        req_sanc_genesis.required[0].min_roll_value = Some(13);
+        let (pool_sanc, _cfg_sanc) = build_solve_inputs_for_base_at_ilvl(
+            &req_sanc_genesis,
+            base_id,
+            Some(81),
+            &cat,
+            &[],
+            &prices,
+            &ring_dto,
+        )
+        .unwrap();
+        assert!(
+            pool_sanc.allow_sanctification,
+            "drop-only unfractured Dooming roll 12 -> target 13 on current_item must auto-enable allow_sanctification"
+        );
+        assert!(
+            pool_sanc
+                .sanctify_targets
+                .iter()
+                .any(|t| t.mod_group == req_sanc_genesis.required[0].mod_group
+                    && t.target_min_roll == 13),
+            "expected SanctifyTargetSpec for Dooming targeting 13, got {:?}",
+            pool_sanc.sanctify_targets
+        );
+
+        // Fractured Dooming roll 12 -> target 13 cannot be Sanctified and must still fail Unreachable.
+        let mut req_frac_sanc = req_sanc_genesis.clone();
+        req_frac_sanc.current_item.as_mut().unwrap().affixes[0].provenance = Provenance::Fractured;
+        assert!(
+            matches!(
+                build_solve_inputs_for_base_at_ilvl(
+                    &req_frac_sanc,
+                    base_id,
+                    Some(81),
+                    &cat,
+                    &[],
+                    &prices,
+                    &ring_dto,
+                ),
+                Err(AppError::Unreachable(_))
+            ),
+            "fractured Dooming roll 12 -> target 13 cannot be Sanctified and must be Unreachable"
+        );
+
+        // P2: When Alt+Ctrl+C header explicitly names "Dooming" (Tier: 1, [10, 12]), roll 9 MUST
+        // fail closed as unmatched and NEVER silently misidentify as "Maledicting" ([7, 12]).
+        let contradicting_clip = "\
+Item Class: Rings
+Rarity: Rare
+Spirit Grasp
+Ruby Ring
+--------
+Item Level: 81
+--------
+{ Prefix Modifier \"Dooming\" (Tier: 1) — Caster, Curse }
+9(10-12)% increased Curse Magnitudes
+";
+        let res_bad =
+            parse_and_match_clipboard(contradicting_clip, &cat, &[], &prices, Path::new("."))
+                .unwrap();
+        assert!(
+            res_bad.matched_affixes.is_empty(),
+            "header \"Dooming\" with roll 9 must NOT falsely match Maledicting, got {:?}",
+            res_bad.matched_affixes
+        );
+        assert_eq!(res_bad.unmatched_mods.len(), 1);
+        assert!(!res_bad.can_use_as_start);
+    }
+
+    #[test]
+    fn header_name_russian_gender_inflection_matches_masculine_and_english_stays_strict() {
+        let mk_tier = |name_en: &str, name_ru: &str| WandModTierDto {
+            tier: 1,
+            mod_id: "TestMod1".to_owned(),
+            name_en: name_en.to_owned(),
+            name_ru: name_ru.to_owned(),
+            ilvl_req: 77,
+            stats: vec![ModStatBound {
+                stat_id: "curse_effect_+%".to_owned(),
+                min: 10,
+                max: 12,
+            }],
+            roll_summary: "10–12".to_owned(),
+            weight: 0.0,
+            weight_source: "genesis_tree".to_owned(),
+            weight_confidence: "high".to_owned(),
+            manual_override: false,
+            is_unknown_weight: false,
+            is_desecrated: false,
+            can_desecrate: false,
+            is_essence_only: false,
+            essence_name_en: None,
+            essence_name_ru: None,
+            primary_base_tag: "ring".to_owned(),
+            primary_roll_min: 10,
+            primary_roll_max: 12,
+            primary_stat_label_ru: "Усиление проклятий".to_owned(),
+            primary_stat_label_en: "Curse Magnitudes".to_owned(),
+            stat_text_en: "#% increased Curse Magnitudes".to_owned(),
+            stat_text_ru: "#% усиление эффекта проклятий".to_owned(),
+            stats_display: Vec::new(),
+            compatible_base_ids: Vec::new(),
+        };
+
+        let podlyi = mk_tier("Vile", "Подлый");
+        assert!(tier_matches_header_name(&podlyi, "Подлый"));
+        assert!(tier_matches_header_name(&podlyi, "Подлая"));
+        assert!(tier_matches_header_name(&podlyi, "Подлое"));
+        assert!(tier_matches_header_name(&podlyi, "Подлые"));
+        assert!(!tier_matches_header_name(&podlyi, "Проклятая"));
+
+        let smertonosnyi = mk_tier("Deadly", "Смертоносный");
+        assert!(tier_matches_header_name(&smertonosnyi, "Смертоносная"));
+        assert!(tier_matches_header_name(&smertonosnyi, "Смертоносное"));
+        assert!(tier_matches_header_name(&smertonosnyi, "Смертоносные"));
+
+        // Short root (< 4 chars) and different suffixes must NOT over-match.
+        let zloi = mk_tier("Evil", "Злой");
+        assert!(tier_matches_header_name(&zloi, "Злой"));
+        assert!(!tier_matches_header_name(&zloi, "Злая"));
+        let silnyi = mk_tier("Strong", "Сильный");
+        assert!(!tier_matches_header_name(&silnyi, "Сильнейшая"));
+
+        // Latin/English headers remain strictly exact (case-insensitive): Dooming != Maledicting.
+        let maledicting = mk_tier("Maledicting", "Maledicting");
+        assert!(tier_matches_header_name(&maledicting, "maledicting"));
+        assert!(!tier_matches_header_name(&maledicting, "Dooming"));
+        let dooming = mk_tier("Dooming", "Dooming");
+        assert!(!tier_matches_header_name(&dooming, "Maledicting"));
+    }
+
+    #[test]
+    fn clipboard_russian_neuter_header_matches_masculine_catalog_entry() {
+        // End-to-end Russian clipboard with neuter header ("Подлое") matching masculine catalog ("Подлый").
+        let mut cat = build_fallback_wand_catalog();
+        cat.base_items.push(BaseItemRecord {
+            id: "Metadata/Items/Rings/RingRubyRu".to_owned(),
+            item_class_id: "Ring".to_owned(),
+            name_en: "Ruby Ring".to_owned(),
+            name_ru: Some("Кольцо с рубином".to_owned()),
+            inherits_from: "Metadata/Items/Rings/AbstractRing".to_owned(),
+            drop_level: 16,
+            mod_domain: 1,
+            tags: vec!["ring".to_owned(), "default".to_owned()],
+            dds_icon: None,
+            implicit_mods_en: Vec::new(),
+            implicit_mods_ru: Vec::new(),
+        });
+        cat.mods.push(ModRecord {
+            id: "CurseEffectivenessRu4".to_owned(),
+            name_en: "Dooming".to_owned(),
+            name_ru: Some("<if:MS>{Подлый}<elif:FS>{Подлая}".to_owned()),
+            domain: 1,
+            generation_type: 1,
+            level: 77,
+            spawn_level_override: 0,
+            families: vec!["CurseEffectivenessRu".to_owned()],
+            stats: vec![ModStatBound {
+                stat_id: "curse_effect_+%".to_owned(),
+                min: 10,
+                max: 12,
+            }],
+            tags: vec!["caster".to_owned()],
+            spawn_weights: vec![
+                poe2_data::SpawnWeightRule {
+                    tag_id: "belt".to_owned(),
+                    weight: 0,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "genesis_tree_caster".to_owned(),
+                    weight: 1,
+                },
+                poe2_data::SpawnWeightRule {
+                    tag_id: "default".to_owned(),
+                    weight: 0,
+                },
+            ],
+            is_essence_only: false,
+        });
+        cat.mod_descriptions.insert(
+            "CurseEffectivenessRu4".to_owned(),
+            ModDisplayInfo {
+                template_en: "#% increased Curse Magnitudes".to_owned(),
+                template_ru: "Увеличение силы проклятий на #%".to_owned(),
+                text_en: "#% increased Curse Magnitudes".to_owned(),
+                text_ru: "Увеличение силы проклятий на #%".to_owned(),
+                roll_summary: "10–12%".to_owned(),
+                stats_display: vec![StatDisplayTransform {
+                    stat_id: "curse_effect_+%".to_owned(),
+                    scale_num: 1,
+                    scale_den: 1,
+                    divisor: 1.0,
+                    offset: 0,
+                    negated: false,
+                    unit: "%".to_owned(),
+                    is_flag: false,
+                }],
+                is_fallback: false,
+            },
+        );
+        let prices = poe2_market::default_fallback_prices("Standard");
+        let ru_clip = "\
+Класс предмета: Кольца
+Редкость: Редкий
+Духовная хватка
+Кольцо с рубином
+--------
+Уровень предмета: 81
+--------
+{ Свойство префикса «Подлое» (Уровень: 1) — Чары, Проклятие }
+Увеличение силы проклятий на 12(10-12)%
+";
+        let matched =
+            parse_and_match_clipboard(ru_clip, &cat, &[], &prices, Path::new(".")).unwrap();
+        assert_eq!(
+            matched.matched_affixes.len(),
+            1,
+            "neuter RU header «Подлое» must match masculine catalog «Подлый»: unmatched={:?}",
+            matched.unmatched_mods
+        );
+        assert_eq!(matched.matched_affixes[0].mod_id, "CurseEffectivenessRu4");
+    }
+
+    #[test]
+    fn encode_current_item_strictly_validates_pending_forgemark_kind_and_policy() {
+        let mk_item = |kind: u8| CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: None,
+            ilvl: Some(82),
+            affixes: vec![CurrentAffixInput {
+                mod_group: u16::MAX - 2,
+                tier: 0,
+                roll_class: 0,
+                provenance: Provenance::Normal,
+                rolled_value: None,
+                is_crafted: false,
+                special: AffixSpecial::PendingForgemark { kind },
+                slot: Some(AffixSlot::Prefix),
+            }],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+
+        for kind in 0..=2u8 {
+            let (k, defs) = encode_current_item(
+                &mk_item(kind),
+                "Wand",
+                "Жезлы",
+                None,
+                &[],
+                &HashMap::new(),
+                RuleProfile::Patch10,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("kind={kind} must be accepted under Patch10: {e:?}"));
+            assert!(k.is_some());
+            assert!(
+                defs.iter()
+                    .any(|d| d.special == AffixSpecial::PendingForgemark { kind })
+            );
+        }
+
+        for bad_kind in [3u8, 255u8] {
+            let err = encode_current_item(
+                &mk_item(bad_kind),
+                "Wand",
+                "Жезлы",
+                None,
+                &[],
+                &HashMap::new(),
+                RuleProfile::Patch10,
+                true,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AppError::BadRequest(_)),
+                "unknown PendingForgemark kind={bad_kind} must be rejected with BadRequest, got {err:?}"
+            );
+        }
+
+        assert!(matches!(
+            encode_current_item(
+                &mk_item(0),
+                "Wand",
+                "Жезлы",
+                None,
+                &[],
+                &HashMap::new(),
+                RuleProfile::Patch05,
+                true,
+            ),
+            Err(AppError::BadRequest(_))
+        ));
+        assert!(matches!(
+            encode_current_item(
+                &mk_item(0),
+                "Wand",
+                "Жезлы",
+                None,
+                &[],
+                &HashMap::new(),
+                RuleProfile::Patch10,
+                false,
+            ),
+            Err(AppError::BadRequest(_))
+        ));
     }
 }

@@ -367,6 +367,9 @@ pub enum AffixSpecial {
     PendingDesecrate { bone: BoneTier, lich: LichTarget },
     /// `Mark of the Abyssal Lord` placed by `Essence of the Abyss` (deterministically replaced by a Bone).
     MarkOfAbyssalLord,
+    /// Unrevealed Forgemark placeholder (`domain=29` `ReforgedPrefix`/`ReforgedSuffix`, `ilvl = 1`,
+    /// `Provenance::Normal`, NOT yet fractured). `kind`: `0` = Forgemark, `1` = Greater, `2` = Perfect.
+    PendingForgemark { kind: u8 },
 }
 
 /// Compact static metadata for a single interned affix (indexed by `AffixId::as_usize()`).
@@ -427,6 +430,12 @@ impl AffixDef {
         matches!(self.special, AffixSpecial::MarkOfAbyssalLord)
     }
 
+    /// Returns `true` if this slot holds an unrevealed Forgemark (`PendingForgemark`).
+    #[must_use]
+    pub const fn is_pending_forgemark(&self) -> bool {
+        matches!(self.special, AffixSpecial::PendingForgemark { .. })
+    }
+
     /// Returns `true` if this slot occupies the item's Desecrated cap (revealed OR unrevealed).
     #[must_use]
     pub const fn is_desecrated(&self) -> bool {
@@ -439,10 +448,10 @@ impl AffixDef {
         self.is_crafted || matches!(self.provenance, Provenance::Essence)
     }
 
-    /// Returns `true` if this affix is an eligible Fracturing Orb target (non-desecrated).
+    /// Returns `true` if this affix is an eligible Fracturing Orb target (non-desecrated, non-pending-forgemark).
     #[must_use]
     pub const fn is_fracturable(&self) -> bool {
-        !self.is_desecrated()
+        !self.is_desecrated() && !self.is_pending_forgemark()
     }
 }
 

@@ -401,6 +401,8 @@ fn base_req(item_class: &str, ilvl: u8, max_states: usize, regime: EconomyRegime
         auto_base: false,
         check_trade_bases: false,
         use_neural_guide: true,
+        safety_mode: poe2_solver::CraftSafetyMode::Economic,
+        allow_forgemark_whittling: false,
         mc_rollouts: 500,
         max_states,
     }

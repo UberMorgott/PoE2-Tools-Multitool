@@ -318,10 +318,8 @@ struct RitualScanAccumulator<'a> {
     best_known: Option<(usize, f64, String, PriceConfidence)>,
 }
 
-/// Minimum high-value Exalted threshold to emit an ambiguous Omen price-range warning badge.
+/// Minimum high-value Exalted threshold to emit an incomplete-quote ambiguous Omen warning badge.
 const AMBIGUOUS_OMEN_WARNING_MIN_EX: f64 = 30.0;
-/// Minimum `max / min` ratio across ambiguous Omen candidates to trigger a spread warning.
-const AMBIGUOUS_OMEN_SPREAD_RATIO: f64 = 3.0;
 
 impl RitualScanAccumulator<'_> {
     fn format_single_bound(&self, bound_ex: f64) -> String {
@@ -436,33 +434,26 @@ impl RitualScanAccumulator<'_> {
                 });
                 return;
             }
-        } else if known_count > 0 && min_ex.is_finite() {
-            let wide_spread = max_ex / min_ex.max(0.5) >= AMBIGUOUS_OMEN_SPREAD_RATIO;
-            let expensive_same_tier = min_ex >= AMBIGUOUS_OMEN_WARNING_MIN_EX;
-            if max_ex >= AMBIGUOUS_OMEN_WARNING_MIN_EX
-                && max_ex >= self.cfg.min_display_ex
-                && (wide_spread || expensive_same_tier)
-            {
-                let min_str = self.format_single_bound(min_ex);
-                let max_str = self.format_single_bound(max_ex);
-                let badge_text = format!("⚠ {min_str}\n\u{2013}{max_str}{suffix}");
-                let mut tooltip_lines = vec![
-                    format!("Ambiguous Omen: {}", candidate_names.join(" / ")),
-                    format!("Range: {min_str} \u{2013} {max_str}"),
-                ];
-                if stack_uncertain {
-                    tooltip_lines.push("Stack count unreadable".to_owned());
-                }
-                self.annotations.push(OverlayAnnotation {
-                    rect: client_rect,
-                    badge_text,
-                    highlight_rank: None,
-                    confidence: PriceConfidence::Suspect,
-                    tooltip_lines,
-                    is_slot: true,
-                });
-                return;
+        } else if known_count > 0 && min_ex.is_finite() && max_ex >= self.cfg.min_display_ex {
+            let min_str = self.format_single_bound(min_ex);
+            let max_str = self.format_single_bound(max_ex);
+            let badge_text = format!("⚠ {min_str}\n\u{2013}{max_str}{suffix}");
+            let mut tooltip_lines = vec![
+                format!("Ambiguous Omen: {}", candidate_names.join(" / ")),
+                format!("Range: {min_str} \u{2013} {max_str}"),
+            ];
+            if stack_uncertain {
+                tooltip_lines.push("Stack count unreadable".to_owned());
             }
+            self.annotations.push(OverlayAnnotation {
+                rect: client_rect,
+                badge_text,
+                highlight_rank: None,
+                confidence: PriceConfidence::Suspect,
+                tooltip_lines,
+                is_slot: true,
+            });
+            return;
         }
 
         if self.cfg.show_unknown_badges {
@@ -2226,7 +2217,8 @@ mod tests {
         assert_eq!(acc_same.annotations[0].confidence, PriceConfidence::Suspect);
         assert!(acc_same.best_known.is_none());
 
-        // 3. Cheap twins fallback (< 30.0 Ex): emits "?" when show_unknown_badges=true, hides when false.
+        // 3. Cheap twins (< 30.0 Ex) with known quotes still show their explicit price range
+        // instead of hiding behind "?", while twins with 0 known quotes fall back to "?" / hidden.
         let book_cheap = build_test_book(
             &[
                 (
@@ -2267,13 +2259,44 @@ mod tests {
             &["omen-of-cheap-a".to_owned(), "omen-of-cheap-b".to_owned()],
         );
         assert_eq!(acc_cheap_show.annotations.len(), 1);
-        assert_eq!(acc_cheap_show.annotations[0].badge_text, "?");
+        assert_eq!(
+            acc_cheap_show.annotations[0].badge_text,
+            "⚠ 1 Ex\n\u{2013}8 Ex"
+        );
         assert_eq!(
             acc_cheap_show.annotations[0].confidence,
+            PriceConfidence::Suspect
+        );
+
+        let mut acc_unpriced_show = RitualScanAccumulator {
+            prices: &book_cheap,
+            templates: &icon_bank.templates,
+            shared_icon_names: &icon_bank.shared_icon_names,
+            omens_complete: icon_bank.omens_complete,
+            cfg: cfg_show_unknown,
+            div_rate: book_cheap.divine_rate_ex(),
+            chaos_rate: book_cheap.chaos_rate_ex(),
+            annotations: Vec::new(),
+            best_known: None,
+        };
+        acc_unpriced_show.emit_slot(
+            slot_rect,
+            ItemSlotSize::ONE_BY_ONE,
+            StackRead::NoDigits,
+            None,
+            &[
+                "omen-of-unpriced-a".to_owned(),
+                "omen-of-unpriced-b".to_owned(),
+            ],
+        );
+        assert_eq!(acc_unpriced_show.annotations.len(), 1);
+        assert_eq!(acc_unpriced_show.annotations[0].badge_text, "?");
+        assert_eq!(
+            acc_unpriced_show.annotations[0].confidence,
             PriceConfidence::Unknown
         );
 
-        let mut acc_cheap_hide = RitualScanAccumulator {
+        let mut acc_unpriced_hide = RitualScanAccumulator {
             prices: &book_cheap,
             templates: &icon_bank.templates,
             shared_icon_names: &icon_bank.shared_icon_names,
@@ -2284,14 +2307,17 @@ mod tests {
             annotations: Vec::new(),
             best_known: None,
         };
-        acc_cheap_hide.emit_slot(
+        acc_unpriced_hide.emit_slot(
             slot_rect,
             ItemSlotSize::ONE_BY_ONE,
             StackRead::NoDigits,
             None,
-            &["omen-of-cheap-a".to_owned(), "omen-of-cheap-b".to_owned()],
+            &[
+                "omen-of-unpriced-a".to_owned(),
+                "omen-of-unpriced-b".to_owned(),
+            ],
         );
-        assert_eq!(acc_cheap_hide.annotations.len(), 0);
+        assert_eq!(acc_unpriced_hide.annotations.len(), 0);
 
         // 4. Incomplete-quote high-value twin (one missing / one Suspect without range + one 2.8 Div Solid)
         // -> emits "⚠ ?\n–2.8 Div" instead of hiding, and NEVER trusts Suspect midpoint without range!

@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::item::Rarity;
+use crate::item::{AffixSlot, Rarity};
 
 /// Classification of a parsed modifier line from `PoE` 2 `Ctrl+C` clipboard text.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
@@ -28,6 +28,12 @@ pub struct ParsedModLine {
     /// `Essence of the Breach` in `PoE` 2 `1.0`).
     #[serde(default)]
     pub is_crafted: bool,
+    /// Optional Prefix/Suffix slot parsed from a `Ctrl+Alt+C` advanced header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_slot: Option<AffixSlot>,
+    /// Optional modifier name parsed from a `Ctrl+Alt+C` advanced header (e.g. `"Dooming"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_name: Option<String>,
 }
 
 /// Parsed representation of a `PoE` 2 item copied via `Ctrl+C`.
@@ -208,9 +214,21 @@ pub fn parse_clipboard_item(input: &str) -> Result<ParsedClipboardItem, Clipboar
     })
 }
 
+struct ParsedModHeader {
+    kind: ModLineKind,
+    is_crafted: bool,
+    slot: Option<AffixSlot>,
+    name: Option<String>,
+}
+
 fn parse_mod_section(section: &[&str], mods: &mut Vec<ParsedModLine>) {
     // One advanced header covers all lines of a hybrid modifier.
-    let mut header = (ModLineKind::Explicit, false);
+    let mut header = ParsedModHeader {
+        kind: ModLineKind::Explicit,
+        is_crafted: false,
+        slot: None,
+        name: None,
+    };
     let mut first = None;
     for &line in section {
         if let Some(next) = parse_advanced_mod_header(line) {
@@ -220,31 +238,56 @@ fn parse_mod_section(section: &[&str], mods: &mut Vec<ParsedModLine>) {
             let mut m = classify_mod_line(line);
             m.has_header = first.is_some();
             if m.kind == ModLineKind::Explicit {
-                m.kind = header.0;
+                m.kind = header.kind;
             }
-            m.is_crafted |= header.1;
+            m.is_crafted |= header.is_crafted;
             if let Some(previous) = first.and_then(|index| mods.get_mut(index)) {
                 previous.text.push('\n');
                 previous.text.push_str(&m.text);
                 continue;
+            }
+            if first.is_some() {
+                m.header_slot = header.slot;
+                m.header_name.clone_from(&header.name);
             }
             mods.push(m);
         }
     }
 }
 
+fn extract_quoted_mod_name(inner: &str) -> Option<String> {
+    if let Some(start) = inner.find('"')
+        && let Some(end_rel) = inner[start + 1..].find('"')
+    {
+        let name = inner[start + 1..start + 1 + end_rel].trim();
+        if !name.is_empty() {
+            return Some(name.to_owned());
+        }
+    }
+    if let Some(start) = inner.find('«') {
+        let after = &inner[start + '«'.len_utf8()..];
+        if let Some(end_rel) = after.find('»') {
+            let name = after[..end_rel].trim();
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Parses a `Ctrl+Alt+C` advanced modifier header line such as
 /// `{ Fractured Prefix Modifier "Cataclysmic" (Tier: 2) — Chaos, Caster, Gem }`,
 /// `{ Desecrated Prefix Modifier "Wizard's" (Tier: 5) }`, or
 /// `{ Fractured Crafted Prefix Modifier ... }`.
-fn parse_advanced_mod_header(line: &str) -> Option<(ModLineKind, bool)> {
+fn parse_advanced_mod_header(line: &str) -> Option<ParsedModHeader> {
     let trimmed = line.trim();
     if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
         return None;
     }
     let inner = trimmed[1..trimmed.len() - 1].trim();
     let lower = inner
-        .split(['"', '«', '('])
+        .split(['"', '«', '(', '—'])
         .next()
         .unwrap_or_default()
         .to_lowercase();
@@ -264,7 +307,20 @@ fn parse_advanced_mod_header(line: &str) -> Option<(ModLineKind, bool)> {
     } else {
         ModLineKind::Explicit
     };
-    Some((kind, is_crafted))
+    let slot = if lower.contains("prefix") || lower.contains("префикс") {
+        Some(AffixSlot::Prefix)
+    } else if lower.contains("suffix") || lower.contains("суффикс") {
+        Some(AffixSlot::Suffix)
+    } else {
+        None
+    };
+    let name = extract_quoted_mod_name(inner);
+    Some(ParsedModHeader {
+        kind,
+        is_crafted,
+        slot,
+        name,
+    })
 }
 
 fn parse_header<'a>(
@@ -586,6 +642,8 @@ fn classify_mod_line(line: &str) -> ParsedModLine {
         has_header: false,
         kind,
         is_crafted: non_explicit_kind.is_none() && is_crafted,
+        header_slot: None,
+        header_name: None,
     }
 }
 
@@ -639,24 +697,32 @@ Corrupted\r\n";
                     kind: ModLineKind::Fractured,
                     has_header: false,
                     is_crafted: false,
+                    header_slot: None,
+                    header_name: None,
                 },
                 ParsedModLine {
                     text: "84% increased Spell Damage".to_owned(),
                     kind: ModLineKind::Explicit,
                     has_header: false,
                     is_crafted: false,
+                    header_slot: None,
+                    header_name: None,
                 },
                 ParsedModLine {
                     text: "29% increased Cast Speed".to_owned(),
                     kind: ModLineKind::Desecrated,
                     has_header: false,
                     is_crafted: false,
+                    header_slot: None,
+                    header_name: None,
                 },
                 ParsedModLine {
                     text: "+112 to maximum Mana".to_owned(),
                     kind: ModLineKind::Explicit,
                     has_header: false,
                     is_crafted: false,
+                    header_slot: None,
+                    header_name: None,
                 },
             ]
         );
@@ -725,6 +791,8 @@ Item Level: 75
                 kind: ModLineKind::Explicit,
                 has_header: false,
                 is_crafted: false,
+                header_slot: None,
+                header_name: None,
             }]
         );
 
@@ -753,6 +821,8 @@ Item Level: 80
                 kind: ModLineKind::Explicit,
                 has_header: false,
                 is_crafted: false,
+                header_slot: None,
+                header_name: None,
             }]
         );
     }
@@ -887,12 +957,62 @@ Fractured Item"#,
         .unwrap();
         assert_eq!(item.mods.len(), 3);
         assert!(item.mods[0].text.contains('\n'));
+        assert_eq!(item.mods[0].header_slot, Some(AffixSlot::Prefix));
+        assert_eq!(item.mods[0].header_name.as_deref(), Some("Brilliant"));
+        assert_eq!(item.mods[1].header_slot, Some(AffixSlot::Suffix));
+        assert_eq!(item.mods[1].header_name, None);
+        assert_eq!(item.mods[2].header_slot, Some(AffixSlot::Prefix));
+        assert_eq!(item.mods[2].header_name.as_deref(), Some("Runed"));
         assert!(
             item.mods[..2]
                 .iter()
                 .all(|m| m.kind == ModLineKind::Fractured)
         );
         assert_eq!(item.mods[2].kind, ModLineKind::Explicit);
+    }
+
+    #[test]
+    fn parses_spirit_grasp_ctrl_alt_c_headers_and_mods() {
+        let clip = "\
+Item Class: Rings
+Rarity: Rare
+Spirit Grasp
+Ruby Ring
+--------
+Requires: Level 61
+--------
+Item Level: 81
+--------
+{ Implicit Modifier — Elemental, Fire, Resistance }
++24(20-30)% to Fire Resistance
+--------
+{ Prefix Modifier \"Dooming\" (Tier: 1) — Caster, Curse }
+12(10-12)% increased Curse Magnitudes
+{ Prefix Modifier \"Calculating\" (Tier: 1) — Mana, Caster }
+26(23-26)% increased Mana Cost Efficiency of Spells
+{ Prefix Modifier \"Vile\" (Tier: 1) — Damage, Chaos }
+40(35-40)% increased Chaos Damage
+{ Suffix Modifier \"of Receiving\" (Tier: 1) }
+Remnants can be collected from 15(12-19)% further away
+";
+        let parsed = parse_clipboard_item(clip).unwrap();
+        assert_eq!(parsed.item_class, "Rings");
+        assert_eq!(parsed.rarity, Some(Rarity::Rare));
+        assert_eq!(parsed.name.as_deref(), Some("Spirit Grasp"));
+        assert_eq!(parsed.base_type, "Ruby Ring");
+        assert_eq!(parsed.item_level, Some(81));
+        assert_eq!(parsed.mods.len(), 5);
+        assert_eq!(parsed.mods[0].kind, ModLineKind::Implicit);
+        assert_eq!(parsed.mods[0].header_slot, None);
+        assert_eq!(parsed.mods[0].header_name, None);
+        assert_eq!(parsed.mods[1].header_slot, Some(AffixSlot::Prefix));
+        assert_eq!(parsed.mods[1].header_name.as_deref(), Some("Dooming"));
+        assert_eq!(parsed.mods[2].header_slot, Some(AffixSlot::Prefix));
+        assert_eq!(parsed.mods[2].header_name.as_deref(), Some("Calculating"));
+        assert_eq!(parsed.mods[3].header_slot, Some(AffixSlot::Prefix));
+        assert_eq!(parsed.mods[3].header_name.as_deref(), Some("Vile"));
+        assert_eq!(parsed.mods[4].header_slot, Some(AffixSlot::Suffix));
+        assert_eq!(parsed.mods[4].header_name.as_deref(), Some("of Receiving"));
     }
 
     #[test]

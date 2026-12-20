@@ -162,6 +162,7 @@ pub fn classify_action_id(action_id: &str) -> NeuralActionFamily {
     }
 
     if action_id == "fracturing_orb"
+        || action_id == "reforge_forgemark"
         || crate::wand_craft::CraftCurrency::parse_forgemark_action_id(action_id).is_some()
     {
         return NeuralActionFamily::Fracture;

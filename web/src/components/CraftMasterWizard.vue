@@ -36,6 +36,7 @@ import type {
   CopilotStepResponse,
   CraftHistoryProgressPayload,
   CraftHistoryStatus,
+  CraftSafetyMode,
   CurrentAffixInput,
   CurrentItemInput,
   CustomEntryOfferInput,
@@ -87,6 +88,7 @@ const emit = defineEmits<{
   (e: 'clipboard-updated', parsed: ClipboardMatchResponse): void;
   (e: 'progress-changed', progress: CraftHistoryProgressPayload, status: CraftHistoryStatus): void;
   (e: 'new-session'): void;
+  (e: 'resolve-requested', mode?: CraftSafetyMode, currentItem?: CurrentItemInput | null): void;
 }>();
 
 type HistoryEntry = WizardUndoEntry;
@@ -216,6 +218,18 @@ const masterStrategy = computed<StrategyReport | null>(
     sessionSolveResponse.value.report.strategies.find((s) => s.kind === 'Cheapest') ??
     sessionSolveResponse.value.report.strategies[0] ??
     null,
+);
+
+const deterministicStatus = computed(
+  () => sessionSolveResponse.value.report.deterministic_status ?? null,
+);
+
+const deterministicHints = computed(
+  () => sessionSolveResponse.value.report.deterministic_hints ?? [],
+);
+
+const truncatedMechanics = computed(
+  () => sessionSolveResponse.value.report.truncated_mechanics ?? [],
 );
 
 const primaryStep1 = computed<PlanStep | null>(() => {
@@ -1082,7 +1096,7 @@ function restoreFromProgress(prog: CraftHistoryProgressPayload): void {
   }
 
   // If F5 happened mid-`fetchStep` (or cached stepResp didn't match restored liveItem), re-fetch immediately.
-  if (phase.value === 'crafting' && liveItem.value && !isStepRespFresh.value) {
+  if (phase.value === 'crafting' && liveItem.value && masterStrategy.value && !isStepRespFresh.value) {
     void fetchStep();
   }
 }
@@ -1099,7 +1113,7 @@ function setLiveItemAndBump(next: CurrentItemInput | null): void {
 }
 
 async function fetchStep(desecChoices: DesecrationOfferInput[] = []): Promise<void> {
-  if (props.solving || !liveItem.value) return;
+  if (props.solving || !liveItem.value || !masterStrategy.value) return;
   if (
     computeCatalogSig(props.catalog) !== sessionCatalogSig ||
     computeWeightsSig(props.catalog) !== sessionWeightsSig
@@ -1220,7 +1234,7 @@ function initSession(emitChange = false): void {
       phase.value = 'crafting';
       setLiveItemAndBump(sessionSolveRequest.value.current_item);
       if (emitChange) emitProgressChanged(false);
-      void fetchStep();
+      if (masterStrategy.value) void fetchStep();
       return;
     }
 
@@ -1238,10 +1252,22 @@ function initSession(emitChange = false): void {
     phase.value = 'crafting';
     setLiveItemAndBump(makeFreshWhiteBase());
     if (emitChange) emitProgressChanged(false);
-    void fetchStep();
+    if (masterStrategy.value) void fetchStep();
   } finally {
     if (!emitChange) releaseRestoreGuardOnNextTick();
   }
+}
+
+function requestResolve(nextMode?: CraftSafetyMode): void {
+  const item = phase.value === 'crafting' ? liveItem.value : null;
+  const isFreshScratchWhite =
+    item !== null &&
+    !sessionSolveRequest.value.current_item &&
+    history.value.length === 0 &&
+    item.rarity === 'Normal' &&
+    item.affixes.length === 0;
+  const current = item && !isFreshScratchWhite ? cloneItem(item) : null;
+  emit('resolve-requested', nextMode, current);
 }
 
 function startNewCraftSession(): void {
@@ -1849,8 +1875,45 @@ defineExpose({
 
 <template>
   <div class="wizard-shell">
+    <!-- Deterministic / Safe Mode Banner & Hints -->
+    <div
+      v-if="deterministicStatus"
+      class="alert"
+      :class="masterStrategy ? 'alert-ok' : 'alert-warn'"
+      style="font-size: 0.84rem"
+    >
+      {{ deterministicStatus }}
+    </div>
+    <div v-if="truncatedMechanics.length" class="row-wrap" style="gap: 6px">
+      <span
+        v-for="(mech, mi) in truncatedMechanics"
+        :key="`wtm-${mi}`"
+        class="badge badge-warn"
+        title="Механика была частично усечена из-за лимита состояний, исходов, памяти или времени поиска."
+      >
+        Усечено: {{ mech }}
+      </span>
+    </div>
+    <div v-if="deterministicHints.length" class="wiz-det-hints">
+      <div class="wiz-det-hints-title">Подсказки: ослабление тира под гарантированную Эссенцию / Сплав</div>
+      <div class="wiz-det-hints-grid">
+        <div
+          v-for="(hint, hi) in deterministicHints"
+          :key="`wdh-${hi}`"
+          class="wiz-det-hint-card"
+        >
+          <div class="row-between" style="gap: 6px; margin-bottom: 3px">
+            <strong>{{ hint.essence_name }}</strong>
+            <span class="badge badge-ok mono">T{{ hint.required_tier }} → T{{ hint.essence_tier }}</span>
+          </div>
+          <div style="font-size: 0.76rem; color: #a9c6ff">{{ hint.target_label }}</div>
+          <div class="muted" style="font-size: 0.74rem">{{ hint.message }}</div>
+        </div>
+      </div>
+    </div>
+
     <!-- 1-Line Orientation Banner -->
-    <div class="wizard-guide-banner">
+    <div v-if="masterStrategy" class="wizard-guide-banner">
       <strong>Как крафтить:</strong>
       выполните шаг ниже в игре → нажмите на выпавший результат (или скопируйте предмет в игре через
       <kbd>Ctrl+C</kbd> — мастер сам обновит следующий шаг)
@@ -1949,7 +2012,14 @@ defineExpose({
     <div v-if="errorMsg" class="alert alert-error row-between" style="flex-wrap: wrap; gap: 8px">
       <span>{{ errorMsg }}</span>
       <button
-        v-if="phase === 'crafting' && liveItem && !isBusy"
+        v-if="!masterStrategy && !isBusy"
+        class="btn btn-sm"
+        @click="requestResolve()"
+      >
+        Пересчитать крафт
+      </button>
+      <button
+        v-else-if="phase === 'crafting' && liveItem && !isBusy"
         class="btn btn-sm"
         @click="fetchStep()"
       >
@@ -2575,6 +2645,33 @@ defineExpose({
             </div>
           </template>
 
+          <div v-else-if="!masterStrategy" class="muted" style="padding: 10px 0">
+            Для выбранного режима планирования маршрут не найден — шаг мастера недоступен без стратегии.
+            <div class="row-wrap" style="margin-top: 8px; gap: 8px">
+              <button
+                v-if="!isBusy"
+                class="btn btn-sm btn-primary"
+                @click="requestResolve()"
+              >
+                Пересчитать крафт
+              </button>
+              <button
+                v-if="!isBusy && sessionSolveRequest.safety_mode === 'deterministic'"
+                class="btn btn-sm"
+                @click="requestResolve('safe')"
+              >
+                Попробовать «Безопасный»
+              </button>
+              <button
+                v-if="!isBusy && sessionSolveRequest.safety_mode !== 'economic'"
+                class="btn btn-sm btn-ghost"
+                @click="requestResolve('economic')"
+              >
+                Попробовать «Экономичный»
+              </button>
+            </div>
+          </div>
+
           <div v-else class="muted" style="padding: 10px 0">
             Рекомендация не загружена. Исправьте предмет ниже или нажмите «Повторить расчёт шага».
             <div class="row-wrap" style="margin-top: 8px; gap: 8px">
@@ -3159,5 +3256,32 @@ defineExpose({
   text-transform: uppercase;
   letter-spacing: 0.04em;
   display: block;
+}
+
+.wiz-det-hints {
+  border: 1px solid #4c3b26;
+  background: rgba(20, 16, 12, 0.78);
+  padding: 9px 11px;
+}
+
+.wiz-det-hints-title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-gold);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 6px;
+}
+
+.wiz-det-hints-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+
+.wiz-det-hint-card {
+  border: 1px solid #3f3120;
+  background: var(--bg-input);
+  padding: 7px 9px;
 }
 </style>

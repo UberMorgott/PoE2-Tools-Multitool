@@ -3,6 +3,7 @@ export type AffixSlot = 'Prefix' | 'Suffix';
 export type Provenance = 'Normal' | 'Essence' | 'Fractured' | 'Desecrated';
 export type Rarity = 'Normal' | 'Magic' | 'Rare' | 'Unique';
 export type RuleProfile = 'Patch05' | 'Patch10';
+export type CraftSafetyMode = 'economic' | 'safe' | 'deterministic';
 export type StrategyKind = 'Cheapest' | 'Balanced' | 'Fastest' | 'RiskAverse' | 'BudgetSafe';
 export type TradeStatusOption = 'available' | 'securable' | 'online' | 'any';
 
@@ -480,6 +481,8 @@ export interface SolveRequest {
   auto_base?: boolean;
   check_trade_bases?: boolean;
   use_neural_guide?: boolean;
+  safety_mode?: CraftSafetyMode;
+  allow_forgemark_whittling?: boolean;
   mc_rollouts: number;
   max_states: number;
 }
@@ -527,6 +530,21 @@ export interface BranchSummary {
   next_action_ru?: string | null;
 }
 
+export interface StepRiskSummary {
+  progress_prob: number;
+  loss_prob: number;
+  recoverable_miss_prob: number;
+  brick_prob: number;
+}
+
+export interface EssenceRelaxationHint {
+  target_label: string;
+  essence_name: string;
+  essence_tier: number;
+  required_tier: number;
+  message: string;
+}
+
 export interface PlanStep {
   state_id: number;
   action_id: string;
@@ -540,6 +558,7 @@ export interface PlanStep {
   entry_offer_id?: string | null;
   trade_browser_url?: string | null;
   is_recovery?: boolean;
+  risk?: StepRiskSummary | null;
 }
 
 export interface StrategyReport {
@@ -553,6 +572,8 @@ export interface StrategyReport {
   same_as?: string | null;
   certainty_equivalent_cost?: number | null;
   risk_theta?: number | null;
+  max_step_loss_prob?: number | null;
+  total_brick_prob?: number | null;
   breakdown: CurrencyUsage[];
   monte_carlo: MonteCarloReport;
   plan_steps: PlanStep[];
@@ -629,6 +650,9 @@ export interface CraftReport {
   sensitivity: WeightSensitivityReport;
   risk_averse_note_en?: string | null;
   risk_averse_note_ru?: string | null;
+  deterministic_hints?: EssenceRelaxationHint[];
+  deterministic_status?: string | null;
+  truncated_mechanics?: string[];
 }
 
 export type TradeCandidateKind = 'FracturedBase' | 'FinishedItem';
@@ -930,6 +954,8 @@ export interface CraftEditorDraft {
   continue_keep_base?: boolean;
   scratch_keep_base?: boolean;
   use_neural_guide?: boolean;
+  safety_mode?: CraftSafetyMode;
+  allow_forgemark_whittling?: boolean;
   rule_profile: RuleProfile;
   max_states_depth: number;
   results_tab: ResultsSubTab;
@@ -1128,6 +1154,7 @@ export interface SimActionsRequest {
   allow_homogenising?: boolean;
   allow_astrids_creativity?: boolean;
   allow_whittling?: boolean;
+  allow_forgemark_whittling?: boolean;
   allow_fracturing?: boolean;
   allow_desecration?: boolean;
   allow_essences?: boolean;
@@ -1221,6 +1248,7 @@ export interface SimStepRequest {
   allow_homogenising?: boolean;
   allow_astrids_creativity?: boolean;
   allow_whittling?: boolean;
+  allow_forgemark_whittling?: boolean;
   allow_fracturing?: boolean;
   allow_desecration?: boolean;
   allow_essences?: boolean;

@@ -165,6 +165,8 @@ pub struct SimActionsRequest {
     pub allow_astrids_creativity: bool,
     #[serde(default = "default_true")]
     pub allow_whittling: bool,
+    #[serde(default)]
+    pub allow_forgemark_whittling: bool,
     #[serde(default = "default_true")]
     pub allow_fracturing: bool,
     #[serde(default = "default_true")]
@@ -300,6 +302,8 @@ pub struct SimStepRequest {
     pub allow_astrids_creativity: bool,
     #[serde(default = "default_true")]
     pub allow_whittling: bool,
+    #[serde(default)]
+    pub allow_forgemark_whittling: bool,
     #[serde(default = "default_true")]
     pub allow_fracturing: bool,
     #[serde(default = "default_true")]
@@ -748,6 +752,7 @@ const fn special_codes(s: AffixSpecial) -> (u8, u8, u8) {
         AffixSpecial::None => (0, 0, 0),
         AffixSpecial::PendingDesecrate { bone, lich } => (1, bone as u8, lich as u8),
         AffixSpecial::MarkOfAbyssalLord => (2, 0, 0),
+        AffixSpecial::PendingForgemark { kind } => (3, kind, 0),
     }
 }
 
@@ -762,6 +767,7 @@ struct SimFlags {
     allow_homogenising: bool,
     allow_astrids_creativity: bool,
     allow_whittling: bool,
+    allow_forgemark_whittling: bool,
     allow_fracturing: bool,
     allow_desecration: bool,
     allow_essences: bool,
@@ -917,6 +923,8 @@ fn build_sim_context(
         auto_base: false,
         check_trade_bases: false,
         use_neural_guide: false,
+        safety_mode: poe2_solver::CraftSafetyMode::Economic,
+        allow_forgemark_whittling: flags.allow_forgemark_whittling,
         mc_rollouts: 500,
         max_states: 1000,
     };
@@ -976,6 +984,7 @@ fn build_sim_context(
     let mut fractured_cnt = 0usize;
     let mut non_putrefaction_pending_cnt = 0usize;
     let mut putrefaction_pending_cnt = 0usize;
+    let mut pending_forgemark_cnt = 0usize;
     let mut desecrated_cnt = 0usize;
     let mut crafted_cnt = 0usize;
     let mut seen_families: HashSet<u16> = HashSet::with_capacity(current_item.affixes.len());
@@ -1080,6 +1089,26 @@ fn build_sim_context(
                         non_putrefaction_pending_cnt += 1;
                     }
                 }
+                AffixSpecial::PendingForgemark { kind } => {
+                    if kind > 2 {
+                        return Err(AppError::BadRequest(format!(
+                            "Неизвестный тип клейма кузни (PendingForgemark kind={kind}; допустимо 0..=2)."
+                        )));
+                    }
+                    if flags.rule_profile != RuleProfile::Patch10 || !flags.allow_fracturing {
+                        return Err(AppError::BadRequest(
+                            "Нераскрытое клеймо кузни (PendingForgemark) допустимо только в профиле PoE 2 1.0 при разрешённом раскалывании."
+                                .to_owned(),
+                        ));
+                    }
+                    if a.provenance == Provenance::Fractured {
+                        return Err(AppError::BadRequest(
+                            "Нераскрытое клеймо кузни (PendingForgemark) не может быть расколотым."
+                                .to_owned(),
+                        ));
+                    }
+                    pending_forgemark_cnt += 1;
+                }
                 AffixSpecial::None => {}
             }
             a.slot.unwrap_or(AffixSlot::Prefix)
@@ -1120,6 +1149,17 @@ fn build_sim_context(
     if non_putrefaction_pending_cnt > 1 {
         return Err(AppError::BadRequest(format!(
             "Предмет может содержать не более 1 нераскрытого мода Бездны (передано: {non_putrefaction_pending_cnt})."
+        )));
+    }
+    if pending_forgemark_cnt > 1 {
+        return Err(AppError::BadRequest(format!(
+            "Предмет может содержать не более 1 нераскрытого клейма кузни (передано: {pending_forgemark_cnt})."
+        )));
+    }
+    if pending_forgemark_cnt > 0 && current_item.rarity != Rarity::Rare {
+        return Err(AppError::BadRequest(format!(
+            "Нераскрытое клеймо кузни (PendingForgemark) недопустимо для редкости {:?} (требуется Rare).",
+            current_item.rarity
         )));
     }
     if putrefaction_pending_cnt > 0 && (!current_item.corrupted || non_putrefaction_pending_cnt > 0)
@@ -1303,7 +1343,9 @@ impl SimContext {
 
     fn affix_ilvl_req(&self, a: &CurrentAffixInput) -> u8 {
         match a.special {
-            AffixSpecial::PendingDesecrate { .. } | AffixSpecial::MarkOfAbyssalLord => 1,
+            AffixSpecial::PendingDesecrate { .. }
+            | AffixSpecial::MarkOfAbyssalLord
+            | AffixSpecial::PendingForgemark { .. } => 1,
             AffixSpecial::None => self
                 .solver_family(a.mod_group)
                 .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
@@ -1461,7 +1503,9 @@ impl SimContext {
     /// while side-filtered Sinistral/Dextral Whittling ignores sentinels on the opposite side).
     fn whittling_ilvl(&self, a: &CurrentAffixInput) -> u8 {
         match a.special {
-            AffixSpecial::PendingDesecrate { .. } | AffixSpecial::MarkOfAbyssalLord => 1,
+            AffixSpecial::PendingDesecrate { .. }
+            | AffixSpecial::MarkOfAbyssalLord
+            | AffixSpecial::PendingForgemark { .. } => 1,
             AffixSpecial::None => self
                 .solver_family(a.mod_group)
                 .and_then(|f| f.tiers.iter().find(|t| t.tier == a.tier))
@@ -1475,6 +1519,15 @@ impl SimContext {
         side: Option<AffixSlot>,
     ) -> Vec<usize> {
         let rem = self.removable_indices(item, side);
+        let has_pending_fm = rem.iter().any(|&i| {
+            matches!(
+                item.affixes[i].special,
+                AffixSpecial::PendingForgemark { .. }
+            )
+        });
+        if has_pending_fm && !self.flags.allow_forgemark_whittling {
+            return Vec::new();
+        }
         let Some(min_ilvl) = rem
             .iter()
             .map(|&i| self.whittling_ilvl(&item.affixes[i]))
@@ -1488,6 +1541,40 @@ impl SimContext {
         rem.into_iter()
             .filter(|&i| self.whittling_ilvl(&item.affixes[i]) == min_ilvl)
             .collect()
+    }
+
+    fn find_pending_forgemark(&self, item: &CurrentItemInput) -> Option<(usize, AffixSlot, u8)> {
+        item.affixes.iter().enumerate().find_map(|(i, a)| {
+            if let AffixSpecial::PendingForgemark { kind } = a.special {
+                Some((i, self.affix_slot(a), kind))
+            } else {
+                None
+            }
+        })
+    }
+
+    const fn forgemark_reveal_min_ilvl(kind: u8) -> Option<u8> {
+        match kind {
+            0 => Some(0),
+            1 => Some(35),
+            2 => Some(50),
+            _ => None,
+        }
+    }
+
+    fn forgemark_reveal_rolls(
+        &self,
+        item: &CurrentItemInput,
+        target: usize,
+        kind: u8,
+    ) -> Vec<(u16, AffixSlot, u8, u8, f64)> {
+        let Some(min_ilvl) = Self::forgemark_reveal_min_ilvl(kind) else {
+            return Vec::new();
+        };
+        let slot = self.affix_slot(&item.affixes[target]);
+        let mut stripped = item.clone();
+        stripped.affixes.remove(target);
+        self.eligible_standard_rolls(&stripped, Some(slot), min_ilvl, 3)
     }
 
     fn combined_tag_mask(&self, item: &CurrentItemInput) -> u64 {
@@ -1941,10 +2028,19 @@ impl SimContext {
                 _ => {}
             }
         }
-        let key = ItemKey::new(p, s, ItemFlags::with_rarity(item.rarity));
+        let has_fractured = item
+            .affixes
+            .iter()
+            .any(|a| a.provenance == Provenance::Fractured);
+        let key = ItemKey::new(
+            p,
+            s,
+            ItemFlags::with_rarity(item.rarity).with_flag(ItemFlags::HAS_FRACTURED, has_fractured),
+        );
         self.goal.is_satisfied(key, &defs)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_affix_line(&self, a: &CurrentAffixInput) -> SimAffixLine {
         let slot = self.affix_slot(a);
         let ilvl_req = self.affix_ilvl_req(a);
@@ -2006,6 +2102,33 @@ impl SimContext {
                     ilvl_req: 1,
                     provenance: a.provenance,
                     is_crafted: Self::is_affix_crafted(a),
+                    special: a.special,
+                    matches_goal: false,
+                }
+            }
+            AffixSpecial::PendingForgemark { kind } => {
+                let (side_en, side_ru) = if slot == AffixSlot::Prefix {
+                    ("Prefix", "Префикс")
+                } else {
+                    ("Suffix", "Суффикс")
+                };
+                let (kind_en, kind_ru) = match kind {
+                    1 => ("Greater Forgemark", "Великое клеймо кузни"),
+                    2 => ("Perfect Forgemark", "Совершенное клеймо кузни"),
+                    _ => ("Forgemark", "Клеймо кузни"),
+                };
+                SimAffixLine {
+                    mod_group: a.mod_group,
+                    slot,
+                    tier: 0,
+                    label_en: format!("Unrevealed {kind_en} ({side_en})"),
+                    label_ru: format!("Нераскрытое {kind_ru} ({side_ru})"),
+                    rolled_value: None,
+                    roll_min: None,
+                    roll_max: None,
+                    ilvl_req: 1,
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
                     special: a.special,
                     matches_goal: false,
                 }
@@ -2130,6 +2253,7 @@ enum ParsedSimAction {
         en: String,
         ru: String,
     },
+    ReforgeForgemark,
     Divine {
         cost_ex: f64,
     },
@@ -2566,6 +2690,11 @@ fn build_all_sim_actions(
         },
     ));
     if ctx.flags.rule_profile == RuleProfile::Patch10 && ctx.flags.allow_fracturing {
+        list.push((
+            "reforge_forgemark".to_owned(),
+            CAT_SPECIAL,
+            ParsedSimAction::ReforgeForgemark,
+        ));
         for currency in CraftCurrency::FORGEMARKS {
             let cost_ex = p.forgemark_price(currency);
             if !cost_ex.is_finite() || cost_ex <= 0.0 {
@@ -3117,6 +3246,11 @@ fn action_display_meta(
             "Раскалывающая сфера".to_owned(),
             *cost_ex,
         ),
+        ParsedSimAction::ReforgeForgemark => (
+            "Reforge at Varric's Bench".to_owned(),
+            "Перековать на станке Варрика".to_owned(),
+            0.0,
+        ),
         ParsedSimAction::Divine { cost_ex } => (
             "Divine Orb".to_owned(),
             "Божественная сфера".to_owned(),
@@ -3253,6 +3387,23 @@ fn evaluate_action_legality(
     }
     if item.rarity == Rarity::Unique {
         return Err("Уникальные предметы нельзя крафтить сферами.".to_owned());
+    }
+    if let Some((_, fm_slot, _)) = ctx.find_pending_forgemark(item) {
+        let allow_on_pending_fm = match action {
+            ParsedSimAction::ReforgeForgemark => true,
+            ParsedSimAction::Chaos { mode, .. } if ctx.flags.allow_forgemark_whittling => {
+                match mode {
+                    ChaosMode::Whittling => true,
+                    ChaosMode::WhittlingSinistral => fm_slot == AffixSlot::Prefix,
+                    ChaosMode::WhittlingDextral => fm_slot == AffixSlot::Suffix,
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !allow_on_pending_fm {
+            return Err("Сначала перекуйте клеймо кузни на станке Варрика.".to_owned());
+        }
     }
 
     let (p_cnt, s_cnt) = ctx.slot_counts(item);
@@ -3444,6 +3595,8 @@ fn evaluate_action_legality(
                     ctx.ilvl
                 ));
             }
+            let fm_whittling_active =
+                ctx.flags.allow_forgemark_whittling && ctx.find_pending_forgemark(item).is_some();
             match mode {
                 ChaosMode::Plain => {
                     if rem_all.is_empty() {
@@ -3451,7 +3604,7 @@ fn evaluate_action_legality(
                     }
                 }
                 ChaosMode::Whittling => {
-                    if !ctx.flags.allow_whittling {
+                    if !ctx.flags.allow_whittling && !fm_whittling_active {
                         return Err("Обтачивание (Whittling) отключено в настройках.".to_owned());
                     }
                     if ctx.whittling_indices_on_side(item, None).is_empty() {
@@ -3462,7 +3615,7 @@ fn evaluate_action_legality(
                     }
                 }
                 ChaosMode::WhittlingSinistral => {
-                    if !ctx.flags.allow_whittling {
+                    if !ctx.flags.allow_whittling && !fm_whittling_active {
                         return Err("Обтачивание (Whittling) отключено в настройках.".to_owned());
                     }
                     if ctx
@@ -3475,7 +3628,7 @@ fn evaluate_action_legality(
                     }
                 }
                 ChaosMode::WhittlingDextral => {
-                    if !ctx.flags.allow_whittling {
+                    if !ctx.flags.allow_whittling && !fm_whittling_active {
                         return Err("Обтачивание (Whittling) отключено в настройках.".to_owned());
                     }
                     if ctx
@@ -3561,6 +3714,27 @@ fn evaluate_action_legality(
                     None => "Для улучшения нужен ilvl ≤ 35 и доступный следующий тир.".to_owned(),
                     Some(min) if ctx.ilvl < min => format!("Требуется ilvl ≥ {min}."),
                     _ => "Нет доступных модов для перековки.".to_owned(),
+                });
+            }
+            Ok(())
+        }
+        ParsedSimAction::ReforgeForgemark => {
+            if ctx.flags.rule_profile != RuleProfile::Patch10 || !ctx.flags.allow_fracturing {
+                return Err(
+                    "Перековка клейма кузни доступна только в профиле PoE 2 1.0 при разрешённом раскалывании."
+                        .to_owned(),
+                );
+            }
+            if item.rarity != Rarity::Rare {
+                return Err("Требуется редкий (жёлтый) предмет.".to_owned());
+            }
+            let Some((target, _, kind)) = ctx.find_pending_forgemark(item) else {
+                return Err("На предмете нет нераскрытого клейма кузни.".to_owned());
+            };
+            if ctx.forgemark_reveal_rolls(item, target, kind).is_empty() {
+                return Err(match SimContext::forgemark_reveal_min_ilvl(kind) {
+                    Some(min) if ctx.ilvl < min => format!("Требуется ilvl ≥ {min}."),
+                    _ => "Нет доступных модов для перековки на станке Варрика.".to_owned(),
                 });
             }
             Ok(())
@@ -4142,6 +4316,7 @@ pub fn list_simulator_actions(
             allow_homogenising: req.allow_homogenising,
             allow_astrids_creativity: req.allow_astrids_creativity,
             allow_whittling: req.allow_whittling,
+            allow_forgemark_whittling: req.allow_forgemark_whittling,
             allow_fracturing: req.allow_fracturing,
             allow_desecration: req.allow_desecration,
             allow_essences: req.allow_essences,
@@ -4479,6 +4654,7 @@ fn is_lockable_inner_action(action: &ParsedSimAction) -> bool {
         ParsedSimAction::NewWhiteBase
             | ParsedSimAction::BlessedReset { .. }
             | ParsedSimAction::Forgemark { .. }
+            | ParsedSimAction::ReforgeForgemark
             | ParsedSimAction::RevealWell { .. }
             | ParsedSimAction::HinekoraLockPreview { .. }
     )
@@ -4595,6 +4771,7 @@ pub fn execute_simulator_step(
             allow_homogenising: req.allow_homogenising,
             allow_astrids_creativity: req.allow_astrids_creativity,
             allow_whittling: req.allow_whittling,
+            allow_forgemark_whittling: req.allow_forgemark_whittling,
             allow_fracturing: req.allow_fracturing,
             allow_desecration: req.allow_desecration,
             allow_essences: req.allow_essences,
@@ -5120,9 +5297,60 @@ fn apply_direct_sim_action(
             ru,
             ..
         } => {
-            let rolls = ctx.forgemark_rolls(next_item, target, currency);
+            let fm_kind = match currency {
+                CraftCurrency::Forgemark => Some(0u8),
+                CraftCurrency::GreaterForgemark => Some(1u8),
+                CraftCurrency::PerfectForgemark => Some(2u8),
+                _ => None,
+            };
+            if let Some(kind) = fm_kind {
+                let slot = ctx.affix_slot(&next_item.affixes[target]);
+                let affix = &mut next_item.affixes[target];
+                *affix = CurrentAffixInput {
+                    mod_group: u16::MAX - 2,
+                    tier: 0,
+                    rolled_value: None,
+                    roll_class: 0,
+                    slot: Some(slot),
+                    provenance: Provenance::Normal,
+                    is_crafted: false,
+                    special: AffixSpecial::PendingForgemark { kind },
+                };
+                log_line_ru = format!("{ru} → наложено нераскрытое клеймо (станок Варрика)");
+                log_line_en = format!("{en} → applied unrevealed Forgemark (Varric's Bench)");
+            } else {
+                let rolls = ctx.forgemark_rolls(next_item, target, currency);
+                let pick = weighted_pick_index(&rolls, |r| r.4, rng).ok_or_else(|| {
+                    AppError::BadRequest("Нет доступных модов для улучшения.".to_owned())
+                })?;
+                let (mod_group, slot, tier, _, _) = rolls[pick];
+                let rolled_value = ctx.sample_tier_roll(mod_group, tier, None, rng);
+                let affix = &mut next_item.affixes[target];
+                *affix = CurrentAffixInput {
+                    mod_group,
+                    tier,
+                    rolled_value,
+                    roll_class: ctx.compute_roll_class(mod_group, rolled_value),
+                    slot: Some(slot),
+                    provenance: Provenance::Fractured,
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                };
+                log_line_ru = format!("{ru} → расколот {}", format_affix_short_ru(ctx, affix));
+                log_line_en = format!("{en} → fractured {}", format_affix_short_en(ctx, affix));
+            }
+        }
+        ParsedSimAction::ReforgeForgemark => {
+            let Some((target, _, kind)) = ctx.find_pending_forgemark(next_item) else {
+                return Err(AppError::BadRequest(
+                    "На предмете нет нераскрытого клейма кузни.".to_owned(),
+                ));
+            };
+            let rolls = ctx.forgemark_reveal_rolls(next_item, target, kind);
             let pick = weighted_pick_index(&rolls, |r| r.4, rng).ok_or_else(|| {
-                AppError::BadRequest("Нет доступных модов для перековки.".to_owned())
+                AppError::BadRequest(
+                    "Нет доступных модов для перековки на станке Варрика.".to_owned(),
+                )
             })?;
             let (mod_group, slot, tier, _, _) = rolls[pick];
             let rolled_value = ctx.sample_tier_roll(mod_group, tier, None, rng);
@@ -5137,8 +5365,14 @@ fn apply_direct_sim_action(
                 is_crafted: false,
                 special: AffixSpecial::None,
             };
-            log_line_ru = format!("{ru} → расколот {}", format_affix_short_ru(ctx, affix));
-            log_line_en = format!("{en} → fractured {}", format_affix_short_en(ctx, affix));
+            log_line_ru = format!(
+                "Станок Варрика → расколот {}",
+                format_affix_short_ru(ctx, affix)
+            );
+            log_line_en = format!(
+                "Varric's Bench → fractured {}",
+                format_affix_short_en(ctx, affix)
+            );
         }
         ParsedSimAction::Fracturing { .. } => {
             let frac_indices: Vec<usize> = next_item
@@ -5721,6 +5955,15 @@ fn sync_concrete_affixes(
 ) -> Vec<ConcreteAffix> {
     let reroll_values = matches!(action_id, "divine" | "lock_reject_divine");
     let forgemark = CraftCurrency::parse_forgemark_action_id(action_id);
+    let is_reforge_forgemark = action_id == "reforge_forgemark";
+    let reforge_min_ilvl = if is_reforge_forgemark {
+        prev.iter().find_map(|ca| match ca.special {
+            AffixSpecial::PendingForgemark { kind } => SimContext::forgemark_reveal_min_ilvl(kind),
+            _ => None,
+        })
+    } else {
+        None
+    };
     let mut prev_pool: Vec<Option<ConcreteAffix>> = prev.iter().cloned().map(Some).collect();
     let mut out = Vec::with_capacity(6);
     let mut used_groups: HashSet<u16> = HashSet::new();
@@ -5779,6 +6022,7 @@ fn sync_concrete_affixes(
         }
         // Forgemarks roll a new value even when the replacement is in the same family.
         if forgemark.is_none()
+            && !is_reforge_forgemark
             && def.provenance == Provenance::Fractured
             && let Some(slot_opt) = prev_pool.iter_mut().find(|o| {
                 o.as_ref().is_some_and(|ca| {
@@ -5817,6 +6061,7 @@ fn sync_concrete_affixes(
         let is_desec = def.provenance == Provenance::Desecrated;
         let min_ilvl = forgemark
             .and_then(|(currency, _)| currency.forgemark_min_ilvl())
+            .or(reforge_min_ilvl)
             .unwrap_or(0);
         let real_tier = resolve_real_tier_for_sim(
             ctx,
@@ -7957,6 +8202,15 @@ fn concretize_goal_item(
                 ctx.forgemark_rolls(&base_item, target, currency),
                 Provenance::Fractured,
             )
+        } else if aid == "reforge_forgemark" {
+            let Some((target, _, kind)) = ctx.find_pending_forgemark(&base_item) else {
+                return (prev_rarity, out);
+            };
+            out.remove(target);
+            (
+                ctx.forgemark_reveal_rolls(&base_item, target, kind),
+                Provenance::Fractured,
+            )
         } else {
             (
                 ctx.eligible_standard_rolls_opts(
@@ -9130,6 +9384,7 @@ fn run_strategy_simulation_with_policy(
             allow_homogenising: solve_req.allow_homogenising,
             allow_astrids_creativity: solve_req.allow_astrids_creativity,
             allow_whittling: solve_req.allow_whittling,
+            allow_forgemark_whittling: solve_req.allow_forgemark_whittling,
             allow_fracturing: solve_req.allow_fracturing,
             allow_desecration: solve_req.allow_desecration,
             allow_essences: solve_req.allow_essences && req.allow_essences,
@@ -9422,6 +9677,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -9476,6 +9732,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: true,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -9536,6 +9793,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -9631,6 +9889,7 @@ mod tests {
             allow_homogenising: false,
             allow_astrids_creativity: false,
             allow_whittling: true,
+            allow_forgemark_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             allow_essences: true,
@@ -9896,6 +10155,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -9934,6 +10194,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -9986,6 +10247,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -10081,6 +10343,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -10119,6 +10382,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -10900,6 +11164,7 @@ mod tests {
                         allow_homogenising: false,
                         allow_astrids_creativity: false,
                         allow_whittling: true,
+                        allow_forgemark_whittling: false,
                         allow_fracturing: true,
                         allow_desecration: true,
                         allow_essences: true,
@@ -10983,6 +11248,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -11072,6 +11338,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -11129,6 +11396,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -11511,6 +11779,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -11563,6 +11832,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -11619,6 +11889,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -11655,6 +11926,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -11912,6 +12184,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -12009,7 +12282,11 @@ mod tests {
         let step = |req: &SimStepRequest, prices: &MarketPrices| {
             execute_simulator_step(req, &catalog, &[], prices, path, &store)
         };
-        assert!(step(&req, &prices).is_err(), "missing material quote");
+        let fallback_upgraded = step(&req, &prices).unwrap();
+        assert!(
+            fallback_upgraded.cost_ex > 0.0,
+            "unquoted Forgemark must remain active via conservative positive fallback price"
+        );
         for currency in CraftCurrency::FORGEMARKS {
             let slug = craft_currency_slug_for_class(currency, "Wand");
             let mut quote = prices.items["divine"].clone();
@@ -12100,16 +12377,30 @@ mod tests {
             rolled_value: Some(105),
             ..req.current_item.affixes[0].clone()
         });
-        for prefix in ["", "greater_", "perfect_"] {
+        for (kind, prefix) in [(0u8, ""), (1u8, "greater_"), (2u8, "perfect_")] {
             req.action_id = format!("{prefix}forgemark_{group}");
-            let result = step(&req, &prices).unwrap();
-            assert_eq!(result.next_item.affixes.len(), 2);
-            let replacement = &result.next_item.affixes[0];
+            let applied = step(&req, &prices).unwrap();
+            assert_eq!(applied.next_item.affixes.len(), 2);
+            let pending = &applied.next_item.affixes[0];
+            assert_eq!(pending.slot, Some(AffixSlot::Suffix));
+            assert_eq!(pending.provenance, Provenance::Normal);
+            assert_eq!(pending.special, AffixSpecial::PendingForgemark { kind });
+            assert_eq!(applied.next_item.affixes[1].rolled_value, Some(105));
+
+            let mut reforge = req.clone();
+            reforge.current_item = applied.next_item;
+            reforge.action_id = "reforge_forgemark".to_owned();
+            let reforged = step(&reforge, &prices).unwrap();
+            assert_eq!(reforged.cost_ex, 0.0);
+            assert_eq!(reforged.next_item.affixes.len(), 2);
+            let replacement = &reforged.next_item.affixes[0];
             assert_eq!(replacement.slot, Some(AffixSlot::Suffix));
             assert_eq!(replacement.provenance, Provenance::Fractured);
-            assert_eq!(result.next_item.affixes[1].rolled_value, Some(105));
+            assert_eq!(replacement.special, AffixSpecial::None);
+            assert_eq!(reforged.next_item.affixes[1].rolled_value, Some(105));
+
             let mut retry = req.clone();
-            retry.current_item = result.next_item;
+            retry.current_item = reforged.next_item;
             retry.action_id = format!("forgemark_{other}");
             assert!(step(&retry, &prices).is_err());
         }
@@ -12171,6 +12462,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: true,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -12211,6 +12503,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: true,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -12436,6 +12729,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -12521,6 +12815,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: true,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -12622,6 +12917,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -12779,6 +13075,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -13040,6 +13337,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -13490,6 +13788,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -13539,6 +13838,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -13595,6 +13895,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -13646,6 +13947,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -13701,6 +14003,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -13762,6 +14065,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -13818,6 +14122,7 @@ mod tests {
                 allow_homogenising: true,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -13859,6 +14164,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -13903,6 +14209,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -13964,6 +14271,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -14005,6 +14313,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -14046,6 +14355,7 @@ mod tests {
                     allow_homogenising: false,
                     allow_astrids_creativity: false,
                     allow_whittling: true,
+                    allow_forgemark_whittling: false,
                     allow_fracturing: true,
                     allow_desecration: true,
                     allow_essences: true,
@@ -14447,6 +14757,7 @@ mod tests {
                 allow_homogenising: true,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -14748,6 +15059,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: false,
+                allow_forgemark_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: false,
                 allow_essences: true,
@@ -15026,6 +15338,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: false,
+                allow_forgemark_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: true,
                 allow_essences: true,
@@ -15333,6 +15646,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: false,
+                allow_forgemark_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: true,
                 allow_essences: true,
@@ -15749,6 +16063,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: false,
+                allow_forgemark_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: true,
                 allow_essences: true,
@@ -16001,6 +16316,7 @@ mod tests {
             allow_homogenising: false,
             allow_astrids_creativity: false,
             allow_whittling: true,
+            allow_forgemark_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             allow_essences: true,
@@ -16260,6 +16576,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -16428,6 +16745,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -16930,6 +17248,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: false,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -17308,6 +17627,7 @@ mod tests {
                         allow_homogenising: false,
                         allow_astrids_creativity: false,
                         allow_whittling: false,
+                        allow_forgemark_whittling: false,
                         allow_fracturing: false,
                         allow_desecration: false,
                         allow_essences: true,
@@ -17745,6 +18065,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: false,
+                allow_forgemark_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: false,
                 allow_essences: true,
@@ -17988,6 +18309,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -18371,6 +18693,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: false,
+                allow_forgemark_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: true,
                 allow_essences: true,
@@ -18591,6 +18914,7 @@ mod tests {
             allow_homogenising: false,
             allow_astrids_creativity: false,
             allow_whittling: true,
+            allow_forgemark_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             allow_essences: true,
@@ -18648,6 +18972,7 @@ mod tests {
             allow_homogenising: false,
             allow_astrids_creativity: false,
             allow_whittling: true,
+            allow_forgemark_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             allow_essences: true,
@@ -18810,6 +19135,7 @@ mod tests {
             allow_homogenising: false,
             allow_astrids_creativity: false,
             allow_whittling: true,
+            allow_forgemark_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             allow_essences: true,
@@ -19075,6 +19401,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: false,
                 allow_whittling: false,
+                allow_forgemark_whittling: false,
                 allow_fracturing: false,
                 allow_desecration: false,
                 allow_essences: true,
@@ -19463,6 +19790,7 @@ mod tests {
             allow_homogenising: false,
             allow_astrids_creativity: false,
             allow_whittling: true,
+            allow_forgemark_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             allow_essences: true,
@@ -19620,6 +19948,7 @@ mod tests {
             allow_homogenising: false,
             allow_astrids_creativity: false,
             allow_whittling: true,
+            allow_forgemark_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             allow_essences: true,
@@ -19645,6 +19974,7 @@ mod tests {
             allow_homogenising: false,
             allow_astrids_creativity: false,
             allow_whittling: true,
+            allow_forgemark_whittling: false,
             allow_fracturing: true,
             allow_desecration: true,
             allow_essences: true,
@@ -19900,6 +20230,7 @@ mod tests {
                 allow_homogenising: false,
                 allow_astrids_creativity: true,
                 allow_whittling: true,
+                allow_forgemark_whittling: false,
                 allow_fracturing: true,
                 allow_desecration: true,
                 allow_essences: true,
@@ -20035,5 +20366,418 @@ mod tests {
         assert!(transmute.effect_en.is_none());
         assert!(transmute.detail_ru.is_none());
         assert!(transmute.detail_en.is_none());
+    }
+
+    #[test]
+    fn simulator_two_phase_forgemark_reforge_and_whittling_parity() {
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let mut prices = poe2_market::default_fallback_prices("Standard");
+        let path = Path::new(".");
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, path);
+        for currency in CraftCurrency::FORGEMARKS {
+            let slug = craft_currency_slug_for_class(currency, "Wand");
+            let mut quote = prices.items["divine"].clone();
+            quote.id = slug.to_owned();
+            quote.name = slug.to_owned();
+            quote.exalted_value = 3.0;
+            prices.items.insert(quote.id.clone(), quote);
+        }
+        let cast_group = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap()
+            .mod_group;
+        let spell_group = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap()
+            .mod_group;
+        let store = Mutex::new(SimulatorOfferStore::default());
+
+        let base_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(dto.bases[0].base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: cast_group,
+                    tier: 2,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(22),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Suffix),
+                },
+                CurrentAffixInput {
+                    mod_group: spell_group,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(105),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+
+        // 1. Apply Forgemark -> unfractured PendingForgemark { kind: 2 } (ilvl = 1).
+        let apply_req: SimStepRequest = serde_json::from_value(serde_json::json!({
+            "item_class": "Wand",
+            "current_item": base_item,
+            "rule_profile": "Patch10",
+            "action_id": format!("perfect_forgemark_{cast_group}"),
+            "seed": 77
+        }))
+        .unwrap();
+        let applied =
+            execute_simulator_step(&apply_req, &catalog, &[], &prices, path, &store).unwrap();
+        assert_eq!(applied.next_item.affixes.len(), 2);
+        assert_eq!(
+            applied.next_item.affixes[0].special,
+            AffixSpecial::PendingForgemark { kind: 2 }
+        );
+        assert_eq!(applied.next_item.affixes[0].provenance, Provenance::Normal);
+        let pending_line = applied
+            .affix_lines
+            .iter()
+            .find(|l| l.special == AffixSpecial::PendingForgemark { kind: 2 })
+            .unwrap();
+        assert_eq!(pending_line.ilvl_req, 1);
+
+        // 2. Varric's Bench (`reforge_forgemark`) rolls a replacement mod with min_ilvl >= 50 and marks it Fractured.
+        let reforge_req: SimStepRequest = serde_json::from_value(serde_json::json!({
+            "item_class": "Wand",
+            "current_item": applied.next_item,
+            "rule_profile": "Patch10",
+            "action_id": "reforge_forgemark",
+            "seed": 78
+        }))
+        .unwrap();
+        let reforged =
+            execute_simulator_step(&reforge_req, &catalog, &[], &prices, path, &store).unwrap();
+        assert_eq!(reforged.cost_ex, 0.0);
+        assert_eq!(reforged.next_item.affixes[0].special, AffixSpecial::None);
+        assert_eq!(
+            reforged.next_item.affixes[0].provenance,
+            Provenance::Fractured
+        );
+        assert_eq!(reforged.next_item.affixes[0].slot, Some(AffixSlot::Suffix));
+        let frac_line = reforged
+            .affix_lines
+            .iter()
+            .find(|l| l.provenance == Provenance::Fractured)
+            .unwrap();
+        assert!(
+            frac_line.ilvl_req >= 50
+                || dto
+                    .families
+                    .iter()
+                    .find(|f| f.mod_group == reforged.next_item.affixes[0].mod_group)
+                    .is_some_and(|f| f.tiers.iter().all(|t| t.ilvl_req < 50)),
+            "Perfect Forgemark reveal must respect min_ilvl = 50, got {frac_line:?}"
+        );
+
+        // 3. Whittling + Chaos on PendingForgemark: blocked when allow_forgemark_whittling = false,
+        //    succeeds when allow_forgemark_whittling = true (removes ONLY PendingForgemark without fracturing).
+        let whit_off_req: SimStepRequest = serde_json::from_value(serde_json::json!({
+            "item_class": "Wand",
+            "current_item": applied.next_item,
+            "rule_profile": "Patch10",
+            "allow_whittling": true,
+            "allow_forgemark_whittling": false,
+            "action_id": "whittling_chaos",
+            "seed": 79
+        }))
+        .unwrap();
+        assert!(
+            execute_simulator_step(&whit_off_req, &catalog, &[], &prices, path, &store).is_err(),
+            "whittling_chaos must be forbidden on PendingForgemark when allow_forgemark_whittling=false"
+        );
+
+        let whit_on_req: SimStepRequest = serde_json::from_value(serde_json::json!({
+            "item_class": "Wand",
+            "current_item": applied.next_item,
+            "rule_profile": "Patch10",
+            "allow_whittling": false,
+            "allow_forgemark_whittling": true,
+            "action_id": "whittling_chaos",
+            "seed": 80
+        }))
+        .unwrap();
+        let whittled =
+            execute_simulator_step(&whit_on_req, &catalog, &[], &prices, path, &store).unwrap();
+        assert!(
+            whittled
+                .next_item
+                .affixes
+                .iter()
+                .all(|a| !matches!(a.special, AffixSpecial::PendingForgemark { .. })),
+            "PendingForgemark (ilvl=1) must be removed by Whittling"
+        );
+        assert!(
+            whittled
+                .next_item
+                .affixes
+                .iter()
+                .all(|a| a.provenance != Provenance::Fractured),
+            "Whittling PendingForgemark must NOT fracture the item"
+        );
+        assert!(
+            whittled
+                .next_item
+                .affixes
+                .iter()
+                .any(|a| a.mod_group == spell_group && a.rolled_value == Some(105)),
+            "Whittling PendingForgemark must preserve higher-ilvl Prefix"
+        );
+    }
+
+    #[test]
+    fn concretize_goal_item_reforge_forgemark_removes_mark_and_marks_goal_fractured() {
+        let catalog = poe2_data::build_fallback_wand_catalog();
+        let mut prices = poe2_market::default_fallback_prices("Standard");
+        let path = Path::new(".");
+        let dto = build_item_catalog_dto("Wand", &catalog, &[], &prices, path);
+        for currency in CraftCurrency::FORGEMARKS {
+            let slug = craft_currency_slug_for_class(currency, "Wand");
+            let mut quote = prices.items["divine"].clone();
+            quote.id = slug.to_owned();
+            quote.name = slug.to_owned();
+            quote.exalted_value = 3.0;
+            prices.items.insert(quote.id.clone(), quote);
+        }
+        let cast_group = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap()
+            .mod_group;
+        let spell_group = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap()
+            .mod_group;
+        let base_id = dto.bases[0].base_id;
+
+        let pending_item = CurrentItemInput {
+            rarity: Rarity::Rare,
+            base_id: Some(base_id),
+            ilvl: Some(82),
+            affixes: vec![
+                CurrentAffixInput {
+                    mod_group: u16::MAX - 2,
+                    tier: 0,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: None,
+                    is_crafted: false,
+                    special: AffixSpecial::PendingForgemark { kind: 2 },
+                    slot: Some(AffixSlot::Suffix),
+                },
+                CurrentAffixInput {
+                    mod_group: spell_group,
+                    tier: 1,
+                    roll_class: 0,
+                    provenance: Provenance::Normal,
+                    rolled_value: Some(105),
+                    is_crafted: false,
+                    special: AffixSpecial::None,
+                    slot: Some(AffixSlot::Prefix),
+                },
+            ],
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+
+        let mut solve_req: SolveRequest = serde_json::from_str("{}").unwrap();
+        solve_req.item_class = Some("Wand".to_owned());
+        solve_req.allowed_base_ids = vec![base_id];
+        solve_req.ilvl = 82;
+        solve_req.required = vec![
+            SolveModReqInput {
+                mod_group: spell_group,
+                min_tier: 1,
+                max_tier: 1,
+                min_roll_value: None,
+                allow_essence_equivalents: false,
+            },
+            SolveModReqInput {
+                mod_group: cast_group,
+                min_tier: 1,
+                max_tier: 3,
+                min_roll_value: None,
+                allow_essence_equivalents: false,
+            },
+        ];
+        solve_req.current_item = Some(pending_item.clone());
+        solve_req.keep_base = true;
+        solve_req.rule_profile = RuleProfile::Patch10;
+        solve_req.allow_fracturing = true;
+        solve_req.allow_desecration = false;
+        solve_req.allow_essences = false;
+        solve_req.allow_alloys = false;
+        solve_req.allow_whittling = false;
+        solve_req.allow_forgemark_whittling = false;
+        solve_req.allow_catalysing = false;
+        solve_req.allow_homogenising = false;
+        solve_req.allow_astrids_creativity = false;
+        solve_req.allow_legacy_omens = false;
+        solve_req.allow_hinekora_lock = false;
+        solve_req.allow_putrefaction = false;
+        solve_req.allow_sanctification = false;
+        solve_req.allow_vaal = false;
+        solve_req.max_states = 4096;
+
+        let (pool, cfg) = build_solve_inputs_for_base_at_ilvl(
+            &solve_req,
+            base_id,
+            Some(82),
+            &catalog,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        let built = build_wand_craft_graph(&pool, &cfg).unwrap();
+        let reforge_act = (0..built.graph.actions.len())
+            .find(|&i| {
+                built.action_id(i) == Some("reforge_forgemark")
+                    && built
+                        .graph
+                        .action_outcomes(&built.graph.actions[i])
+                        .iter()
+                        .any(|o| built.graph.is_goal[o.next_state as usize])
+            })
+            .expect("expected reforge_forgemark action transitioning directly to GOAL");
+
+        let dto_family_by_group: HashMap<u16, usize> = dto
+            .families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.mod_group, i))
+            .collect();
+        let solver_family_by_group: HashMap<u16, usize> = pool
+            .families
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.mod_group, i))
+            .collect();
+        let ctx = SimContext {
+            item_class_id: "Wand",
+            base_id,
+            base_name_en: dto.bases[0].name_en.clone(),
+            base_name_ru: dto.bases[0].name_ru.clone(),
+            base_icon_file: None,
+            ilvl: 82,
+            dto: dto.clone(),
+            solver_families: pool.families.clone(),
+            essences: Vec::new(),
+            prices: pool.prices.clone(),
+            white_base_price_ex: 100.0,
+            currency_icons: HashMap::new(),
+            goal: pool.goal.clone(),
+            has_goal: true,
+            roll_thresholds: HashMap::new(),
+            dto_family_by_group,
+            solver_family_by_group,
+            max_std_ilvl: HashMap::new(),
+            max_desec_ilvl: HashMap::new(),
+            flags: SimFlags {
+                rule_profile: RuleProfile::Patch10,
+                allow_legacy_omens: false,
+                allow_homogenising: false,
+                allow_astrids_creativity: false,
+                allow_whittling: false,
+                allow_forgemark_whittling: false,
+                allow_fracturing: true,
+                allow_desecration: false,
+                allow_essences: false,
+                allow_alloys: false,
+                allow_catalysing: false,
+                allow_hinekora_lock: false,
+                allow_putrefaction: false,
+                allow_sanctification: false,
+                allow_vaal: false,
+                keep_base: true,
+            },
+        };
+
+        let prev = concrete_affixes_from_input(&pending_item, None, &built, &ctx);
+        let mut rng = SplitMix64::from_seed(0xF026_E11A);
+        let (fin_rarity, fin_affs) = concretize_goal_item(
+            &prev,
+            Rarity::Rare,
+            reforge_act,
+            None,
+            Some(&pending_item),
+            &built,
+            &pool,
+            &ctx,
+            &mut rng,
+        );
+        assert_eq!(fin_rarity, Rarity::Rare);
+        assert_eq!(
+            fin_affs.len(),
+            2,
+            "reforge_forgemark -> GOAL must replace PendingForgemark instead of keeping it"
+        );
+        assert!(
+            fin_affs
+                .iter()
+                .all(|a| !matches!(a.special, AffixSpecial::PendingForgemark { .. })),
+            "PendingForgemark must be removed on reforge_forgemark -> GOAL"
+        );
+        let goal_affix = fin_affs
+            .iter()
+            .find(|a| a.mod_group == cast_group)
+            .expect("expected newly rolled cast_speed goal affix");
+        assert_eq!(goal_affix.provenance, Provenance::Fractured);
+        assert_eq!(goal_affix.slot, AffixSlot::Suffix);
+        assert_eq!(goal_affix.special, AffixSpecial::None);
+
+        let final_item = CurrentItemInput {
+            rarity: fin_rarity,
+            base_id: Some(base_id),
+            ilvl: Some(82),
+            affixes: fin_affs.iter().map(|a| a.to_current_affix(&ctx)).collect(),
+            corrupted: false,
+            mirrored: false,
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: true,
+            lock_seed: None,
+        };
+        assert!(ctx.evaluate_goal_achieved(&final_item));
+        let mut check_req = solve_req;
+        check_req.current_item = Some(final_item);
+        let (check_pool, _) = build_solve_inputs_for_base_at_ilvl(
+            &check_req,
+            base_id,
+            Some(82),
+            &catalog,
+            &[],
+            &prices,
+            &dto,
+        )
+        .unwrap();
+        assert!(
+            check_pool.current_item.unwrap().flags().has_fractured(),
+            "encoded goal item after reforge_forgemark -> GOAL must set flags.has_fractured()"
+        );
     }
 }

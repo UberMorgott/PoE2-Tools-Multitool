@@ -1416,8 +1416,16 @@ fn detect_general_merchant_grids(
 }
 
 /// Checks whether a framed specialty-tab `1x1` box contains a real colored/occupied item rather
-/// than an empty dark interior or a faint monochrome placeholder silhouette.
-fn has_non_empty_specialty_item(frame: &FrameSnapshot, rect: Rect) -> bool {
+/// than an empty dark interior or a faint placeholder silhouette.
+///
+/// Rejects dark empty placeholders that have both `< 4%` center-inset pixels with `luma >= 95`
+/// and `StackRead::NoDigits` (never rejecting `Known`/`Uncertain` stacks or bright items).
+fn has_non_empty_specialty_item(
+    raw_frame: &FrameSnapshot,
+    view: &NormalizedView,
+    frame: &FrameSnapshot,
+    rect: Rect,
+) -> bool {
     let inset = (rect.width.min(rect.height) / 8).clamp(4, 9);
     let x0 = rect.x.saturating_add(inset);
     let y0 = rect.y.saturating_add(inset);
@@ -1468,13 +1476,38 @@ fn has_non_empty_specialty_item(frame: &FrameSnapshot, rect: Rect) -> bool {
     let has_brightness = mean_luma >= 20.5 || bright_px >= 20;
     let has_color =
         mean_chroma >= 9.0 || (max_chroma >= 32 && sat_frac >= 0.03) || vivid_bright_px >= 12;
-    has_brightness && has_color
+    if !(has_brightness && has_color) {
+        return false;
+    }
+
+    let bright_frac = f64::from(bright_px) / f64::from(total);
+    if bright_frac < 0.04 {
+        let outer_client = view.to_client_rect(rect);
+        let (primary_crop, _) = specialty_inner_crops(rect);
+        let inner_client = view.to_client_rect(primary_crop);
+        let has_stack_signal = |r: Rect| {
+            crop_rgba(raw_frame, r).is_some_and(|crop| {
+                !matches!(
+                    read_stack_count_detailed(&crop.rgba, crop.width, crop.height).status,
+                    StackRead::NoDigits
+                )
+            })
+        };
+        if !has_stack_signal(outer_client)
+            && (inner_client == outer_client || !has_stack_signal(inner_client))
+        {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Detects irregular specialty-tab framed `1x1` slots (Currency, Essence, Delirium, Omen, Abyss,
 /// Socketables/Runes) in the left stash pane when no regular stash grid covers the left panel.
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 fn detect_specialty_tab(
+    raw_frame: &FrameSnapshot,
     norm_1440: &FrameSnapshot,
     maps: &GridMaps,
     view: &NormalizedView,
@@ -1673,10 +1706,11 @@ fn detect_specialty_tab(
         return None;
     }
 
-    // Keep only framed boxes that contain non-empty saturated item content (rejecting faint grey placeholders).
+    // Keep only framed boxes that contain non-empty saturated item content (rejecting faint grey
+    // or dark no-digits placeholder silhouettes).
     let mut occupied_slots: Vec<Rect> = best_cluster
         .into_iter()
-        .filter(|&r| has_non_empty_specialty_item(norm_1440, r))
+        .filter(|&r| has_non_empty_specialty_item(raw_frame, view, norm_1440, r))
         .collect();
     occupied_slots.sort_unstable_by_key(|r| (r.y, r.x));
 
@@ -1915,7 +1949,8 @@ fn detect_panels_internal(
         .iter()
         .any(|r| (r.x as usize) < maps.w / 2 && r.width >= 350 && r.height >= 350);
     if !left_has_canonical_panel
-        && let Some(spec) = detect_specialty_tab(&norm_1440, &maps, &view, &canonical_blocked)
+        && let Some(spec) =
+            detect_specialty_tab(frame, &norm_1440, &maps, &view, &canonical_blocked)
     {
         panels.retain(|p| {
             !(p.panel.kind == StashPanelKind::TradeOrMerchant
@@ -2545,9 +2580,32 @@ where
             let client_rect = view.to_client_rect(slot.ref_rect);
             let ocr_client_rect = view.to_client_rect(slot.ocr_rect);
             let stack = if slot.is_stackable {
-                crop_rgba(frame, ocr_client_rect).map_or_else(empty_stack_reading, |crop| {
-                    read_stack_count_detailed(&crop.rgba, crop.width, crop.height)
-                })
+                let inner = crop_rgba(frame, ocr_client_rect)
+                    .map_or_else(empty_stack_reading, |crop| {
+                        read_stack_count_detailed(&crop.rgba, crop.width, crop.height)
+                    });
+                let try_outer = slot.panel_kind == StashPanelKind::SpecialtyTab
+                    && client_rect != ocr_client_rect
+                    && (!matches!(inner.status, StackRead::Known(_)) || inner.confidence < 0.72);
+                if try_outer {
+                    let outer = crop_rgba(frame, client_rect)
+                        .map_or_else(empty_stack_reading, |crop| {
+                            read_stack_count_detailed(&crop.rgba, crop.width, crop.height)
+                        });
+                    match (inner.status, outer.status) {
+                        (StackRead::Known(_), StackRead::Known(_)) => {
+                            if outer.confidence > inner.confidence {
+                                outer
+                            } else {
+                                inner
+                            }
+                        }
+                        (_, StackRead::Known(_)) => outer,
+                        _ => inner,
+                    }
+                } else {
+                    inner
+                }
             } else {
                 empty_stack_reading()
             };
@@ -3848,5 +3906,331 @@ mod tests {
             "expected 1 SpecialtyTab for spaced 60x60 Rune layout, got {rune_panels:?}"
         );
         assert_eq!(rune_panels[0].kind, StashPanelKind::SpecialtyTab);
+    }
+
+    #[test]
+    fn matches_1x4_spear_in_12x12_stash_without_splitting() {
+        let mut frame = blank_frame(2560, 1440);
+        let ox = 40u32;
+        let oy = 210u32;
+        let cell = NOMINAL_CELL_PX_1440;
+        draw_grid(&mut frame, ox, oy, 12, 12, cell);
+
+        // Synthetic 1x4 Spear (like Daevata's Wind): distinct multi-color tall shaft + spearhead.
+        let spear_w = 70u32;
+        let spear_h = 280u32;
+        let mut spear_rgba = vec![0u8; (spear_w as usize) * (spear_h as usize) * 4];
+        for y in 10..(spear_h - 10) {
+            for x in 18..(spear_w - 18) {
+                let cx = (x as i32) - 35;
+                let in_head = y < 86 && cx.abs() <= ((y as i32) / 5).min(14);
+                let in_shaft = (86..250).contains(&y) && cx.abs() <= 5;
+                let in_pommel = y >= 250 && cx.abs() <= 10;
+                if in_head || in_shaft || in_pommel {
+                    let off = ((y as usize) * (spear_w as usize) + (x as usize)) * 4;
+                    let (r, g, b) = if in_head {
+                        (
+                            (185 + ((x * 7 + y * 3) % 60)) as u8,
+                            (215 + ((y * 5) % 35)) as u8,
+                            120,
+                        )
+                    } else if in_shaft {
+                        (
+                            (170 + ((y * 9) % 50)) as u8,
+                            (105 + ((x * 11) % 45)) as u8,
+                            65,
+                        )
+                    } else {
+                        (220, 170, 90)
+                    };
+                    spear_rgba[off..off + 4].copy_from_slice(&[r, g, b, 255]);
+                }
+            }
+        }
+        let spear_icon = FrameSnapshot {
+            width: spear_w,
+            height: spear_h,
+            rgba: spear_rgba,
+        };
+
+        // Place the 1x4 Spear at (3, 2) with opaque slot backdrop erasing internal horizontal seams.
+        let spear_rect = Rect {
+            x: ox + (3.0 * cell).round() as u32,
+            y: oy + (2.0 * cell).round() as u32,
+            width: cell.round() as u32,
+            height: (4.0 * cell).round() as u32,
+        };
+        let stride = (frame.width as usize) * 4;
+        for py in (spear_rect.y + 1)..(spear_rect.y + spear_rect.height - 1) {
+            for px in (spear_rect.x + 1)..(spear_rect.x + spear_rect.width - 1) {
+                let off = (py as usize) * stride + (px as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&[20, 18, 28, 255]);
+            }
+        }
+        blit_icon(&mut frame, &spear_icon, spear_rect);
+
+        // Include competing 1x3 (top 3 cells) and 1x1 (bottom cell) templates alongside the 1x4
+        // Spear so we verify the full 1x4 wins instead of splitting into 1x3 + 1x1.
+        let top_1x3 = crop_rgba(
+            &spear_icon,
+            Rect {
+                x: 0,
+                y: 0,
+                width: spear_w,
+                height: 210,
+            },
+        )
+        .unwrap();
+        let bottom_1x1 = crop_rgba(
+            &spear_icon,
+            Rect {
+                x: 0,
+                y: 210,
+                width: spear_w,
+                height: 70,
+            },
+        )
+        .unwrap();
+
+        let mut templates = build_test_bank().templates().to_vec();
+        templates.push(
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "daevatas-wind".to_owned(),
+                name: "Daevata's Wind".to_owned(),
+                slot_size: ItemSlotSize { cols: 1, rows: 4 },
+                image: spear_icon,
+            })
+            .unwrap()
+            .with_is_unique(true),
+        );
+        templates.push(
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "competing-1x3-wand".to_owned(),
+                name: "Competing 1x3 Wand".to_owned(),
+                slot_size: ItemSlotSize { cols: 1, rows: 3 },
+                image: top_1x3,
+            })
+            .unwrap()
+            .with_is_unique(true),
+        );
+        templates.push(
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "competing-1x1-orb".to_owned(),
+                name: "Competing 1x1 Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: bottom_1x1,
+            })
+            .unwrap()
+            .with_is_stackable(true),
+        );
+        let bank = PreparedIconBank::new(templates, true);
+        assert_eq!(bank.bucket_for(ItemSlotSize { cols: 1, rows: 4 }).len(), 1);
+
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+        assert_eq!(res.panels.len(), 1);
+        assert_eq!(res.panels[0].kind, StashPanelKind::RegularStash);
+        assert_eq!(
+            res.slots.len(),
+            1,
+            "1x4 Spear must match as one 1x4 slot instead of splitting into 1x3 + 1x1: {:?}",
+            res.slots
+        );
+        assert_eq!(
+            res.slots[0].match_kind,
+            StashMatchKind::Single("daevatas-wind".to_owned())
+        );
+        assert!(res.slots[0].is_unique);
+        assert!(
+            res.slots[0].rect.height >= 270 && res.slots[0].rect.width <= 76,
+            "expected 1x4 bounding rect (~70x281), got {:?}",
+            res.slots[0].rect
+        );
+    }
+
+    #[test]
+    fn specialty_tab_recovers_top_left_edge_stack_count_via_outer_frame_fallback() {
+        let bank = build_test_bank();
+        let mut frame = blank_frame(2560, 1440);
+        // Ornate 78x78 Currency Specialty slots: centered inner `ocr_rect` is inset by 4px.
+        let ornate_boxes = [(120u32, 260u32), (240, 260), (360, 260), (240, 380)];
+        for &(bx, by) in &ornate_boxes {
+            draw_framed_box(&mut frame, bx, by, 78);
+        }
+
+        let outer = Rect {
+            x: 120,
+            y: 260,
+            width: 78,
+            height: 78,
+        };
+        let inner = Rect {
+            x: 124,
+            y: 264,
+            width: 70,
+            height: 70,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(0, 70, 70), inner);
+        // Place stack digits "40" close to the outer frame's top-left corner (`x=122, y=262`),
+        // so the centered inner crop `(124, 264, 70, 70)` clips the top-left of `'4'`.
+        draw_stack_digits(
+            &mut frame,
+            Rect {
+                x: outer.x - 2,
+                y: outer.y - 2,
+                width: outer.width,
+                height: outer.height,
+            },
+            "40",
+        );
+
+        let inner_crop = crop_rgba(&frame, inner).unwrap();
+        let inner_read =
+            read_stack_count_detailed(&inner_crop.rgba, inner_crop.width, inner_crop.height);
+        assert_ne!(
+            inner_read.status,
+            StackRead::Known(40),
+            "inner crop should clip top-left of '40' to exercise outer-frame fallback: {inner_read:?}"
+        );
+
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+        assert_eq!(res.panels.len(), 1);
+        assert_eq!(res.panels[0].kind, StashPanelKind::SpecialtyTab);
+        assert_eq!(res.slots.len(), 1, "got {:?}", res.slots);
+        assert_eq!(
+            res.slots[0].match_kind,
+            StashMatchKind::Single("exalted-orb".to_owned())
+        );
+        assert_eq!(
+            res.slots[0].stack.status,
+            StackRead::Known(40),
+            "outer-frame OCR fallback must recover Known(40), got {:?}",
+            res.slots[0].stack
+        );
+    }
+
+    #[test]
+    fn specialty_tab_rejects_empty_dark_placeholder_rune_slot() {
+        let bank = build_test_bank();
+        let mut frame = blank_frame(2560, 1440);
+        let rune_boxes = [(100u32, 260u32), (176, 260), (252, 260), (100, 340)];
+        for &(bx, by) in &rune_boxes {
+            draw_framed_box(&mut frame, bx, by, 60);
+        }
+
+        // Slot 0: real occupied bright icon.
+        blit_icon(
+            &mut frame,
+            &synth_distinct_icon(1, 70, 70),
+            Rect {
+                x: 102,
+                y: 262,
+                width: 56,
+                height: 56,
+            },
+        );
+
+        // Slot 1: dark empty Rune placeholder silhouette — scaled down icon brightness so
+        // max luma <= 74 (0% >= 95) while still having mean_luma >= 25 & mean_chroma >= 12
+        // and StackRead::NoDigits. Must be rejected (0 false badges!).
+        let mut dark_placeholder = synth_distinct_icon(0, 70, 70);
+        for px in dark_placeholder.rgba.as_chunks_mut::<4>().0 {
+            if px[3] > 0 {
+                // Dim to dark warm placeholder (max luma <= 74, noticeable chroma).
+                px[0] = ((u16::from(px[0]) * 30) / 100).min(82) as u8;
+                px[1] = ((u16::from(px[1]) * 26) / 100).min(68) as u8;
+                px[2] = ((u16::from(px[2]) * 20) / 100).min(56) as u8;
+                assert!(pixel_luma(*px) <= 74.0);
+            }
+        }
+        let placeholder_rect = Rect {
+            x: 178,
+            y: 262,
+            width: 56,
+            height: 56,
+        };
+        blit_icon(&mut frame, &dark_placeholder, placeholder_rect);
+
+        // Verify placeholder crop indeed reads as StackRead::NoDigits.
+        let ph_crop = crop_rgba(&frame, placeholder_rect).unwrap();
+        assert_eq!(
+            read_stack_count_detailed(&ph_crop.rgba, ph_crop.width, ph_crop.height).status,
+            StackRead::NoDigits
+        );
+
+        // Slot 2: same dark icon WITH stack digits "12" — must NOT be rejected as empty!
+        let dark_with_stack = Rect {
+            x: 254,
+            y: 262,
+            width: 56,
+            height: 56,
+        };
+        blit_icon(&mut frame, &dark_placeholder, dark_with_stack);
+        draw_stack_digits(&mut frame, dark_with_stack, "12");
+
+        let view = NormalizedView::from_dimensions(frame.width, frame.height);
+        assert!(
+            !has_non_empty_specialty_item(
+                &frame,
+                &view,
+                &frame,
+                Rect {
+                    x: 176,
+                    y: 260,
+                    width: 60,
+                    height: 60,
+                }
+            ),
+            "dark placeholder slot with max luma <= 74 and NoDigits must be rejected"
+        );
+        assert!(
+            has_non_empty_specialty_item(
+                &frame,
+                &view,
+                &frame,
+                Rect {
+                    x: 252,
+                    y: 260,
+                    width: 60,
+                    height: 60,
+                }
+            ),
+            "dark slot with valid stack digits must NOT be rejected"
+        );
+
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+        assert_eq!(res.panels.len(), 1);
+        assert_eq!(res.panels[0].kind, StashPanelKind::SpecialtyTab);
+        // Slot 1 (empty dark placeholder with NoDigits) must produce 0 badges!
+        assert!(
+            res.slots.iter().all(|s| !(s.rect.x >= 170
+                && s.rect.x <= 185
+                && s.rect.y >= 255
+                && s.rect.y <= 270)),
+            "empty dark Rune placeholder (max luma <= 74, NoDigits) must never emit a badge, got {:?}",
+            res.slots
+        );
+        // Slot 0 (real occupied slot) must still match cleanly.
+        assert!(
+            res.slots
+                .iter()
+                .any(|s| s.match_kind == StashMatchKind::Single("divine-orb".to_owned())),
+            "real occupied slot must still match, got {:?}",
+            res.slots
+        );
     }
 }

@@ -230,9 +230,11 @@ impl GridMaps {
         if x1 + slack >= self.w || y1 + slack >= self.h || x0 < slack || y0 < slack {
             return None;
         }
-        // Ritual Favours always sits on the left-center pane, never on the right-hand
-        // Inventory + Character side.
-        if x0 + grid_w / 2 >= self.w / 2 {
+        // Ritual Favours always sits center-left, never flush against the left edge (Stash /
+        // Guild Stash sit at x0 ~ 20..120 at 1440p) and never on the right-hand Inventory +
+        // Character side.
+        let x_min = (self.w / 10).min(200);
+        if x0 < x_min || x0 + grid_w / 2 >= self.w / 2 {
             return None;
         }
 
@@ -565,21 +567,22 @@ pub fn locate_ritual_grid(norm_1440: &FrameSnapshot) -> Option<RitualGrid> {
     let nom_w = (NOMINAL_CELL_PX_1440 * f64::from(RITUAL_GRID_COLS)).round() as usize;
     let nom_h = (NOMINAL_CELL_PX_1440 * f64::from(RITUAL_GRID_ROWS)).round() as usize;
 
+    let x_min = (maps.w / 10).clamp(4, 200);
     let max_x = maps
         .w
         .saturating_sub(nom_w + 4)
         .min((maps.w / 2).saturating_sub(nom_w / 2 + 1));
     let y_min = 260usize.min(maps.h.saturating_sub(nom_h + 4));
     let y_max = 520usize.min(maps.h.saturating_sub(nom_h + 4));
-    if y_min > y_max || max_x < 4 {
+    if y_min > y_max || max_x < x_min {
         return None;
     }
 
-    // Coarse search across full horizontal width and Ritual vertical band.
+    // Coarse search across center-left Ritual band (skipping flush-left Stash/Guild Stash).
     let mut peaks: Vec<(f64, usize, usize)> = Vec::new();
     let mut y = y_min;
     while y <= y_max {
-        let mut x = 4usize;
+        let mut x = x_min;
         while x <= max_x {
             if let Some((score, _, v_act, h_act)) = maps.score_grid(
                 x as f64,
@@ -628,7 +631,7 @@ pub fn locate_ritual_grid(norm_1440: &FrameSnapshot) -> Option<RitualGrid> {
         let mut local_y = sy as f64;
         let mut local_best = -1.0f64;
 
-        let x_lo = sx.saturating_sub(8).max(2);
+        let x_lo = sx.saturating_sub(8).max(x_min);
         let x_hi = (sx + 8).min(max_x);
         let y_lo = sy.saturating_sub(8).max(2);
         let y_hi = (sy + 8).min(y_max);
@@ -3635,110 +3638,245 @@ fn detect_long_stack_mask(
     any_marked.then_some(excl)
 }
 
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+    })
+}
+
 /// Returns `true` when two `1x1` templates belong to the same visually-similar item family
 /// (Runes, Essences, Flux, or Alloy) where shape silhouettes closely overlap.
 fn same_visual_family(a: &PreparedIcon, b: &PreparedIcon) -> bool {
     if a.slot_size != ItemSlotSize::ONE_BY_ONE || b.slot_size != ItemSlotSize::ONE_BY_ONE {
         return false;
     }
-    let la = a.name.to_ascii_lowercase();
-    let lb = b.name.to_ascii_lowercase();
-    ["rune", "essence", "flux", "alloy"]
-        .iter()
-        .any(|kw| la.contains(kw) && lb.contains(kw))
+    ["rune", "essence", "flux", "alloy"].iter().any(|kw| {
+        contains_ascii_ignore_case(&a.name, kw) && contains_ascii_ignore_case(&b.name, kw)
+    })
 }
 
-/// Evaluates foreground RGB-L1 + chroma hue error on color-informative shared mask pixels for a
-/// narrow-margin same-family `1x1` pair. Returns `(err_a, err_b, live_avg_sat, informative_count)`.
+const SAME_FAMILY_TOP_K: usize = 8;
+const SAME_FAMILY_SCORE_WINDOW: f32 = 0.12;
+const SAME_FAMILY_MAX_BEST_RMSE: f32 = 55.0;
+const SAME_FAMILY_MIN_RMSE_MARGIN: f32 = 1.2;
+const SAME_FAMILY_MAX_FG_COLOR_L1: f32 = 0.22;
+const SAME_FAMILY_MAX_CHROMA_L1: f32 = 0.14;
+const SAME_FAMILY_MAX_CHROMA_REL_ERR: f32 = 0.45;
+const SAME_FAMILY_CHROMA_FLOOR: f32 = 24.0;
+const SAME_FAMILY_MAX_HUE_DIST: f32 = 0.12;
+const SAME_FAMILY_MIN_HUE_MARGIN: f32 = 0.02;
+
+/// Returns `true` when two `1x1` templates have genuinely distinct colors on at least
+/// `OMEN_MIN_INFORMATIVE_PIXELS` shared mask pixels, preventing near-identical shade twins
+/// from being promoted to `High` confidence on clean crops.
+fn pair_has_distinct_template_color(a: &PreparedIcon, b: &PreparedIcon) -> bool {
+    if a.width != b.width || a.height != b.height {
+        return true;
+    }
+    let mut info_cnt = 0usize;
+    for (idx, (&ma, &mb)) in a.mask.iter().zip(b.mask.iter()).enumerate() {
+        if !(ma && mb) {
+            continue;
+        }
+        let rgb_a = a.rgb[idx];
+        let rgb_b = b.rgb[idx];
+        let sat_max = rgb_chroma(rgb_a).max(rgb_chroma(rgb_b));
+        let tmpl_l1 = ((rgb_a[0] - rgb_b[0]).abs()
+            + (rgb_a[1] - rgb_b[1]).abs()
+            + (rgb_a[2] - rgb_b[2]).abs())
+            / (3.0 * 255.0);
+        let rgb_cos = dot3(chroma_unit(rgb_a), chroma_unit(rgb_b)).clamp(-1.0, 1.0);
+        if tmpl_l1 >= 0.06 || (sat_max >= 20.0 && rgb_cos < 0.90) {
+            info_cnt += 1;
+            if info_cnt >= OMEN_MIN_INFORMATIVE_PIXELS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SameFamilyColorVerdict {
+    Rejected,
+    MediumOnly,
+    High,
+}
+
+/// Verifies on the shared color-distinguishing foreground pixels between `cand` and `rival` that
+/// `cand` has bounded RGB-L1 error (`<= SAME_FAMILY_MAX_FG_COLOR_L1`), bounded chroma/saturation
+/// magnitude error against the live patch (blocking desaturated/greyscale live patches from
+/// promoting lower-chroma close-hue templates), bounded hue error whenever `cand` is colored, and
+/// a strict hue margin over `rival` whenever the two templates differ in hue. When a pair shares
+/// nearly the same hue and `cand` is less saturated than `rival`, `cand` lies inside `rival`'s
+/// desaturation shadow and is capped at [`SameFamilyColorVerdict::MediumOnly`].
 #[allow(clippy::cast_precision_loss)]
-fn score_same_family_color_tiebreak(
+fn same_family_pair_color_verified(
     padded_w: usize,
     padded_rgba: &[[u8; 4]],
     ox: usize,
     oy: usize,
-    first: &PreparedIcon,
-    second: &PreparedIcon,
+    cand: &PreparedIcon,
+    rival: &PreparedIcon,
     dynamic_excl: Option<&[bool]>,
-) -> (f32, f32, f32, usize) {
-    if first.width != second.width || first.height != second.height {
-        return (1.0, 1.0, 0.0, 0);
+) -> SameFamilyColorVerdict {
+    if cand.width != rival.width || cand.height != rival.height {
+        return SameFamilyColorVerdict::High;
     }
-    let width = first.width as usize;
-    let height = first.height as usize;
+    let width = cand.width as usize;
+    let (mut l1_sum, mut chroma_l1_sum, mut cand_chroma_sum, mut rival_chroma_sum) =
+        (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut info_cnt = 0u32;
+    let (mut cand_hue_only_w_sum, mut cand_hue_only_sum, mut cand_hue_only_cnt) =
+        (0.0f32, 0.0f32, 0usize);
+    let (mut hue_w_sum, mut cand_hue_sum, mut rival_hue_sum, mut hue_cnt) =
+        (0.0f32, 0.0f32, 0.0f32, 0usize);
 
-    let mut sat_sum = 0.0f32;
-    let mut shared_cnt = 0usize;
-    let mut info_cnt = 0usize;
-    let mut sum_w = 0.0f32;
-    let mut sum_err_a = 0.0f32;
-    let mut sum_err_b = 0.0f32;
+    for ap in &cand.active_pixels {
+        let idx = usize::from(ap.y) * width + usize::from(ap.x);
+        if !rival.mask[idx] {
+            continue;
+        }
+        let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+        if dynamic_excl.is_some_and(|ex| ex.get(pi).copied().unwrap_or(false)) {
+            continue;
+        }
+        let (cand_rgb, rival_rgb) = (ap.rgb, rival.rgb[idx]);
+        let cand_chroma = rgb_chroma(cand_rgb);
+        let rival_chroma = rgb_chroma(rival_rgb);
+        let sat_max = cand_chroma.max(rival_chroma);
+        let tmpl_l1 = ((cand_rgb[0] - rival_rgb[0]).abs()
+            + (cand_rgb[1] - rival_rgb[1]).abs()
+            + (cand_rgb[2] - rival_rgb[2]).abs())
+            / (3.0 * 255.0);
+        let (cand_unit, rival_unit) = (chroma_unit(cand_rgb), chroma_unit(rival_rgb));
+        let hue_distinct = sat_max >= 20.0 && dot3(cand_unit, rival_unit).clamp(-1.0, 1.0) < 0.90;
+        if tmpl_l1 < 0.06 && !hue_distinct {
+            continue;
+        }
+        let p = padded_rgba[pi];
+        let live_rgb = [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])];
+        l1_sum += ((live_rgb[0] - cand_rgb[0]).abs()
+            + (live_rgb[1] - cand_rgb[1]).abs()
+            + (live_rgb[2] - cand_rgb[2]).abs())
+            / (3.0 * 255.0);
+        chroma_l1_sum += (rgb_chroma(live_rgb) - cand_chroma).abs();
+        cand_chroma_sum += cand_chroma;
+        rival_chroma_sum += rival_chroma;
+        info_cnt += 1;
 
-    for y in 0..height {
-        for x in 0..width {
-            let idx = y * width + x;
-            if !(first.mask[idx] && second.mask[idx]) {
-                continue;
+        if cand_chroma >= 20.0 || hue_distinct {
+            let live_unit = chroma_unit(live_rgb);
+            let cand_hue = (1.0 - dot3(live_unit, cand_unit).clamp(-1.0, 1.0)) * 0.5;
+            if cand_chroma >= 20.0 {
+                let w = (cand_chroma / 40.0).clamp(0.40, 1.50);
+                cand_hue_only_w_sum += w;
+                cand_hue_only_sum += w * cand_hue;
+                cand_hue_only_cnt += 1;
             }
-            let pi = (oy + y) * padded_w + (ox + x);
-            if dynamic_excl
-                .and_then(|ex| ex.get(pi).copied())
-                .unwrap_or(false)
-            {
-                continue;
+            if hue_distinct {
+                let rival_hue = (1.0 - dot3(live_unit, rival_unit).clamp(-1.0, 1.0)) * 0.5;
+                let w = (sat_max / 40.0).clamp(0.40, 1.50);
+                hue_w_sum += w;
+                cand_hue_sum += w * cand_hue;
+                rival_hue_sum += w * rival_hue;
+                hue_cnt += 1;
             }
-            let px = padded_rgba[pi];
-            let live_rgb = [f32::from(px[0]), f32::from(px[1]), f32::from(px[2])];
-            let live_sat = rgb_chroma(live_rgb);
-            sat_sum += live_sat;
-            shared_cnt += 1;
-
-            let rgb_a = first.rgb[idx];
-            let rgb_b = second.rgb[idx];
-            let sat_max = rgb_chroma(rgb_a).max(rgb_chroma(rgb_b));
-            let tmpl_l1 = ((rgb_a[0] - rgb_b[0]).abs()
-                + (rgb_a[1] - rgb_b[1]).abs()
-                + (rgb_a[2] - rgb_b[2]).abs())
-                / (3.0 * 255.0);
-            let h_a = chroma_unit(rgb_a);
-            let h_b = chroma_unit(rgb_b);
-            let rgb_cos = dot3(h_a, h_b).clamp(-1.0, 1.0);
-            if sat_max < 20.0 || (rgb_cos >= 0.80 && tmpl_l1 < 0.12) {
-                continue;
-            }
-
-            let h_live = chroma_unit(live_rgb);
-            let l1_a = ((live_rgb[0] - rgb_a[0]).abs()
-                + (live_rgb[1] - rgb_a[1]).abs()
-                + (live_rgb[2] - rgb_a[2]).abs())
-                / (3.0 * 255.0);
-            let l1_b = ((live_rgb[0] - rgb_b[0]).abs()
-                + (live_rgb[1] - rgb_b[1]).abs()
-                + (live_rgb[2] - rgb_b[2]).abs())
-                / (3.0 * 255.0);
-            let hue_a = (1.0 - dot3(h_live, h_a).clamp(-1.0, 1.0)) * 0.5;
-            let hue_b = (1.0 - dot3(h_live, h_b).clamp(-1.0, 1.0)) * 0.5;
-            let err_a = 0.5 * l1_a + 0.5 * hue_a;
-            let err_b = 0.5 * l1_b + 0.5 * hue_b;
-
-            let distinct = ((1.0 - rgb_cos) * 0.5).max(tmpl_l1).clamp(0.12, 1.0);
-            let weight =
-                (sat_max / 40.0).clamp(0.40, 1.50) * (live_sat / 30.0).clamp(0.15, 1.50) * distinct;
-            sum_w += weight;
-            sum_err_a += weight * err_a;
-            sum_err_b += weight * err_b;
-            info_cnt += 1;
         }
     }
 
-    let live_avg_sat = if shared_cnt > 0 {
-        sat_sum / (shared_cnt as f32)
-    } else {
-        0.0
-    };
-    if sum_w <= 1e-6 || info_cnt == 0 {
-        return (1.0, 1.0, live_avg_sat, info_cnt);
+    if info_cnt == 0 {
+        return SameFamilyColorVerdict::High;
     }
-    (sum_err_a / sum_w, sum_err_b / sum_w, live_avg_sat, info_cnt)
+    let inv_cnt = 1.0 / (info_cnt as f32);
+    if l1_sum * inv_cnt > SAME_FAMILY_MAX_FG_COLOR_L1 {
+        return SameFamilyColorVerdict::Rejected;
+    }
+    let max_chroma_l1 = (SAME_FAMILY_MAX_CHROMA_L1 * 255.0).min(
+        (cand_chroma_sum * inv_cnt).max(SAME_FAMILY_CHROMA_FLOOR) * SAME_FAMILY_MAX_CHROMA_REL_ERR,
+    );
+    if chroma_l1_sum * inv_cnt > max_chroma_l1 {
+        return SameFamilyColorVerdict::Rejected;
+    }
+    if cand_hue_only_cnt >= OMEN_MIN_INFORMATIVE_PIXELS
+        && cand_hue_only_w_sum > 1e-6
+        && (cand_hue_only_sum / cand_hue_only_w_sum) > SAME_FAMILY_MAX_HUE_DIST
+    {
+        return SameFamilyColorVerdict::Rejected;
+    }
+    if hue_cnt >= OMEN_MIN_INFORMATIVE_PIXELS && hue_w_sum > 1e-6 {
+        let cand_hue_mean = cand_hue_sum / hue_w_sum;
+        let rival_hue_mean = rival_hue_sum / hue_w_sum;
+        if cand_hue_mean > SAME_FAMILY_MAX_HUE_DIST
+            || (rival_hue_mean - cand_hue_mean) < SAME_FAMILY_MIN_HUE_MARGIN
+        {
+            return SameFamilyColorVerdict::Rejected;
+        }
+        return SameFamilyColorVerdict::High;
+    }
+    // Close-hue pair (differing only in saturation/shade): a lower-chroma candidate sits inside
+    // its vivid rival's desaturation shadow (e.g. 20-30% desaturated Flames ≈ Battle), so never
+    // promote it to High.
+    if cand_chroma_sum < rival_chroma_sum {
+        return SameFamilyColorVerdict::MediumOnly;
+    }
+    SameFamilyColorVerdict::High
+}
+
+/// Computes the minimum per-channel RGB + 9×Chroma RMSE (in `0..255` units) across all local
+/// padded shifts over `tmpl.active_pixels` (excluding `dynamic_excl` if present), returning
+/// `(rmse, best_ox, best_oy)`. Zero heap allocations.
+#[allow(clippy::cast_precision_loss)]
+fn min_rgb_chroma_rmse_across_shifts(
+    padded_w: usize,
+    padded_rgba: &[[u8; 4]],
+    tmpl: &PreparedIcon,
+    dynamic_excl: Option<&[bool]>,
+) -> (f32, usize, usize) {
+    let max_shift = SHIFT_PAD * 2;
+    let mut best_mse = f32::INFINITY;
+    let mut best_shift = (0usize, 0usize);
+    for oy in 0..=max_shift {
+        for ox in 0..=max_shift {
+            let mut sum_err = 0.0f32;
+            let mut cnt = 0u32;
+            for ap in &tmpl.active_pixels {
+                let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+                if dynamic_excl
+                    .and_then(|ex| ex.get(pi).copied())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let p = padded_rgba[pi];
+                let dr = f32::from(p[0]) - ap.rgb[0];
+                let dg = f32::from(p[1]) - ap.rgb[1];
+                let db = f32::from(p[2]) - ap.rgb[2];
+                let dm = (dr + dg + db) * (1.0 / 3.0);
+                let cr = dr - dm;
+                let cg = dg - dm;
+                let cb = db - dm;
+                sum_err += (dr * dr + dg * dg + db * db) + 9.0 * (cr * cr + cg * cg + cb * cb);
+                cnt += 1;
+            }
+            if cnt >= 12 {
+                let mse = sum_err / (3.0 * (cnt as f32));
+                if mse < best_mse {
+                    best_mse = mse;
+                    best_shift = (ox, oy);
+                }
+            }
+        }
+    }
+    (best_mse.sqrt(), best_shift.0, best_shift.1)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -3833,7 +3971,6 @@ pub(crate) fn match_padded_patch_outcome(
         ox: 0,
         oy: 0,
     };
-    let mut distinct_third_score = f32::NEG_INFINITY;
     let mut overall_second_score = f32::NEG_INFINITY;
 
     for &(other_idx, other_ps) in &scored {
@@ -3847,16 +3984,8 @@ pub(crate) fn match_padded_patch_outcome(
                 duplicate_art_tie = true;
             }
         } else if other_ps.score > distinct_second_ps.score {
-            if let Some(prev_second_idx) = distinct_second_idx
-                && !templates[prev_second_idx].has_same_art(other)
-            {
-                distinct_third_score = distinct_third_score.max(distinct_second_ps.score);
-            }
             distinct_second_idx = Some(other_idx);
             distinct_second_ps = other_ps;
-        } else if distinct_second_idx.is_none_or(|sec_idx| !templates[sec_idx].has_same_art(other))
-        {
-            distinct_third_score = distinct_third_score.max(other_ps.score);
         }
     }
     let distinct_second_score = distinct_second_ps.score;
@@ -4010,174 +4139,203 @@ pub(crate) fn match_padded_patch_outcome(
         }
     }
 
-    // Same-family informative-color tie-break for narrow-margin 1x1 visually-similar siblings
-    // (Runes, Essences, Flux, Alloy): promote to High only on a clear foreground RGB-L1/chroma
-    // margin; otherwise remain conservative.
+    // Top-8 same-family RGB + 9×Chroma tie-break for narrow-margin 1x1 visually-similar clusters
+    // (Runes, Essences, Flux, Alloy): resolves multi-rival clusters (e.g. 3+ same-tier Essences
+    // within 0.08) whenever non-same-family rivals are clearly separated.
     if slot_size == ItemSlotSize::ONE_BY_ONE
-        && best.score >= 0.76
-        && distinct_second_score >= 0.76
-        && effective_margin < 0.10
-        && let Some(sec_idx) = distinct_second_idx
-        && same_visual_family(winner, &templates[sec_idx])
+        && best.score >= 0.74
+        && effective_margin < thresholds.high_runner_up_margin
+        && distinct_second_idx
+            .is_some_and(|sec_idx| same_visual_family(winner, &templates[sec_idx]))
     {
-        let runner_up = &templates[sec_idx];
-        let third_margin = if distinct_third_score.is_finite() {
-            best.score - distinct_third_score
+        let mut non_family_second = f32::NEG_INFINITY;
+        for &(other_idx, other_ps) in &scored {
+            if other_idx == idx {
+                continue;
+            }
+            let other = &templates[other_idx];
+            if !winner.has_same_art(other) && !same_visual_family(winner, other) {
+                non_family_second = non_family_second.max(other_ps.score);
+            }
+        }
+        let non_family_margin = if non_family_second.is_finite() {
+            best.score - non_family_second
         } else {
             1.0
         };
-        if third_margin >= thresholds.min_runner_up_margin && slot_tint != SlotTint::Red {
-            let (err_w, err_r, live_avg_sat, info_cnt) = score_same_family_color_tiebreak(
-                padded_w,
-                padded_rgba,
-                best.ox,
-                best.oy,
-                winner,
-                runner_up,
-                dynamic_excl_slice,
-            );
-            let color_margin = err_r - err_w;
-            if info_cnt >= OMEN_MIN_INFORMATIVE_PIXELS && live_avg_sat >= 18.0 {
-                // Verify the chosen winner against every distinct 3rd candidate using the NEW
-                // winner's own score and foreground color margin (never the displaced candidate's).
-                let check_other_rivals = |cand_idx: usize,
-                                          cand_ps: PatchScore,
-                                          other_pair_idx: usize,
-                                          base_color_margin: f32,
-                                          base_err: f32,
-                                          init_eff_margin: f32|
-                 -> Option<(f32, bool)> {
-                    let cand = &templates[cand_idx];
-                    let other_pair = &templates[other_pair_idx];
-                    let mut min_eff_margin = init_eff_margin;
-                    let mut allow_high = base_color_margin >= 0.12 && base_err <= 0.16;
 
-                    for &(oi, ops) in &scored {
-                        if oi == cand_idx
-                            || oi == other_pair_idx
-                            || cand.has_same_art(&templates[oi])
-                            || other_pair.has_same_art(&templates[oi])
-                        {
-                            continue;
-                        }
-                        let rival = &templates[oi];
-                        let score_gap = cand_ps.score - ops.score;
-                        if score_gap < 0.10 && same_visual_family(cand, rival) {
-                            let (e_c, e_o, sat_o, info_o) = score_same_family_color_tiebreak(
-                                padded_w,
-                                padded_rgba,
-                                cand_ps.ox,
-                                cand_ps.oy,
-                                cand,
-                                rival,
-                                dynamic_excl_slice,
-                            );
-                            let cm = e_o - e_c;
-                            let beats_med = info_o >= OMEN_MIN_INFORMATIVE_PIXELS
-                                && sat_o >= 18.0
-                                && cm >= 0.08
-                                && e_c <= 0.22;
-                            let beats_high = info_o >= OMEN_MIN_INFORMATIVE_PIXELS
-                                && sat_o >= 18.0
-                                && cm >= 0.12
-                                && e_c <= 0.16;
-                            if score_gap < thresholds.min_runner_up_margin && !beats_med {
-                                return None;
-                            }
-                            if !beats_high {
-                                allow_high = false;
-                            }
-                            let rival_margin = if beats_med {
-                                score_gap.max(cm)
-                            } else {
-                                score_gap
-                            };
-                            min_eff_margin = min_eff_margin.min(rival_margin);
-                        } else {
-                            if score_gap < thresholds.min_runner_up_margin {
-                                return None;
-                            }
-                            if score_gap < thresholds.high_runner_up_margin {
-                                allow_high = false;
-                            }
-                            min_eff_margin = min_eff_margin.min(score_gap);
+        if non_family_margin >= thresholds.min_runner_up_margin && slot_tint != SlotTint::Red {
+            let empty_ps = PatchScore {
+                score: f32::NEG_INFINITY,
+                gray_ncc: f32::NEG_INFINITY,
+                color_l1: f32::INFINITY,
+                ox: 0,
+                oy: 0,
+            };
+            let mut top_cands = [(0usize, empty_ps); SAME_FAMILY_TOP_K];
+            let mut top_len = 0usize;
+
+            for &(oi, ops) in &scored {
+                if best.score - ops.score > SAME_FAMILY_SCORE_WINDOW {
+                    continue;
+                }
+                let tmpl = &templates[oi];
+                if !same_visual_family(winner, tmpl) {
+                    continue;
+                }
+                if let Some(pos) = top_cands[..top_len]
+                    .iter()
+                    .position(|&(ci, _)| templates[ci].has_same_art(tmpl))
+                {
+                    if ops.score > top_cands[pos].1.score {
+                        top_cands[pos] = (oi, ops);
+                        let mut k = pos;
+                        while k > 0 && top_cands[k].1.score > top_cands[k - 1].1.score {
+                            top_cands.swap(k, k - 1);
+                            k -= 1;
                         }
                     }
-                    Some((min_eff_margin, allow_high))
-                };
-
-                if color_margin >= 0.08
-                    && err_w <= 0.22
-                    && let Some((eff_margin, allow_high)) = check_other_rivals(
-                        idx,
-                        best,
-                        sec_idx,
-                        color_margin,
-                        err_w,
-                        effective_margin.max(color_margin),
-                    )
-                {
-                    let icon_ambiguous = winner.icon_ambiguous || duplicate_art_tie;
-                    let visual_confidence =
-                        if !icon_ambiguous && best.score >= thresholds.high_score && allow_high {
-                            VisualConfidence::High
-                        } else {
-                            VisualConfidence::Medium
-                        };
-                    return SlotMatchOutcome::Matched(IconMatch {
-                        canonical_id: winner.canonical_id.clone(),
-                        name: winner.name.clone(),
-                        score: best.score,
-                        runner_up_margin: reported_margin,
-                        effective_margin: eff_margin,
-                        visual_confidence,
-                        icon_ambiguous,
-                    });
+                    continue;
                 }
-                if color_margin <= -0.08 && err_r <= 0.22 {
-                    if distinct_second_ps.score >= thresholds.min_score
-                        && distinct_second_ps.gray_ncc >= thresholds.min_gray_ncc
-                        && distinct_second_ps.color_l1 <= thresholds.max_color_l1
-                        && let Some((eff_margin, allow_high)) = check_other_rivals(
-                            sec_idx,
-                            distinct_second_ps,
-                            idx,
-                            -color_margin,
-                            err_r,
-                            -color_margin,
-                        )
+                if top_len < SAME_FAMILY_TOP_K {
+                    top_cands[top_len] = (oi, ops);
+                    let mut k = top_len;
+                    top_len += 1;
+                    while k > 0 && top_cands[k].1.score > top_cands[k - 1].1.score {
+                        top_cands.swap(k, k - 1);
+                        k -= 1;
+                    }
+                } else if ops.score > top_cands[SAME_FAMILY_TOP_K - 1].1.score {
+                    top_cands[SAME_FAMILY_TOP_K - 1] = (oi, ops);
+                    let mut k = SAME_FAMILY_TOP_K - 1;
+                    while k > 0 && top_cands[k].1.score > top_cands[k - 1].1.score {
+                        top_cands.swap(k, k - 1);
+                        k -= 1;
+                    }
+                }
+            }
+
+            if top_len >= 2 {
+                let mut best_k = 0usize;
+                let mut best_rmse = f32::INFINITY;
+                let mut best_shift = (0usize, 0usize);
+                let mut second_k = 0usize;
+                let mut second_rmse = f32::INFINITY;
+                let mut winner_rmse = f32::INFINITY;
+
+                for (k, &(ci, _)) in top_cands[..top_len].iter().enumerate() {
+                    let (rmse, ox, oy) = min_rgb_chroma_rmse_across_shifts(
+                        padded_w,
+                        padded_rgba,
+                        &templates[ci],
+                        dynamic_excl_slice,
+                    );
+                    if ci == idx {
+                        winner_rmse = rmse;
+                    }
+                    if rmse < best_rmse {
+                        second_rmse = best_rmse;
+                        second_k = best_k;
+                        best_rmse = rmse;
+                        best_shift = (ox, oy);
+                        best_k = k;
+                    } else if rmse < second_rmse {
+                        second_rmse = rmse;
+                        second_k = k;
+                    }
+                }
+
+                if second_rmse.is_finite() {
+                    let (best_ci, best_cps) = top_cands[best_k];
+                    let (second_ci, _) = top_cands[second_k];
+                    let cand = &templates[best_ci];
+                    let rmse_margin = second_rmse - best_rmse;
+                    let cand_non_family_margin = if non_family_second.is_finite() {
+                        best_cps.score - non_family_second
+                    } else {
+                        1.0
+                    };
+                    let mut color_and_hue_verified = true;
+                    let mut color_allow_high = true;
+                    for &(oi, _) in &top_cands[..top_len] {
+                        if oi == best_ci || cand.has_same_art(&templates[oi]) {
+                            continue;
+                        }
+                        match same_family_pair_color_verified(
+                            padded_w,
+                            padded_rgba,
+                            best_shift.0,
+                            best_shift.1,
+                            cand,
+                            &templates[oi],
+                            dynamic_excl_slice,
+                        ) {
+                            SameFamilyColorVerdict::High => {}
+                            SameFamilyColorVerdict::MediumOnly => color_allow_high = false,
+                            SameFamilyColorVerdict::Rejected => {
+                                color_and_hue_verified = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if best_rmse <= SAME_FAMILY_MAX_BEST_RMSE
+                        && rmse_margin >= SAME_FAMILY_MIN_RMSE_MARGIN
+                        && pair_has_distinct_template_color(cand, &templates[second_ci])
+                        && color_and_hue_verified
+                        && best_cps.score >= thresholds.min_score
+                        && best_cps.gray_ncc >= thresholds.min_gray_ncc
+                        && best_cps.color_l1
+                            <= SAME_FAMILY_MAX_FG_COLOR_L1.min(thresholds.max_color_l1)
+                        && cand_non_family_margin >= thresholds.min_runner_up_margin
                     {
-                        let sec_dup_tie = scored.iter().any(|&(oi, ops)| {
-                            oi != sec_idx
-                                && runner_up.has_same_art(&templates[oi])
-                                && (distinct_second_ps.score - ops.score).abs() < 0.01
+                        let cand_dup_tie = scored.iter().any(|&(oi, ops)| {
+                            oi != best_ci
+                                && cand.has_same_art(&templates[oi])
+                                && (best_cps.score - ops.score).abs() < 0.01
                         });
-                        let icon_ambiguous = runner_up.icon_ambiguous || sec_dup_tie;
+                        let icon_ambiguous = cand.icon_ambiguous || cand_dup_tie;
                         let visual_confidence = if !icon_ambiguous
-                            && distinct_second_ps.score >= thresholds.high_score
-                            && allow_high
+                            && color_allow_high
+                            && best_cps.score >= thresholds.high_score
+                            && cand_non_family_margin >= thresholds.high_runner_up_margin
                         {
                             VisualConfidence::High
                         } else {
                             VisualConfidence::Medium
                         };
+                        let color_margin = (rmse_margin / 255.0).min(cand_non_family_margin);
+                        let cand_runner_up_margin = if cand_dup_tie {
+                            0.0
+                        } else if best_ci == idx {
+                            reported_margin.max(color_margin)
+                        } else {
+                            color_margin
+                        };
                         return SlotMatchOutcome::Matched(IconMatch {
-                            canonical_id: runner_up.canonical_id.clone(),
-                            name: runner_up.name.clone(),
-                            score: distinct_second_ps.score,
-                            runner_up_margin: 0.0,
-                            effective_margin: eff_margin,
+                            canonical_id: cand.canonical_id.clone(),
+                            name: cand.name.clone(),
+                            score: best_cps.score,
+                            runner_up_margin: cand_runner_up_margin,
+                            effective_margin: cand_non_family_margin,
                             visual_confidence,
                             icon_ambiguous,
                         });
                     }
-                    // Runner-up clearly beat winner on foreground color (disqualifying winner),
-                    // but cannot cleanly beat another rival or pass thresholds: fail closed.
-                    return SlotMatchOutcome::Unmatched;
+
+                    // Another candidate decisively beat the Pass-1 winner on color (disqualifying
+                    // winner), but could not cleanly separate from its own runner-up: fail closed.
+                    if best_ci != idx
+                        && best_rmse <= SAME_FAMILY_MAX_BEST_RMSE
+                        && (winner_rmse - best_rmse) >= SAME_FAMILY_MIN_RMSE_MARGIN
+                    {
+                        return SlotMatchOutcome::Unmatched;
+                    }
                 }
             }
         }
-        // Inconclusive color tie-break on narrow same-family pair: stay conservative.
+
+        // Inconclusive or skipped color tie-break on narrow same-family cluster: stay conservative.
         if effective_margin < thresholds.min_runner_up_margin {
             return SlotMatchOutcome::Unmatched;
         }
@@ -5513,6 +5671,61 @@ mod tests {
         assert!(
             locate_ritual_grid(&stash_frame).is_none(),
             "12x12 stash grid must be rejected by locate_ritual_grid"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn rejects_flush_left_12x12_guild_stash_grid() {
+        let width = 2560usize;
+        let height = 1440usize;
+        // Dark background matching PoE 2 stash/ritual dark theme (including header above y=260).
+        let mut rgba = [14u8, 14, 18, 255].repeat(width * height);
+        let ox = 30.0f64;
+        let oy = 260.0f64;
+        let cell = NOMINAL_CELL_PX_1440;
+        let x0 = ox.round() as usize;
+        let y0 = oy.round() as usize;
+        let x1 = (ox + 12.0 * cell).round() as usize;
+        let y1 = (oy + 12.0 * cell).round() as usize;
+
+        // Draw 12x12 Guild Stash gridlines flush against the left edge at (30, 260).
+        let line_px = [72u8, 66, 56, 255];
+        for k in 0..=12i32 {
+            let lx = (ox + f64::from(k) * cell).round() as usize;
+            for y in y0..=y1 {
+                let off = (y * width + lx) * 4;
+                rgba[off..off + 4].copy_from_slice(&line_px);
+            }
+            let ly = (oy + f64::from(k) * cell).round() as usize;
+            for x in x0..=x1 {
+                let off = (ly * width + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&line_px);
+            }
+        }
+
+        // Fill rows 10..12 with bright item art so `has_continuing_grid_row_below` alone cannot
+        // distinguish the top 10 rows from a 12x10 Ritual grid; `x_min` must reject it outright.
+        let y_r10 = (oy + 10.0 * cell).round() as usize;
+        for y in (y_r10 + 2)..y1 {
+            for x in (x0 + 2)..x1 {
+                let off = (y * width + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[110, 95, 78, 255]);
+            }
+        }
+
+        let guild_stash = FrameSnapshot {
+            width: width as u32,
+            height: height as u32,
+            rgba,
+        };
+        assert!(
+            locate_ritual_grid(&guild_stash).is_none(),
+            "flush-left 12x12 Guild Stash at (30, 260) must never match locate_ritual_grid"
         );
     }
 
@@ -7696,5 +7909,274 @@ mod tests {
             triple_res.is_none(),
             "when B disqualifies A on color but ties C, ABC must fail closed as Unmatched (never return A), got {triple_res:?}"
         );
+    }
+
+    fn synth_essence(core_rgb: [u8; 3]) -> FrameSnapshot {
+        let mut rgba = vec![0u8; 70 * 70 * 4];
+        for y in 0..70i32 {
+            for x in 0..70i32 {
+                let (dx, dy) = (x - 35, y - 35);
+                if dx.abs() * 2 + dy.abs() <= 46 && dy.abs() <= 26 {
+                    let off = ((y as usize) * 70 + (x as usize)) * 4;
+                    let px = if dx.abs() <= 4 && dy.abs() <= 8 {
+                        [core_rgb[0], core_rgb[1], core_rgb[2], 255]
+                    } else {
+                        let facet = (80 + ((x * 5 + y * 9) % 105)) as u8;
+                        [facet, facet, facet.saturating_add(6), 255]
+                    };
+                    rgba[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        }
+        FrameSnapshot {
+            width: 70,
+            height: 70,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn same_family_top8_rgb_chroma_tiebreak_resolves_four_way_essence_cluster() {
+        // Four iso-luminant crystal hues (~172 luma) so all 4 Essences cluster within <= 0.04 in
+        // Pass-1 score (3rd & 4th rivals well inside 0.08, where the old 2-rival tie-break failed).
+        let specs = [
+            (
+                "greater-essence-of-flames",
+                "Greater Essence of Flames",
+                [240, 155, 70],
+            ),
+            (
+                "greater-essence-of-the-body",
+                "Greater Essence of the Body",
+                [245, 130, 175],
+            ),
+            (
+                "greater-essence-of-enhancement",
+                "Greater Essence of Enhancement",
+                [195, 185, 65],
+            ),
+            (
+                "greater-essence-of-ice",
+                "Greater Essence of Ice",
+                [95, 195, 235],
+            ),
+        ];
+        let images: Vec<FrameSnapshot> = specs.iter().map(|s| synth_essence(s.2)).collect();
+        let templates: Vec<PreparedIcon> = specs
+            .iter()
+            .zip(images.iter())
+            .map(|(&(id, name, _), img)| {
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: id.to_owned(),
+                    name: name.to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: img.clone(),
+                })
+                .expect(id)
+            })
+            .collect();
+
+        let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
+        let resized = resize_region_box_area(&images[2], 0, 0, 70, 70, tw, th);
+        let padded = pad_edge_clamped(&resized, SHIFT_PAD);
+        let (padded_gray, padded_sobel) = compute_gray_and_sobel(&padded);
+        let (padded_rgba, _) = padded.rgba.as_chunks::<4>();
+        let mut scores: Vec<f32> = templates
+            .iter()
+            .map(|t| {
+                t.best_score_across_shifts(
+                    padded.width as usize,
+                    &padded_gray,
+                    &padded_sobel,
+                    padded_rgba,
+                    None,
+                )
+                .expect("score")
+                .score
+            })
+            .collect();
+        scores.sort_by(|a, b| b.total_cmp(a));
+        assert!(
+            scores[0] >= 0.74 && (scores[0] - scores[3]) <= 0.04,
+            "all 4 Essences must cluster within 0.04 (3rd & 4th inside 0.08), got {scores:?}"
+        );
+
+        let cfg = IconMatchConfig::default();
+        for (i, &(expected_id, _, _)) in specs.iter().enumerate() {
+            let m = match_slot_icon(&images[i], ItemSlotSize::ONE_BY_ONE, &templates, &cfg)
+                .unwrap_or_else(|| panic!("expected 4-way Essence match for {expected_id}"));
+            assert_eq!(
+                (m.canonical_id.as_str(), m.visual_confidence),
+                (expected_id, VisualConfidence::High)
+            );
+        }
+
+        // Red-tinted unaffordable Ritual slots distort chroma and must skip color tie-break.
+        let red_outcome = match_padded_patch_outcome(
+            &padded,
+            tw,
+            th,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            None,
+            &cfg,
+            SlotTint::Red,
+            None,
+        );
+        assert_eq!(red_outcome, SlotMatchOutcome::Unmatched);
+    }
+
+    #[test]
+    fn same_family_desaturated_flames_does_not_falsely_promote_enhancement_to_high() {
+        let specs = [
+            (
+                "greater-essence-of-flames",
+                "Greater Essence of Flames",
+                [240, 155, 70],
+            ),
+            (
+                "greater-essence-of-the-body",
+                "Greater Essence of the Body",
+                [245, 130, 175],
+            ),
+            (
+                "greater-essence-of-enhancement",
+                "Greater Essence of Enhancement",
+                [195, 185, 65],
+            ),
+            (
+                "greater-essence-of-ice",
+                "Greater Essence of Ice",
+                [95, 195, 235],
+            ),
+        ];
+        let images: Vec<FrameSnapshot> = specs.iter().map(|s| synth_essence(s.2)).collect();
+        let templates: Vec<PreparedIcon> = specs
+            .iter()
+            .zip(images.iter())
+            .map(|(&(id, name, _), img)| {
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: id.to_owned(),
+                    name: name.to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: img.clone(),
+                })
+                .expect(id)
+            })
+            .collect();
+
+        // Reduce saturation of Flames to 50% (preserving luma) — previously caused Top-8
+        // RGB+9×Chroma tie-break to falsely promote Enhancement to VisualConfidence::High.
+        let mut desat_flames = images[0].clone();
+        for px in desat_flames.rgba.as_chunks_mut::<4>().0 {
+            if px[3] == 0 {
+                continue;
+            }
+            let r = f32::from(px[0]);
+            let g = f32::from(px[1]);
+            let b = f32::from(px[2]);
+            let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            px[0] = (luma + 0.5 * (r - luma)).round().clamp(0.0, 255.0) as u8;
+            px[1] = (luma + 0.5 * (g - luma)).round().clamp(0.0, 255.0) as u8;
+            px[2] = (luma + 0.5 * (b - luma)).round().clamp(0.0, 255.0) as u8;
+        }
+
+        let cfg = IconMatchConfig::default();
+        let res_cluster =
+            match_slot_icon(&desat_flames, ItemSlotSize::ONE_BY_ONE, &templates, &cfg);
+        assert!(
+            res_cluster.as_ref().is_none_or(|m| {
+                !(m.canonical_id == "greater-essence-of-enhancement"
+                    && m.visual_confidence == VisualConfidence::High)
+            }),
+            "50%-desaturated Flames must NOT falsely promote Enhancement to High, got {res_cluster:?}"
+        );
+        assert!(
+            res_cluster
+                .as_ref()
+                .is_none_or(|m| m.canonical_id != "greater-essence-of-enhancement"),
+            "50%-desaturated Flames must not misidentify as Enhancement, got {res_cluster:?}"
+        );
+
+        let pair = [templates[0].clone(), templates[2].clone()];
+        let res_pair = match_slot_icon(&desat_flames, ItemSlotSize::ONE_BY_ONE, &pair, &cfg);
+        assert!(
+            res_pair
+                .as_ref()
+                .is_none_or(|m| m.canonical_id != "greater-essence-of-enhancement"),
+            "2-way Flames vs Enhancement on 50%-desaturated Flames must not return Enhancement, got {res_pair:?}"
+        );
+    }
+
+    #[test]
+    fn same_family_close_hue_greyscale_does_not_falsely_promote_muted_template_to_high() {
+        // Close-hue pair (`tmpl_cos >= 0.90`): vivid orange `[240, 155, 70]` vs muted warm tan
+        // `[190, 165, 150]`. Desaturating `[240, 155, 70]` to 0%, 20%, 30%, or 50% saturation
+        // must NEVER falsely promote `[190, 165, 150]` (or any match) to `VisualConfidence::High`.
+        let vivid_img = synth_essence([240, 155, 70]);
+        let muted_img = synth_essence([190, 165, 150]);
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "greater-essence-of-flames".to_owned(),
+                name: "Greater Essence of Flames".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: vivid_img.clone(),
+            })
+            .expect("vivid"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "greater-essence-of-battle".to_owned(),
+                name: "Greater Essence of Battle".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: muted_img.clone(),
+            })
+            .expect("muted"),
+        ];
+
+        let cfg = IconMatchConfig::default();
+        for (sat, must_not_be_battle) in
+            [(0.0f32, true), (0.20, false), (0.30, false), (0.50, true)]
+        {
+            let mut desat = vivid_img.clone();
+            for px in desat.rgba.as_chunks_mut::<4>().0 {
+                if px[3] == 0 {
+                    continue;
+                }
+                let (r, g, b) = (f32::from(px[0]), f32::from(px[1]), f32::from(px[2]));
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+                px[0] = (luma + sat * (r - luma)).round().clamp(0.0, 255.0) as u8;
+                px[1] = (luma + sat * (g - luma)).round().clamp(0.0, 255.0) as u8;
+                px[2] = (luma + sat * (b - luma)).round().clamp(0.0, 255.0) as u8;
+            }
+            let res = match_slot_icon(&desat, ItemSlotSize::ONE_BY_ONE, &templates, &cfg);
+            assert!(
+                res.as_ref()
+                    .is_none_or(|m| m.visual_confidence != VisualConfidence::High),
+                "{:.0}%-saturated [240,155,70] must NEVER return High, got {res:?}",
+                sat * 100.0
+            );
+            if must_not_be_battle {
+                assert!(
+                    res.as_ref()
+                        .is_none_or(|m| m.canonical_id != "greater-essence-of-battle"),
+                    "{:.0}%-saturated [240,155,70] must not misidentify as [190,165,150], got {res:?}",
+                    sat * 100.0
+                );
+            }
+        }
+
+        // Clean `[190, 165, 150]` still matches itself conservatively (Medium, never High, since
+        // it sits inside the desaturation shadow of close-hue vivid `[240, 155, 70]`).
+        let res_clean_muted =
+            match_slot_icon(&muted_img, ItemSlotSize::ONE_BY_ONE, &templates, &cfg)
+                .expect("clean [190,165,150] must still match");
+        assert_eq!(res_clean_muted.canonical_id, "greater-essence-of-battle");
+        assert_eq!(res_clean_muted.visual_confidence, VisualConfidence::Medium);
+
+        // Clean vivid `[240, 155, 70]` still matches itself at High confidence.
+        let res_clean_vivid =
+            match_slot_icon(&vivid_img, ItemSlotSize::ONE_BY_ONE, &templates, &cfg)
+                .expect("clean [240,155,70] must still match");
+        assert_eq!(res_clean_vivid.canonical_id, "greater-essence-of-flames");
+        assert_eq!(res_clean_vivid.visual_confidence, VisualConfidence::High);
     }
 }

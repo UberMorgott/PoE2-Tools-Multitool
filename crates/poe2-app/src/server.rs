@@ -8967,4 +8967,141 @@ mod trade_preview_tests {
         let _ = running.join_handle.await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::too_many_lines)]
+    async fn solve_endpoint_supports_safety_modes_and_returns_risk_and_hints() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_solve_safety_modes_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let running = start_server(dir.clone(), None).await.unwrap();
+        let base = format!("http://{}", running.addr);
+        let token = running.token.clone();
+        let client = reqwest::Client::new();
+
+        let snap = running.state.current_data_snapshot().unwrap();
+        let dto = build_item_catalog_dto("Wand", &snap.catalog, &snap.weights, &snap.prices, &dir);
+        let wand_base = &dto.bases[0];
+        let spell_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "spell_damage_+%")
+            .unwrap();
+        let cast_fam = dto
+            .families
+            .iter()
+            .find(|f| f.primary_stat_id == "base_cast_speed_+%")
+            .unwrap();
+
+        // 1. Safe mode + allow_forgemark_whittling=true on 1-mod target returns risk & deterministic_status.
+        let safe_body = serde_json::json!({
+            "item_class": "Wand",
+            "allowed_base_ids": [wand_base.base_id],
+            "ilvl": 82,
+            "auto_base": false,
+            "auto_ilvl": false,
+            "check_trade_bases": false,
+            "allow_fracturing": false,
+            "allow_desecration": false,
+            "rule_profile": "Patch10",
+            "safety_mode": "safe",
+            "allow_forgemark_whittling": true,
+            "max_states": 512,
+            "mc_rollouts": 500,
+            "required": [{
+                "mod_group": spell_fam.mod_group,
+                "min_tier": 1,
+                "max_tier": 3,
+                "min_roll_value": null
+            }]
+        });
+        let safe_json: serde_json::Value = client
+            .post(format!("{base}/api/solve"))
+            .header("X-Session-Token", &token)
+            .json(&safe_body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let safe_report = &safe_json["report"];
+        assert!(safe_report["deterministic_hints"].is_array());
+        assert!(safe_report["truncated_mechanics"].is_array());
+        let strategies = safe_report["strategies"].as_array().unwrap();
+        assert!(
+            !strategies.is_empty(),
+            "safe 1-mod solve should return strategies"
+        );
+        assert!(strategies[0]["max_step_loss_prob"].is_number());
+        assert!(strategies[0]["total_brick_prob"].is_number());
+        let steps = strategies[0]["plan_steps"].as_array().unwrap();
+        assert_ne!(steps.len(), 0);
+        assert!(steps[0]["risk"]["progress_prob"].is_number());
+        assert!(steps[0]["risk"]["loss_prob"].is_number());
+        assert!(steps[0]["risk"]["recoverable_miss_prob"].is_number());
+        assert!(steps[0]["risk"]["brick_prob"].is_number());
+
+        // 2. Deterministic mode on strict 2-mod T1 target returns HTTP 200 with honest
+        //    `deterministic_status` and `deterministic_hints` instead of falling back silently.
+        let det_body = serde_json::json!({
+            "item_class": "Wand",
+            "allowed_base_ids": [wand_base.base_id],
+            "ilvl": 82,
+            "auto_base": false,
+            "auto_ilvl": false,
+            "check_trade_bases": false,
+            "allow_fracturing": false,
+            "allow_desecration": false,
+            "rule_profile": "Patch10",
+            "safety_mode": "deterministic",
+            "allow_forgemark_whittling": true,
+            "max_states": 512,
+            "mc_rollouts": 500,
+            "required": [
+                {
+                    "mod_group": spell_fam.mod_group,
+                    "min_tier": 1,
+                    "max_tier": 1,
+                    "min_roll_value": null
+                },
+                {
+                    "mod_group": cast_fam.mod_group,
+                    "min_tier": 1,
+                    "max_tier": 1,
+                    "min_roll_value": null
+                }
+            ]
+        });
+        let det_json: serde_json::Value = client
+            .post(format!("{base}/api/solve"))
+            .header("X-Session-Token", &token)
+            .json(&det_body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let det_report = &det_json["report"];
+        assert!(
+            det_report["deterministic_status"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "deterministic solve must surface deterministic_status, got: {det_report}"
+        );
+        assert!(det_report["deterministic_hints"].is_array());
+        assert!(det_report["truncated_mechanics"].is_array());
+
+        running.state.request_shutdown();
+        let _ = running.join_handle.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

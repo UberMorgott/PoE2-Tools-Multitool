@@ -2458,6 +2458,8 @@ fn craft_net_v2_actively_guides_search_and_predicts_all_new_mechanics() {
         auto_base: false,
         check_trade_bases: false,
         use_neural_guide: true,
+        safety_mode: poe2_solver::CraftSafetyMode::Economic,
+        allow_forgemark_whittling: false,
         mc_rollouts: 200,
         max_states: 2_500,
     };
