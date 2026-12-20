@@ -64,3 +64,14 @@ These rules apply to every session and subagent working in `E:\DEV\poe`.
 - `crates/poe2-vision`: Passive WGC window capture + icon template matching from game dump + stack-digit OCR.
 - `crates/poe2-app`: Portable single binary (`axum` on `127.0.0.1:0`, `rust-embed` Vue 3 SPA, `tray-icon`, `WM_CLIPBOARDUPDATE`, `RegisterHotKey`).
 - `web/`: Vue 3 + TypeScript + Vite SPA (RU UI + EN/RU mod names).
+
+## 6. No GitHub Actions CI — Local Checks & Local Releases Only
+
+- **Do NOT use GitHub Actions CI** (no `.github/workflows/*.yml`). All verification (`qgate -All -Full`) runs strictly on the local machine.
+- **Local release procedure** (staged in `D:\TMP\temp\hinekora-release\`, deleted after upload):
+  1. Build embedded SPA (`npm --prefix web run type-check && npm --prefix web run build`) and pass `qgate -All -Full` locally.
+  2. Build portable stripped static-CRT binary:
+     `RUSTFLAGS='-C target-feature=+crt-static -C link-arg=/DEBUG:NONE -C link-arg=/NOCOFFGRPINFO' cargo build --release --locked --target x86_64-pc-windows-msvc -p poe2-app`
+  3. Verify zero dynamic MSVC/UCRT imports and zero PDB/CodeView info via `dumpbin /imports` and `dumpbin /headers`.
+  4. Copy to `Hinekora.exe`, compress with local `upx --best --lzma` (`upx 5.3.1`) + `upx -t`, and smoke-test `--no-tray --no-browser --no-auto-dump --no-auto-sync --print-url` against `/api/health`.
+  5. Write post-UPX UTF-8 (no BOM) `SHA256SUMS.txt` (`<lowercase-sha256>  Hinekora.exe`), push tag `vX.Y.Z`, publish directly via `gh release create vX.Y.Z Hinekora.exe SHA256SUMS.txt`, and clean up `D:\TMP\temp\hinekora-release\`.
