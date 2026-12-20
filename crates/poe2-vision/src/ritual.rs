@@ -537,6 +537,57 @@ impl GridMaps {
         clippy::cast_precision_loss,
         clippy::too_many_arguments
     )]
+    fn has_continuing_grid_row_above_at(
+        &self,
+        ox: f64,
+        oy: f64,
+        cell_w: f64,
+        cell_h: f64,
+        x0: usize,
+        x1: usize,
+        y0: usize,
+        slack: usize,
+        row_offset: usize,
+    ) -> bool {
+        let off = row_offset as f64;
+        if oy < off * cell_h + (slack as f64) {
+            return false;
+        }
+        let y_lo = (oy - off * cell_h).round() as usize;
+        let y_hi = if row_offset == 1 {
+            y0
+        } else {
+            (oy - ((row_offset - 1) as f64) * cell_h).round() as usize
+        };
+        if y_hi <= y_lo + 4 || y_hi >= self.h {
+            return false;
+        }
+        if self.dark_frac(x0, y_lo, x1, y_hi) < 0.45 {
+            return false;
+        }
+        let grid_w = (x1 - x0).max(1) as f64;
+        let mut h_best = 0u32;
+        for dy in y_lo.saturating_sub(slack)..=(y_lo + slack).min(self.h - 1) {
+            h_best = h_best.max(self.h_seg(dy, x0, x1));
+        }
+        if f64::from(h_best) / grid_w < 6.0 {
+            return false;
+        }
+        let mut v_active = 0usize;
+        for k in 1..usize::from(RITUAL_GRID_COLS) {
+            let lx = (ox + (k as f64) * cell_w).round() as usize;
+            let mut best = 0u32;
+            for dx in lx.saturating_sub(slack)..=(lx + slack).min(self.w - 1) {
+                best = best.max(self.v_seg(dx, y_lo, y_hi));
+            }
+            if f64::from(best) / cell_h >= 6.0 {
+                v_active += 1;
+            }
+        }
+        v_active >= 6
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn has_continuing_grid_row_above(
         &self,
         ox: f64,
@@ -548,36 +599,10 @@ impl GridMaps {
         y0: usize,
         slack: usize,
     ) -> bool {
-        if oy < cell_h + (slack as f64) {
-            return false;
-        }
-        let y_rm1 = (oy - cell_h).round() as usize;
-        if y0 <= y_rm1 + 4 {
-            return false;
-        }
-        if self.dark_frac(x0, y_rm1, x1, y0) < 0.45 {
-            return false;
-        }
-        let grid_w = (x1 - x0).max(1) as f64;
-        let mut hm1 = 0u32;
-        for dy in y_rm1.saturating_sub(slack)..=(y_rm1 + slack).min(self.h - 1) {
-            hm1 = hm1.max(self.h_seg(dy, x0, x1));
-        }
-        if f64::from(hm1) / grid_w < 6.0 {
-            return false;
-        }
-        let mut v_active = 0usize;
-        for k in 1..usize::from(RITUAL_GRID_COLS) {
-            let lx = (ox + (k as f64) * cell_w).round() as usize;
-            let mut best = 0u32;
-            for dx in lx.saturating_sub(slack)..=(lx + slack).min(self.w - 1) {
-                best = best.max(self.v_seg(dx, y_rm1, y0));
-            }
-            if f64::from(best) / cell_h >= 6.0 {
-                v_active += 1;
-            }
-        }
-        v_active >= 6
+        // Check both 1 and 2 rows above `y0` so a 12x12 WAR SPOILS panel whose second row is
+        // occluded by a hover tooltip is still rejected by its unoccluded top grid row.
+        self.has_continuing_grid_row_above_at(ox, oy, cell_w, cell_h, x0, x1, y0, slack, 1)
+            || self.has_continuing_grid_row_above_at(ox, oy, cell_w, cell_h, x0, x1, y0, slack, 2)
     }
 }
 
@@ -3561,35 +3586,67 @@ fn should_run_phase_refinement(
         && !is_high_grade_shared_match(base, thresholds)
 }
 
-struct PhaseRefinementAcc {
+#[inline]
+fn is_phase_eligible_match(outcome: &SlotMatchOutcome, thresholds: &SlotMatchThresholds) -> bool {
+    is_clean_high_match(outcome) || is_high_grade_shared_match(outcome, thresholds)
+}
+
+fn is_same_phase_identity(templates: &[PreparedIcon], id_a: &str, id_b: &str) -> bool {
+    if id_a == id_b {
+        return true;
+    }
+    let Some(a) = templates
+        .iter()
+        .find(|t| t.slot_size == ItemSlotSize::ONE_BY_ONE && t.canonical_id == id_a)
+    else {
+        return false;
+    };
+    let Some(b) = templates
+        .iter()
+        .find(|t| t.slot_size == ItemSlotSize::ONE_BY_ONE && t.canonical_id == id_b)
+    else {
+        return false;
+    };
+    matches!(
+        (a.tiered_info(), b.tiered_info()),
+        (Some(ta), Some(tb)) if ta.family == tb.family
+    ) && a.has_same_art(b)
+}
+
+struct PhaseRefinementAcc<'a> {
+    templates: &'a [PreparedIcon],
+    thresholds: &'a SlotMatchThresholds,
     best: Option<IconMatch>,
     best_conflicting_id_score: f32,
 }
 
-impl PhaseRefinementAcc {
-    const fn new() -> Self {
+impl<'a> PhaseRefinementAcc<'a> {
+    const fn new(templates: &'a [PreparedIcon], thresholds: &'a SlotMatchThresholds) -> Self {
         Self {
+            templates,
+            thresholds,
             best: None,
             best_conflicting_id_score: f32::NEG_INFINITY,
         }
     }
 
     fn record(&mut self, candidate: SlotMatchOutcome) {
-        if !is_clean_high_match(&candidate) {
+        if !is_phase_eligible_match(&candidate, self.thresholds) {
             return;
         }
         let SlotMatchOutcome::Matched(cand) = candidate else {
             return;
         };
         if let Some(ref cur) = self.best {
-            let same_id = cand.canonical_id == cur.canonical_id;
+            let same_identity =
+                is_same_phase_identity(self.templates, &cand.canonical_id, &cur.canonical_id);
             let better = cand
                 .score
                 .total_cmp(&cur.score)
                 .then_with(|| cand.effective_margin.total_cmp(&cur.effective_margin))
                 .then_with(|| cand.runner_up_margin.total_cmp(&cur.runner_up_margin))
                 .is_gt();
-            if same_id {
+            if same_identity {
                 if better {
                     self.best = Some(cand);
                 }
@@ -3614,8 +3671,8 @@ impl PhaseRefinementAcc {
         }
         let mut conflicting_score = self.best_conflicting_id_score;
         if let SlotMatchOutcome::Matched(ref base_m) = base
-            && is_clean_high_match(&base)
-            && base_m.canonical_id != best.canonical_id
+            && is_phase_eligible_match(&base, self.thresholds)
+            && !is_same_phase_identity(self.templates, &base_m.canonical_id, &best.canonical_id)
         {
             conflicting_score = conflicting_score.max(base_m.score);
         }
@@ -3679,7 +3736,7 @@ pub(crate) fn match_slot_icon_in_frame_with_bank_outcome(
         return base;
     }
 
-    let mut acc = PhaseRefinementAcc::new();
+    let mut acc = PhaseRefinementAcc::new(bank.templates(), &config.one_by_one);
     for (dx, dy) in SOURCE_PHASE_SHIFTS {
         let (outcome, _) = eval_phase(dx, dy);
         acc.record(outcome);
@@ -3755,7 +3812,7 @@ fn match_slot_icon_in_frame_outcome(
         None
     };
 
-    let mut acc = PhaseRefinementAcc::new();
+    let mut acc = PhaseRefinementAcc::new(templates, &config.one_by_one);
     for (dx, dy) in SOURCE_PHASE_SHIFTS {
         let shifted = resample_padded_from_frame_shifted(frame, rect, dx, dy, tw, th, SHIFT_PAD);
         let outcome = match_padded_patch_outcome(
@@ -3854,7 +3911,7 @@ fn match_slot_icon_outcome(
         width: slot_patch.width,
         height: slot_patch.height,
     };
-    let mut acc = PhaseRefinementAcc::new();
+    let mut acc = PhaseRefinementAcc::new(templates, &config.one_by_one);
     for (dx, dy) in SOURCE_PHASE_SHIFTS {
         let shifted =
             resample_padded_from_frame_shifted(slot_patch, full_rect, dx, dy, tw, th, SHIFT_PAD);
@@ -3978,6 +4035,14 @@ fn same_visual_family(a: &PreparedIcon, b: &PreparedIcon) -> bool {
     })
 }
 
+#[inline]
+fn is_rune_pair(a: &PreparedIcon, b: &PreparedIcon) -> bool {
+    a.slot_size == ItemSlotSize::ONE_BY_ONE
+        && b.slot_size == ItemSlotSize::ONE_BY_ONE
+        && contains_ascii_ignore_case(&a.name, "rune")
+        && contains_ascii_ignore_case(&b.name, "rune")
+}
+
 const SAME_FAMILY_TOP_K: usize = 8;
 const SAME_FAMILY_SCORE_WINDOW: f32 = 0.12;
 const SAME_FAMILY_MAX_BEST_RMSE: f32 = 55.0;
@@ -3988,6 +4053,10 @@ const SAME_FAMILY_MAX_CHROMA_REL_ERR: f32 = 0.45;
 const SAME_FAMILY_CHROMA_FLOOR: f32 = 24.0;
 const SAME_FAMILY_MAX_HUE_DIST: f32 = 0.12;
 const SAME_FAMILY_MIN_HUE_MARGIN: f32 = 0.02;
+const SAME_FAMILY_RUNE_NEAR_EQUAL_MIN_INFO_PX: u32 = 6;
+const SAME_FAMILY_RUNE_NEAR_EQUAL_MIN_CHROMA: f32 = 80.0;
+const SAME_FAMILY_RUNE_NEAR_EQUAL_MIN_RATIO: f32 = 0.95;
+const SAME_FAMILY_RUNE_NEAR_EQUAL_MIN_RMSE_MARGIN: f32 = 2.0;
 
 /// Returns `true` when two `1x1` templates have genuinely distinct colors on at least
 /// `OMEN_MIN_INFORMATIVE_PIXELS` shared mask pixels, preventing near-identical shade twins
@@ -4033,7 +4102,11 @@ enum SameFamilyColorVerdict {
 /// a strict hue margin over `rival` whenever the two templates differ in hue. When a pair shares
 /// nearly the same hue and `cand` is less saturated than `rival`, `cand` lies inside `rival`'s
 /// desaturation shadow and is capped at [`SameFamilyColorVerdict::MediumOnly`].
-#[allow(clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
 fn same_family_pair_color_verified(
     padded_w: usize,
     padded_rgba: &[[u8; 4]],
@@ -4042,6 +4115,7 @@ fn same_family_pair_color_verified(
     cand: &PreparedIcon,
     rival: &PreparedIcon,
     dynamic_excl: Option<&[bool]>,
+    rmse_margin: f32,
 ) -> SameFamilyColorVerdict {
     if cand.width != rival.width || cand.height != rival.height {
         return SameFamilyColorVerdict::High;
@@ -4139,9 +4213,20 @@ fn same_family_pair_color_verified(
     }
     // Close-hue pair (differing only in saturation/shade): a lower-chroma candidate sits inside
     // its vivid rival's desaturation shadow (e.g. 20-30% desaturated Flames ≈ Battle), so never
-    // promote it to High.
+    // promote it to High — except vivid same-family Rune pairs with nearly identical chroma
+    // (>= 80 mean chroma each, ratio >= 0.95, >= 6 informative pixels) and decisive RMSE lead.
     if cand_chroma_sum < rival_chroma_sum {
-        return SameFamilyColorVerdict::MediumOnly;
+        let cand_mean_chroma = cand_chroma_sum * inv_cnt;
+        let rival_mean_chroma = rival_chroma_sum * inv_cnt;
+        let allow_vivid_rune_exception = is_rune_pair(cand, rival)
+            && info_cnt >= SAME_FAMILY_RUNE_NEAR_EQUAL_MIN_INFO_PX
+            && cand_mean_chroma >= SAME_FAMILY_RUNE_NEAR_EQUAL_MIN_CHROMA
+            && rival_mean_chroma >= SAME_FAMILY_RUNE_NEAR_EQUAL_MIN_CHROMA
+            && (cand_mean_chroma / rival_mean_chroma) >= SAME_FAMILY_RUNE_NEAR_EQUAL_MIN_RATIO
+            && rmse_margin >= SAME_FAMILY_RUNE_NEAR_EQUAL_MIN_RMSE_MARGIN;
+        if !allow_vivid_rune_exception {
+            return SameFamilyColorVerdict::MediumOnly;
+        }
     }
     SameFamilyColorVerdict::High
 }
@@ -4640,6 +4725,7 @@ fn match_scored_patch_outcome(
                             cand,
                             &templates[oi],
                             dynamic_excl_slice,
+                            rmse_margin,
                         ) {
                             SameFamilyColorVerdict::High => {}
                             SameFamilyColorVerdict::MediumOnly => color_allow_high = false,
@@ -9257,6 +9343,7 @@ mod tests {
         clippy::too_many_lines
     )]
     fn phase_refinement_rejects_cross_phase_conflicting_canonical_id_ties() {
+        let cfg = IconMatchConfig::default();
         let mk_high = |id: &str, score: f32, margin: f32| {
             SlotMatchOutcome::Matched(IconMatch {
                 canonical_id: id.to_owned(),
@@ -9276,7 +9363,7 @@ mod tests {
             [mk_high("item-a", 0.87, 0.15), mk_high("item-b", 0.85, 0.15)],
             [mk_high("item-b", 0.85, 0.15), mk_high("item-a", 0.87, 0.15)],
         ] {
-            let mut acc = PhaseRefinementAcc::new();
+            let mut acc = PhaseRefinementAcc::new(&[], &cfg.one_by_one);
             for outcome in pair {
                 acc.record(outcome);
             }
@@ -9294,7 +9381,7 @@ mod tests {
             [mk_high("item-a", 0.89, 0.16), mk_high("item-b", 0.85, 0.18)],
             [mk_high("item-b", 0.85, 0.18), mk_high("item-a", 0.89, 0.16)],
         ] {
-            let mut acc = PhaseRefinementAcc::new();
+            let mut acc = PhaseRefinementAcc::new(&[], &cfg.one_by_one);
             for outcome in pair {
                 acc.record(outcome);
             }
@@ -9309,7 +9396,7 @@ mod tests {
             [mk_high("item-a", 0.86, 0.12), mk_high("item-a", 0.86, 0.19)],
             [mk_high("item-a", 0.86, 0.19), mk_high("item-a", 0.86, 0.12)],
         ] {
-            let mut acc = PhaseRefinementAcc::new();
+            let mut acc = PhaseRefinementAcc::new(&[], &cfg.one_by_one);
             for outcome in pair {
                 acc.record(outcome);
             }
@@ -9397,7 +9484,6 @@ mod tests {
         })
         .expect("prepare horizontal tie template");
 
-        let cfg = IconMatchConfig::default();
         let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
 
         for templates in [
@@ -9626,14 +9712,14 @@ mod tests {
 
         // 3. Accumulator upgrades to strictly higher-scoring true Rune (>= base + 0.03),
         //    and rejects a conflicting ID within PHASE_CROSS_ID_MIN_MARGIN (0.03) of base.
-        let mut upgrade_acc = PhaseRefinementAcc::new();
+        let mut upgrade_acc = PhaseRefinementAcc::new(&[], &cfg.one_by_one);
         upgrade_acc.record(mk_high("greater-storm-rune", 0.955, 0.122, 0.122));
         assert!(matches!(
             upgrade_acc.finish(tiebreak_high.clone(), 0.807),
             SlotMatchOutcome::Matched(ref m) if m.canonical_id == "greater-storm-rune"
         ));
 
-        let mut close_conflict_acc = PhaseRefinementAcc::new();
+        let mut close_conflict_acc = PhaseRefinementAcc::new(&[], &cfg.one_by_one);
         close_conflict_acc.record(mk_high("greater-storm-rune", 0.825, 0.110, 0.110));
         assert!(matches!(
             close_conflict_acc.finish(tiebreak_high, 0.807),
@@ -9778,5 +9864,554 @@ mod tests {
                 "phase refinement (desert_tint={desert_tint:?}) must recover greater-storm-rune at 1.0, got {refined:?}"
             );
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
+    fn phase_refinement_rescues_tiered_shared_art_and_rejects_non_sibling_conflicts() {
+        let cfg = IconMatchConfig::default();
+
+        // 48x48 tiered orb: solid bright gold core + 2px phase-sensitive checkerboard outer ring.
+        // At (0, 0) shifted (+1, +1), the 2px ring cancels so base_top falls in [0.50, 0.74);
+        // at (+1, +1) phase shift, the pattern aligns and reaches score ~ 1.0.
+        let mut orb_rgba = vec![0u8; 48 * 48 * 4];
+        let mut divine_rgba = vec![0u8; 48 * 48 * 4];
+        for y in 0..48i32 {
+            for x in 0..48i32 {
+                let dx = x - 24;
+                let dy = y - 24;
+                let r2 = dx * dx + dy * dy;
+                if r2 > 19 * 19 {
+                    continue;
+                }
+                let off = ((y as usize) * 48 + (x as usize)) * 4;
+                let orb_px = if r2 <= 11 * 11 {
+                    [220u8, 175, 65, 255]
+                } else if ((x as usize) / 2 + (y as usize) / 2).is_multiple_of(2) {
+                    [150, 127, 90, 255]
+                } else {
+                    [40, 17, 0, 255]
+                };
+                orb_rgba[off..off + 4].copy_from_slice(&orb_px);
+
+                let div_px = if (r2 - 121).abs() <= 45 {
+                    [70u8, 185, 240, 255]
+                } else {
+                    [35, 75, 130, 255]
+                };
+                divine_rgba[off..off + 4].copy_from_slice(&div_px);
+            }
+        }
+        let orb_img = FrameSnapshot {
+            width: 48,
+            height: 48,
+            rgba: orb_rgba,
+        };
+        let divine_img = FrameSnapshot {
+            width: 48,
+            height: 48,
+            rgba: divine_rgba,
+        };
+
+        let exalted = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "exalted".to_owned(),
+            name: "Exalted Orb".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: orb_img.clone(),
+        })
+        .expect("prepare exalted")
+        .with_icon_ambiguous(true);
+        let greater_exalted = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "greater-exalted".to_owned(),
+            name: "Greater Exalted Orb".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: orb_img.clone(),
+        })
+        .expect("prepare greater exalted")
+        .with_icon_ambiguous(true);
+        let divine = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "divine-orb".to_owned(),
+            name: "Divine Orb".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: divine_img,
+        })
+        .expect("prepare divine");
+        let twin_a = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "twin-alpha".to_owned(),
+            name: "Twin Alpha".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: orb_img.clone(),
+        })
+        .expect("prepare twin alpha")
+        .with_icon_ambiguous(true);
+        let twin_b = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "twin-beta".to_owned(),
+            name: "Twin Beta".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: orb_img.clone(),
+        })
+        .expect("prepare twin beta")
+        .with_icon_ambiguous(true);
+
+        let templates_tiered = vec![exalted, greater_exalted, divine];
+        let templates_nontiered = vec![twin_a, twin_b];
+
+        let mk_shared = |id: &str, score: f32, eff_margin: f32| {
+            SlotMatchOutcome::Matched(IconMatch {
+                canonical_id: id.to_owned(),
+                name: id.to_owned(),
+                score,
+                runner_up_margin: 0.0,
+                effective_margin: eff_margin,
+                visual_confidence: VisualConfidence::Medium,
+                icon_ambiguous: true,
+            })
+        };
+        let mk_clean_high = |id: &str, score: f32, margin: f32| {
+            SlotMatchOutcome::Matched(IconMatch {
+                canonical_id: id.to_owned(),
+                name: id.to_owned(),
+                score,
+                runner_up_margin: margin,
+                effective_margin: margin,
+                visual_confidence: VisualConfidence::High,
+                icon_ambiguous: false,
+            })
+        };
+
+        // 1. Same-family same-art tiered siblings do not conflict and keep icon_ambiguous intact.
+        for pair in [
+            [
+                mk_shared("exalted", 0.85, 0.14),
+                mk_shared("greater-exalted", 0.86, 0.14),
+            ],
+            [
+                mk_shared("greater-exalted", 0.86, 0.14),
+                mk_shared("exalted", 0.85, 0.14),
+            ],
+        ] {
+            let mut acc = PhaseRefinementAcc::new(&templates_tiered, &cfg.one_by_one);
+            for outcome in pair {
+                acc.record(outcome);
+            }
+            assert!(matches!(
+                acc.finish(SlotMatchOutcome::Unmatched, 0.62),
+                SlotMatchOutcome::Matched(ref m)
+                    if m.canonical_id == "greater-exalted" && m.icon_ambiguous
+            ));
+        }
+
+        // 2. Non-sibling ID within PHASE_CROSS_ID_MIN_MARGIN still triggers conflict rejection.
+        for pair in [
+            [
+                mk_shared("greater-exalted", 0.86, 0.14),
+                mk_clean_high("divine-orb", 0.85, 0.14),
+            ],
+            [
+                mk_clean_high("divine-orb", 0.85, 0.14),
+                mk_shared("greater-exalted", 0.86, 0.14),
+            ],
+        ] {
+            let mut acc = PhaseRefinementAcc::new(&templates_tiered, &cfg.one_by_one);
+            for outcome in pair {
+                acc.record(outcome);
+            }
+            assert!(matches!(
+                acc.finish(SlotMatchOutcome::Unmatched, 0.62),
+                SlotMatchOutcome::Unmatched
+            ));
+        }
+
+        // 3. Non-tiered same-art twins still trigger conflict rejection.
+        let mut nontiered_acc = PhaseRefinementAcc::new(&templates_nontiered, &cfg.one_by_one);
+        nontiered_acc.record(mk_shared("twin-alpha", 0.86, 0.14));
+        nontiered_acc.record(mk_shared("twin-beta", 0.85, 0.14));
+        assert!(matches!(
+            nontiered_acc.finish(SlotMatchOutcome::Unmatched, 0.62),
+            SlotMatchOutcome::Unmatched
+        ));
+
+        // 4. End-to-end ±1px rescue of tiered shared-art orb shifted by (+1, +1) inside a 96x96 frame.
+        let rect = Rect {
+            x: 20,
+            y: 20,
+            width: 48,
+            height: 48,
+        };
+        let mut frame = FrameSnapshot {
+            width: 96,
+            height: 96,
+            rgba: [12u8, 12, 16, 255].repeat(96 * 96),
+        };
+        for y in 0..48usize {
+            for x in 0..48usize {
+                let soff = (y * 48 + x) * 4;
+                if orb_img.rgba[soff + 3] >= 128 {
+                    let doff = ((21 + y) * 96 + (21 + x)) * 4;
+                    frame.rgba[doff..doff + 4].copy_from_slice(&orb_img.rgba[soff..soff + 4]);
+                }
+            }
+        }
+
+        let bank = PreparedIconBank::new(templates_tiered.clone(), true);
+        let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
+        let base_padded = resample_padded_from_frame(&frame, rect, tw, th, SHIFT_PAD);
+        let (base_out, base_top) = match_padded_patch_outcome_with_top_score(
+            &base_padded,
+            tw,
+            th,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates_tiered,
+            None,
+            &cfg,
+            SlotTint::Unknown,
+            Some(bank.omen_index()),
+        );
+        assert!(
+            base_top >= PHASE_REFINE_MIN_BASE_SCORE
+                && !is_high_grade_shared_match(&base_out, &cfg.one_by_one),
+            "precondition: (0,0) must enter phase refinement as non-high-grade match, got top={base_top}, out={base_out:?}"
+        );
+
+        let refined = match_slot_icon_in_frame_with_bank_outcome(
+            &frame,
+            rect,
+            ItemSlotSize::ONE_BY_ONE,
+            &bank,
+            &cfg,
+            SlotTint::Unknown,
+        );
+        assert!(
+            matches!(
+                refined,
+                SlotMatchOutcome::Matched(ref m)
+                    if matches!(m.canonical_id.as_str(), "exalted" | "greater-exalted")
+                        && m.icon_ambiguous
+                        && m.score >= cfg.one_by_one.high_score
+                        && m.effective_margin >= cfg.one_by_one.high_runner_up_margin
+                        && m.score > base_top
+            ),
+            "phase refinement must rescue high-grade shared tiered orb with icon_ambiguous intact, got {refined:?}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::too_many_lines
+    )]
+    fn locate_ritual_grid_rejects_war_spoils_12x12_with_row1_tooltip_occlusion() {
+        let draw_grid = |frame: &mut FrameSnapshot, ox: u32, oy: u32, cols: u8, rows: u8| {
+            let gw = (NOMINAL_CELL_PX_1440 * f64::from(cols)).round() as u32;
+            let gh = (NOMINAL_CELL_PX_1440 * f64::from(rows)).round() as u32;
+            let stride = (frame.width as usize) * 4;
+            for y in oy..(oy + gh).min(frame.height) {
+                for x in ox..(ox + gw).min(frame.width) {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[10, 10, 12, 255]);
+                }
+            }
+            for c in 0..=u32::from(cols) {
+                let lx = ox + (f64::from(c) * NOMINAL_CELL_PX_1440).round() as u32;
+                if lx < frame.width {
+                    for y in oy..=(oy + gh).min(frame.height - 1) {
+                        let off = (y as usize) * stride + (lx as usize) * 4;
+                        frame.rgba[off..off + 4].copy_from_slice(&[68, 62, 54, 255]);
+                    }
+                }
+            }
+            for r in 0..=u32::from(rows) {
+                let ly = oy + (f64::from(r) * NOMINAL_CELL_PX_1440).round() as u32;
+                if ly < frame.height {
+                    for x in ox..=(ox + gw).min(frame.width - 1) {
+                        let off = (ly as usize) * stride + (x as usize) * 4;
+                        frame.rgba[off..off + 4].copy_from_slice(&[68, 62, 54, 255]);
+                    }
+                }
+            }
+        };
+
+        // 1. 12x12 WAR SPOILS grid at (414, 205) with row 1 fully occluded by a dark hover tooltip:
+        //    row 2..11 looks like a 12x10 grid with a dark band directly above it, but row 0 at
+        //    `y0 - 2*cell_h` still reveals the continuing 12-column grid and must reject Ritual.
+        let mut war_spoils = FrameSnapshot {
+            width: 2560,
+            height: 1440,
+            rgba: [28u8, 25, 22, 255].repeat(2560 * 1440),
+        };
+        draw_grid(&mut war_spoils, 414, 205, 12, 12);
+        let row1_top = 205 + NOMINAL_CELL_PX_1440.round() as u32 + 2;
+        let row1_bot = 205 + (2.0 * NOMINAL_CELL_PX_1440).round() as u32 - 2;
+        let stride = 2560usize * 4;
+        for y in row1_top..row1_bot {
+            for x in 412..1260usize {
+                let off = (y as usize) * stride + x * 4;
+                war_spoils.rgba[off..off + 4].copy_from_slice(&[12, 12, 16, 255]);
+            }
+        }
+
+        let maps = GridMaps::build(&war_spoils);
+        let oy_row2 = 205.0 + 2.0 * NOMINAL_CELL_PX_1440;
+        let x0 = 414usize;
+        let x1 = x0 + (12.0 * NOMINAL_CELL_PX_1440).round() as usize;
+        let y0 = oy_row2.round() as usize;
+        assert!(
+            !maps.has_continuing_grid_row_above_at(
+                414.0,
+                oy_row2,
+                NOMINAL_CELL_PX_1440,
+                NOMINAL_CELL_PX_1440,
+                x0,
+                x1,
+                y0,
+                2,
+                1,
+            ),
+            "precondition: occluded row 1 must not trigger offset-1 check"
+        );
+        assert!(
+            maps.has_continuing_grid_row_above_at(
+                414.0,
+                oy_row2,
+                NOMINAL_CELL_PX_1440,
+                NOMINAL_CELL_PX_1440,
+                x0,
+                x1,
+                y0,
+                2,
+                2,
+            ),
+            "unoccluded row 0 at y0 - 2*cell_h must trigger offset-2 continuing-row rejection"
+        );
+        assert!(
+            locate_ritual_grid(&war_spoils).is_none(),
+            "12x12 WAR SPOILS with row-1 tooltip occlusion must not match as 12x10 Ritual grid"
+        );
+
+        // 2. Real 12x10 Ritual FAVOURS grid with dark Tribute bar + FAVOURS title header above
+        //    at y0 - 2*cell_h (no 12-column grid dividers) must still be detected cleanly.
+        let mut ritual = FrameSnapshot {
+            width: 2560,
+            height: 1440,
+            rgba: [28u8, 25, 22, 255].repeat(2560 * 1440),
+        };
+        draw_grid(&mut ritual, 414, 345, 12, 10);
+        for y in 248..330usize {
+            for x in 414..1256usize {
+                let off = y * stride + x * 4;
+                ritual.rgba[off..off + 4].copy_from_slice(&[12, 12, 15, 255]);
+            }
+        }
+        // Decorative FAVOURS header band around y0 - 2*cell_h (horizontal trim + centered text).
+        for x in 414..1256usize {
+            let off = 205 * stride + x * 4;
+            ritual.rgba[off..off + 4].copy_from_slice(&[72, 64, 52, 255]);
+        }
+        for y in 215..238usize {
+            for x in 760..910usize {
+                if (x / 10).is_multiple_of(2) {
+                    let off = y * stride + x * 4;
+                    ritual.rgba[off..off + 4].copy_from_slice(&[140, 122, 92, 255]);
+                }
+            }
+        }
+        let detected =
+            locate_ritual_grid(&ritual).expect("real 12x10 Ritual grid must still match");
+        assert!((detected.bounds.x as i32 - 414).abs() <= 3);
+        assert!((detected.bounds.y as i32 - 345).abs() <= 3);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn same_family_rune_vivid_near_equal_chroma_exception() {
+        let make_icon =
+            |id: &str, name: &str, sigil_count: usize, sigil_rgb: &dyn Fn(usize) -> [u8; 3]| {
+                let mut rgba = vec![0u8; 24 * 24 * 4];
+                for y in 2..22usize {
+                    for x in 2..22usize {
+                        let off = (y * 24 + x) * 4;
+                        let base = if (x + y).is_multiple_of(2) {
+                            [75u8, 75, 80, 255]
+                        } else {
+                            [115u8, 115, 120, 255]
+                        };
+                        rgba[off..off + 4].copy_from_slice(&base);
+                    }
+                }
+                // Place informative sigil pixels in x in 4..15, y in 11..13 (22 pixels, strictly
+                // inside the eroded mask and outside both 1x1 corner exclusion masks).
+                let mut placed = 0usize;
+                'outer: for y in 11..13usize {
+                    for x in 4..15usize {
+                        if placed >= sigil_count {
+                            break 'outer;
+                        }
+                        let rgb = sigil_rgb(placed);
+                        let off = (y * 24 + x) * 4;
+                        rgba[off..off + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                        placed += 1;
+                    }
+                }
+                let img = FrameSnapshot {
+                    width: 24,
+                    height: 24,
+                    rgba,
+                };
+                let prep = PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: id.to_owned(),
+                    name: name.to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: img.clone(),
+                })
+                .expect("prepare test icon");
+                (img, prep)
+            };
+
+        let make_padded = |img: &FrameSnapshot| -> Vec<[u8; 4]> {
+            let mut padded = vec![[12u8, 12, 16, 255]; 28 * 28];
+            let (src, _) = img.rgba.as_chunks::<4>();
+            for y in 0..24usize {
+                for x in 0..24usize {
+                    padded[(y + 2) * 28 + (x + 2)] = src[y * 24 + x];
+                }
+            }
+            padded
+        };
+
+        // 1. Vivid Rune pair: cand mean chroma = 100.0 vs rival mean chroma ≈ 101.23 (17x101 + 5x102),
+        //    info_cnt = 22, rmse_margin = 3.73 -> allowed to promote to High.
+        let (cand_img, cand_rune) =
+            make_icon("lesser-vivid-rune", "Lesser Vivid Rune", 22, &|_| {
+                [150, 50, 50]
+            });
+        let (_, rival_rune) = make_icon("greater-vivid-rune", "Greater Vivid Rune", 22, &|i| {
+            if i < 17 {
+                [210, 109, 109]
+            } else {
+                [211, 109, 109]
+            }
+        });
+        let padded_cand = make_padded(&cand_img);
+        assert_eq!(
+            same_family_pair_color_verified(
+                28,
+                &padded_cand,
+                2,
+                2,
+                &cand_rune,
+                &rival_rune,
+                None,
+                3.73,
+            ),
+            SameFamilyColorVerdict::High
+        );
+
+        // 2. Non-Rune pair (identical pixels, Essence names) -> stays MediumOnly.
+        let (_, cand_ess) = make_icon("lesser-vivid-essence", "Lesser Vivid Essence", 22, &|_| {
+            [150, 50, 50]
+        });
+        let (_, rival_ess) =
+            make_icon("greater-vivid-essence", "Greater Vivid Essence", 22, &|i| {
+                if i < 17 {
+                    [210, 109, 109]
+                } else {
+                    [211, 109, 109]
+                }
+            });
+        assert_eq!(
+            same_family_pair_color_verified(
+                28,
+                &padded_cand,
+                2,
+                2,
+                &cand_ess,
+                &rival_ess,
+                None,
+                3.73,
+            ),
+            SameFamilyColorVerdict::MediumOnly
+        );
+
+        // 3. Low RMSE margin (< 2.0) -> stays MediumOnly.
+        assert_eq!(
+            same_family_pair_color_verified(
+                28,
+                &padded_cand,
+                2,
+                2,
+                &cand_rune,
+                &rival_rune,
+                None,
+                1.99,
+            ),
+            SameFamilyColorVerdict::MediumOnly
+        );
+
+        // 4. Low chroma (70.0 vs 71.0, both < 80.0) -> stays MediumOnly.
+        let (low_chroma_img, low_chroma_cand) =
+            make_icon("low-c-rune-a", "Low Chroma Rune A", 22, &|_| [120, 50, 50]);
+        let (_, low_chroma_rival) = make_icon("low-c-rune-b", "Low Chroma Rune B", 22, &|_| {
+            [180, 109, 109]
+        });
+        let padded_low_chroma = make_padded(&low_chroma_img);
+        assert_eq!(
+            same_family_pair_color_verified(
+                28,
+                &padded_low_chroma,
+                2,
+                2,
+                &low_chroma_cand,
+                &low_chroma_rival,
+                None,
+                3.73,
+            ),
+            SameFamilyColorVerdict::MediumOnly
+        );
+
+        // 5. Low chroma ratio (90.0 vs 100.0 = 0.90 < 0.95) -> stays MediumOnly.
+        let (low_ratio_img, low_ratio_cand) =
+            make_icon("low-r-rune-a", "Low Ratio Rune A", 22, &|_| [140, 50, 50]);
+        let (_, low_ratio_rival) =
+            make_icon("low-r-rune-b", "Low Ratio Rune B", 22, &|_| [205, 105, 105]);
+        let padded_low_ratio = make_padded(&low_ratio_img);
+        assert_eq!(
+            same_family_pair_color_verified(
+                28,
+                &padded_low_ratio,
+                2,
+                2,
+                &low_ratio_cand,
+                &low_ratio_rival,
+                None,
+                3.73,
+            ),
+            SameFamilyColorVerdict::MediumOnly
+        );
+
+        // 6. Too few informative pixels (info_cnt = 5 < 6) -> stays MediumOnly.
+        let (few_img, few_cand) =
+            make_icon("few-px-rune-a", "Few Pixel Rune A", 5, &|_| [150, 50, 50]);
+        let (_, few_rival) =
+            make_icon("few-px-rune-b", "Few Pixel Rune B", 5, &|_| [210, 109, 109]);
+        let padded_few = make_padded(&few_img);
+        assert_eq!(
+            same_family_pair_color_verified(
+                28,
+                &padded_few,
+                2,
+                2,
+                &few_cand,
+                &few_rival,
+                None,
+                3.73,
+            ),
+            SameFamilyColorVerdict::MediumOnly
+        );
     }
 }

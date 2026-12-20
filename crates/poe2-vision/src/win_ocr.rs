@@ -603,9 +603,48 @@ fn vertical_stem_bridges(
     [down, up]
 }
 
+/// Checks whether tight digit/suffix soft components strictly right of a popped trailing
+/// punctuation glyph form a coherent numeric continuation (e.g. dimmed `.1k` / `,100`).
+fn has_post_punct_continuation(
+    mut candidates: Vec<ComponentBox>,
+    soft_fragments: &[ComponentBox],
+    punct: ComponentBox,
+    max_gap: usize,
+    rw: usize,
+) -> bool {
+    let chain_max_gap = max_gap + 1;
+    if soft_fragments
+        .iter()
+        .any(|c| c.min_x > punct.max_x && c.min_x.saturating_sub(punct.max_x) <= chain_max_gap)
+    {
+        return true;
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    candidates.sort_unstable_by_key(|b| (b.min_x, b.min_y));
+    let mut cursor_max_x = punct.max_x;
+    let mut chain_len = 0usize;
+    let mut last_clipped = false;
+    for c in candidates {
+        if c.min_x <= cursor_max_x {
+            continue;
+        }
+        let gap = c.min_x.saturating_sub(cursor_max_x);
+        if gap > chain_max_gap {
+            break;
+        }
+        cursor_max_x = c.max_x;
+        chain_len += 1;
+        last_clipped = c.max_x + 1 >= rw;
+    }
+    chain_len >= 2 || (chain_len == 1 && last_clipped)
+}
+
 /// Checks whether any rejected or soft-ink digit-sized component with dark outline contrast sits
-/// immediately adjacent to the accepted digit sequence (preventing truncated counts like `20 -> 2`).
-#[allow(clippy::too_many_arguments)]
+/// immediately adjacent to the accepted digit sequence (preventing truncated counts like `20 -> 2`),
+/// or forms a dimmed digit/suffix continuation right of a popped trailing separator (`.1k` / `,100`).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn has_adjacent_uncounted_stack_digit(
     eff_rgba: &[u8],
     cw: usize,
@@ -618,11 +657,14 @@ fn has_adjacent_uncounted_stack_digit(
     core_mask: &[u8],
     core_labels: &[u16],
     kept_glyphs: &[ComponentBox],
+    first_popped_punct: Option<ComponentBox>,
     seq_min_x: usize,
     seq_max_x: usize,
     seq_min_y: usize,
     seq_max_y: usize,
     max_adj_dx: usize,
+    max_gap: usize,
+    y_tol: usize,
     max_glyph_h: usize,
 ) -> bool {
     let mut soft_mask = vec![false; rw * rh];
@@ -649,6 +691,8 @@ fn has_adjacent_uncounted_stack_digit(
 
     let mut visited = vec![false; rw * rh];
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut post_punct_candidates: Vec<ComponentBox> = Vec::new();
+    let mut post_punct_soft_fragments: Vec<ComponentBox> = Vec::new();
     for y in 0..rh {
         for x in 0..rw {
             let idx = y * rw + x;
@@ -663,9 +707,13 @@ fn has_adjacent_uncounted_stack_digit(
             let mut min_y = y;
             let mut max_y = y;
             let mut area = 0usize;
+            let mut has_core = false;
 
             while let Some((cx, cy)) = queue.pop_front() {
                 area += 1;
+                if core_mask[cy * rw + cx] == anchor_ink {
+                    has_core = true;
+                }
                 min_x = min_x.min(cx);
                 max_x = max_x.max(cx);
                 min_y = min_y.min(cy);
@@ -698,6 +746,30 @@ fn has_adjacent_uncounted_stack_digit(
 
             let bw = max_x - min_x + 1;
             let bh = max_y - min_y + 1;
+            // Capture narrow fully-soft fragments (zero pass-1/pass-2 core pixels) immediately
+            // right of a popped separator so scaled dimmed `.2k` / `,250` continuations never
+            // truncate to `Known(1)` while bright orb crowns with core pixels stay untouched.
+            if let Some(punct) = first_popped_punct
+                && !has_core
+                && min_x > punct.max_x
+                && min_x <= punct.max_x + max_gap + 1
+                && bw <= max_glyph_h
+                && bh >= 3
+                && bh <= max_glyph_h + y_tol + 1
+                && area >= 5
+                && (min_y.abs_diff(seq_min_y) <= y_tol + 1
+                    || max_y.abs_diff(seq_max_y) <= y_tol + 1)
+            {
+                post_punct_soft_fragments.push(ComponentBox {
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                    area,
+                    id: 0,
+                    ink: anchor_ink,
+                });
+            }
             let digit_sized =
                 ((bw >= 3 && bh >= 6) || (bw == 2 && bh >= 7) || (bw == 1 && bh >= 7 && area >= 7))
                     && bh <= rh.min(34)
@@ -721,9 +793,35 @@ fn has_adjacent_uncounted_stack_digit(
             if adj_right || adj_left || in_interior {
                 return true;
             }
+            if let Some(punct) = first_popped_punct
+                && min_x > punct.max_x
+                && bw <= max_glyph_h
+                && bh * 2 >= max_glyph_h
+                && bh <= max_glyph_h + y_tol + 1
+                && min_y.abs_diff(seq_min_y) <= y_tol + 1
+                && max_y.abs_diff(seq_max_y) <= y_tol + 1
+            {
+                post_punct_candidates.push(ComponentBox {
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                    area,
+                    id: 0,
+                    ink: anchor_ink,
+                });
+            }
         }
     }
-    false
+    first_popped_punct.is_some_and(|punct| {
+        has_post_punct_continuation(
+            post_punct_candidates,
+            &post_punct_soft_fragments,
+            punct,
+            max_gap,
+            rw,
+        )
+    })
 }
 
 /// Checks whether a `'k'`-suffixed stack reading without a parsed decimal point has a dim
@@ -1354,45 +1452,6 @@ fn decode_stack_from_mask(
         kept_glyphs.push(g);
     }
 
-    let mut seq_min_x = usize::MAX;
-    let mut seq_max_x = 0usize;
-    let mut seq_min_y = usize::MAX;
-    let mut seq_max_y = 0usize;
-    for &g in &kept_glyphs {
-        seq_min_x = seq_min_x.min(g.min_x);
-        seq_max_x = seq_max_x.max(g.max_x);
-        let bh = g.max_y - g.min_y + 1;
-        if bh * 2 >= max_glyph_h {
-            seq_min_y = seq_min_y.min(g.min_y);
-            seq_max_y = seq_max_y.max(g.max_y);
-        }
-    }
-    if seq_min_y == usize::MAX {
-        seq_min_y = anchor.min_y;
-        seq_max_y = anchor.max_y;
-    }
-    let max_adj_dx = ((anchor_h as f32) * 0.65).round() as usize;
-    let has_uncounted_neighbor = !kept_glyphs.is_empty()
-        && has_adjacent_uncounted_stack_digit(
-            eff_rgba,
-            cw,
-            ch,
-            rw,
-            rh,
-            contrast_radius,
-            upscaled,
-            anchor.ink,
-            mask,
-            &labels,
-            &kept_glyphs,
-            seq_min_x,
-            seq_max_x,
-            seq_min_y,
-            seq_max_y,
-            max_adj_dx,
-            max_glyph_h,
-        );
-
     let baseline_y = kept_glyphs
         .iter()
         .filter(|b| (b.max_y - b.min_y + 1) * 2 >= max_glyph_h)
@@ -1424,10 +1483,59 @@ fn decode_stack_from_mask(
         }
     }
 
-    // Discard stray trailing punctuation glints cleanly instead of producing `"1,"` / `"1.."`.
+    // Discard stray trailing punctuation glints cleanly instead of producing `"1,"` / `"1.."`,
+    // and trim `kept_glyphs` in lockstep so trailing glints never inflate `seq_max_x`.
+    // Retain the first popped separator so dimmed continuations (`.1k` / `,100`) still fail safely.
+    let pre_trim_len = tokens.len();
     while matches!(tokens.last(), Some(StackToken::Punct(_))) {
         tokens.pop();
     }
+    let first_popped_punct = (tokens.len() < pre_trim_len
+        && matches!(tokens.last(), Some(StackToken::Digit(_, _))))
+    .then(|| kept_glyphs[tokens.len()]);
+    kept_glyphs.truncate(tokens.len());
+
+    let mut seq_min_x = usize::MAX;
+    let mut seq_max_x = 0usize;
+    let mut seq_min_y = usize::MAX;
+    let mut seq_max_y = 0usize;
+    for &g in &kept_glyphs {
+        seq_min_x = seq_min_x.min(g.min_x);
+        seq_max_x = seq_max_x.max(g.max_x);
+        let bh = g.max_y - g.min_y + 1;
+        if bh * 2 >= max_glyph_h {
+            seq_min_y = seq_min_y.min(g.min_y);
+            seq_max_y = seq_max_y.max(g.max_y);
+        }
+    }
+    if seq_min_y == usize::MAX {
+        seq_min_y = anchor.min_y;
+        seq_max_y = anchor.max_y;
+    }
+    let max_adj_dx = ((anchor_h as f32) * 0.65).round() as usize;
+    let has_uncounted_neighbor = !kept_glyphs.is_empty()
+        && has_adjacent_uncounted_stack_digit(
+            eff_rgba,
+            cw,
+            ch,
+            rw,
+            rh,
+            contrast_radius,
+            upscaled,
+            anchor.ink,
+            mask,
+            &labels,
+            &kept_glyphs,
+            first_popped_punct,
+            seq_min_x,
+            seq_max_x,
+            seq_min_y,
+            seq_max_y,
+            max_adj_dx,
+            max_gap,
+            y_tol,
+            max_glyph_h,
+        );
 
     let mut raw_text = String::with_capacity(tokens.len());
     let mut min_conf = 1.0f32;
@@ -1836,7 +1944,7 @@ fn collect_soft_roman_boxes(
     contrast_radius: usize,
     core_mask: &[u8],
     excluded_labels: Option<(&[u16], &[ComponentBox])>,
-) -> Vec<ComponentBox> {
+) -> (Vec<ComponentBox>, Vec<u16>) {
     let mut soft_mask = vec![false; rw * rh];
     for y in 0..rh {
         for x in 0..rw {
@@ -1867,16 +1975,19 @@ fn collect_soft_roman_boxes(
         }
     }
 
-    let mut visited = vec![false; rw * rh];
+    let mut soft_labels = vec![0u16; rw * rh];
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
     let mut out = Vec::new();
+    let mut next_id = 1u16;
     for y in 0..rh {
         for x in 0..rw {
             let idx = y * rw + x;
-            if !soft_mask[idx] || visited[idx] {
+            if !soft_mask[idx] || soft_labels[idx] != 0 {
                 continue;
             }
-            visited[idx] = true;
+            let cid = next_id;
+            next_id = next_id.saturating_add(1);
+            soft_labels[idx] = cid;
             queue.push_back((x, y));
 
             let mut min_x = x;
@@ -1899,8 +2010,8 @@ fn collect_soft_roman_boxes(
                 for ny in y_lo..=y_hi {
                     for nx in x_lo..=x_hi {
                         let nidx = ny * rw + nx;
-                        if soft_mask[nidx] && !visited[nidx] {
-                            visited[nidx] = true;
+                        if soft_mask[nidx] && soft_labels[nidx] == 0 {
+                            soft_labels[nidx] = cid;
                             queue.push_back((nx, ny));
                         }
                     }
@@ -1913,12 +2024,12 @@ fn collect_soft_roman_boxes(
                 max_x,
                 max_y,
                 area,
-                id: 0,
+                id: cid,
                 ink: 1,
             });
         }
     }
-    out
+    (out, soft_labels)
 }
 
 #[inline]
@@ -2037,6 +2148,140 @@ fn is_roman_v_glyph(labels: &[u16], stride: usize, b: ComponentBox) -> bool {
     best_v >= 0.56
 }
 
+/// Detects a vertically split uncounted Roman `I` stroke (e.g. `III` whose third stroke broke into
+/// `< 6px`-tall soft fragments sharing a narrow `x` band) so upscaled `II` recovery never
+/// downgrades `Perfect` (`III`) to `Greater` (`II`).
+fn has_split_adjacent_roman_stroke(
+    soft_boxes: &[ComponentBox],
+    anchor: ComponentBox,
+    cand: ComponentBox,
+    rec_min_x: usize,
+    rec_max_x: usize,
+    rec_min_y: usize,
+    rec_max_y: usize,
+) -> bool {
+    let frags: Vec<ComponentBox> = soft_boxes
+        .iter()
+        .copied()
+        .filter(|b| {
+            let bw = b.max_x - b.min_x + 1;
+            let bh = b.max_y - b.min_y + 1;
+            let disjoint_from_pair = (b.max_x < anchor.min_x || b.min_x > anchor.max_x)
+                && (b.max_x < cand.min_x || b.min_x > cand.max_x);
+            b.id != cand.id
+                && disjoint_from_pair
+                && (1..=5).contains(&bw)
+                && bh >= 2
+                && b.area >= 2
+                && b.min_x <= rec_max_x + 10
+                && b.max_x + 10 >= rec_min_x
+                && b.min_y <= rec_max_y + 1
+                && b.max_y + 1 >= rec_min_y
+        })
+        .collect();
+
+    for (i, &seed) in frags.iter().enumerate() {
+        let mut ux0 = seed.min_x;
+        let mut ux1 = seed.max_x;
+        let mut uy0 = seed.min_y;
+        let mut uy1 = seed.max_y;
+        let mut sum_area = seed.area;
+        let mut count = 1usize;
+
+        for (j, &other) in frags.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if other.min_x <= seed.max_x + 1 && seed.min_x <= other.max_x + 1 {
+                let next_x0 = ux0.min(other.min_x);
+                let next_x1 = ux1.max(other.max_x);
+                if next_x1 - next_x0 < 5 {
+                    ux0 = next_x0;
+                    ux1 = next_x1;
+                    uy0 = uy0.min(other.min_y);
+                    uy1 = uy1.max(other.max_y);
+                    sum_area += other.area;
+                    count += 1;
+                }
+            }
+        }
+
+        if count >= 2
+            && (uy1 - uy0 + 1) >= 6
+            && sum_area >= 6
+            && uy0 <= rec_max_y
+            && uy1 >= rec_min_y
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks the pre-upscale crop immediately left/right of the recovered `II` (excluding both
+/// strokes with a 1px margin) for any 1-2px vertical strip with `>= 6` dark-outlined soft Roman
+/// rows within the stroke `y` band, catching thin 1px third strokes blurred by `CatmullRom`.
+#[allow(clippy::too_many_arguments)]
+fn has_pre_upscale_adjacent_roman_stroke(
+    slot_crop: &FrameSnapshot,
+    eff_w: usize,
+    eff_h: usize,
+    rx0: usize,
+    ry0: usize,
+    anchor: ComponentBox,
+    cand: ComponentBox,
+    rec_min_x: usize,
+    rec_max_x: usize,
+    rec_min_y: usize,
+    rec_max_y: usize,
+) -> bool {
+    let ow = slot_crop.width as usize;
+    let oh = slot_crop.height as usize;
+    let orig_rgba = slot_crop.rgba.as_slice();
+    let map_lo = |u: usize, orig: usize, eff: usize| (u * orig) / eff;
+    let map_hi = |u: usize, orig: usize, eff: usize| {
+        (((u + 1) * orig).saturating_sub(1) / eff).min(orig.saturating_sub(1))
+    };
+
+    let oy0 = map_lo(ry0 + rec_min_y, oh, eff_h);
+    let oy1 = map_hi(ry0 + rec_max_y, oh, eff_h);
+    let band_x0 = map_lo((rx0 + rec_min_x).saturating_sub(10).max(rx0), ow, eff_w);
+    let band_x1 = map_hi((rx0 + rec_max_x + 10).min(eff_w - 1), ow, eff_w);
+    let anchor_x0 = map_lo(rx0 + anchor.min_x, ow, eff_w).saturating_sub(1);
+    let anchor_x1 = (map_hi(rx0 + anchor.max_x, ow, eff_w) + 1).min(ow - 1);
+    let cand_x0 = map_lo(rx0 + cand.min_x, ow, eff_w).saturating_sub(1);
+    let cand_x1 = (map_hi(rx0 + cand.max_x, ow, eff_w) + 1).min(ow - 1);
+
+    let is_excluded =
+        |x: usize| (anchor_x0..=anchor_x1).contains(&x) || (cand_x0..=cand_x1).contains(&x);
+    let is_soft_hit = |x: usize, y: usize| {
+        let px = cell_pixel(orig_rgba, ow, x, y);
+        is_roman_soft_pixel(px) && has_dark_contrast_neighbor(orig_rgba, ow, oh, x, y, 3)
+    };
+
+    for x in band_x0..=band_x1 {
+        if is_excluded(x) {
+            continue;
+        }
+        let has_right_pair = x < band_x1 && !is_excluded(x + 1);
+        let mut single_rows = 0usize;
+        let mut pair_rows = 0usize;
+        for y in oy0..=oy1 {
+            let left_hit = is_soft_hit(x, y);
+            if left_hit {
+                single_rows += 1;
+            }
+            if has_right_pair && (left_hit || is_soft_hit(x + 1, y)) {
+                pair_rows += 1;
+            }
+        }
+        if single_rows >= 6 || pair_rows >= 6 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Inspects the bottom-right corner (`x >= 52%`, `y >= 54%`) of an original-resolution `1x1` slot
 /// crop for bright neutral/gold-white `PoE` 2 tier Roman numerals (`I`, `II`, `III`, `IV`, `V`).
 ///
@@ -2108,7 +2353,7 @@ pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
     let min_bottom_y = (rh * 42) / 100;
 
     if core_count < 8 {
-        let soft_boxes = collect_soft_roman_boxes(
+        let (soft_boxes, _) = collect_soft_roman_boxes(
             &eff_rgba,
             cw,
             ch,
@@ -2242,7 +2487,7 @@ pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
         .find(|b| b.max_x >= min_right_x && b.max_y >= min_bottom_y)
     else {
         // Distinguish genuinely empty bottom-right corner from clipped/dimmed/1px bright strokes.
-        let soft_boxes = collect_soft_roman_boxes(
+        let (soft_boxes, _) = collect_soft_roman_boxes(
             &eff_rgba,
             cw,
             ch,
@@ -2324,7 +2569,7 @@ pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
     let line_max_x = line.iter().map(|g| g.max_x).max().unwrap_or(0);
     let line_min_y = line.iter().map(|g| g.min_y).min().unwrap_or(0);
     let line_max_y = line.iter().map(|g| g.max_y).max().unwrap_or(0);
-    let soft_boxes = collect_soft_roman_boxes(
+    let (soft_boxes, soft_labels) = collect_soft_roman_boxes(
         &eff_rgba,
         cw,
         ch,
@@ -2336,18 +2581,99 @@ pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
         &mask,
         Some((&labels, &line)),
     );
-    let has_adjacent_uncounted_stroke = soft_boxes.iter().any(|b| {
-        let bw = b.max_x - b.min_x + 1;
-        let bh = b.max_y - b.min_y + 1;
-        bw >= 1
-            && bh >= 6
-            && b.area >= 6
-            && b.min_x <= line_max_x + 10
-            && b.max_x + 10 >= line_min_x
-            && b.min_y <= line_max_y
-            && b.max_y >= line_min_y
-    });
-    if has_adjacent_uncounted_stroke {
+    let is_adjacent_uncounted =
+        |b: ComponentBox, min_x: usize, max_x: usize, min_y: usize, max_y: usize| {
+            let bw = b.max_x - b.min_x + 1;
+            let bh = b.max_y - b.min_y + 1;
+            bw >= 1
+                && bh >= 6
+                && b.area >= 6
+                && b.min_x <= max_x + 10
+                && b.max_x + 10 >= min_x
+                && b.min_y <= max_y
+                && b.max_y >= min_y
+        };
+    let mut adjacent_count = 0usize;
+    let mut single_adjacent: Option<ComponentBox> = None;
+    for &b in &soft_boxes {
+        if is_adjacent_uncounted(b, line_min_x, line_max_x, line_min_y, line_max_y) {
+            adjacent_count += 1;
+            single_adjacent = Some(b);
+        }
+    }
+    if adjacent_count > 0 {
+        // Narrow upscaled-only recovery for `II` when CatmullRom resampling splits the right `I`
+        // stroke into `< min_glyph_h` Pass-1 fragments while the soft mask preserves the intact `I`.
+        if upscaled
+            && read == TierNumeralRead::Roman(1)
+            && line.len() == 1
+            && adjacent_count == 1
+            && let Some(cand) = single_adjacent
+        {
+            let cand_w = cand.max_x - cand.min_x + 1;
+            let cand_h = cand.max_y - cand.min_y + 1;
+            let right_gap_ok =
+                cand.min_x > anchor.max_x && cand.min_x.saturating_sub(anchor.max_x) <= max_gap;
+            let dims_ok = (2..=3).contains(&cand_w)
+                && cand_h >= min_glyph_h
+                && cand_h <= max_glyph_h
+                && cand.area >= 10
+                && cand.min_y.abs_diff(anchor.min_y) <= y_tol
+                && cand.max_y.abs_diff(anchor.max_y) <= y_tol
+                && cand_h.min(anchor_h) * 4 >= cand_h.max(anchor_h) * 3
+                && cand.max_x + 1 < rw
+                && cand.max_y + 1 < rh;
+
+            if right_gap_ok && dims_ok && is_roman_i_glyph(&soft_labels, rw, cand) {
+                let mut cand_core_pixels = 0usize;
+                for y in cand.min_y..=cand.max_y {
+                    for x in cand.min_x..=cand.max_x {
+                        if soft_labels[y * rw + x] == cand.id {
+                            let px = cell_pixel(&eff_rgba, cw, rx0 + x, ry0 + y);
+                            if is_roman_core_pixel(px)
+                                && has_dark_contrast_neighbor(
+                                    &eff_rgba,
+                                    cw,
+                                    ch,
+                                    rx0 + x,
+                                    ry0 + y,
+                                    contrast_radius,
+                                )
+                            {
+                                cand_core_pixels += 1;
+                            }
+                        }
+                    }
+                }
+                if cand_core_pixels >= 2 {
+                    let rec_min_x = line_min_x.min(cand.min_x);
+                    let rec_max_x = line_max_x.max(cand.max_x);
+                    let rec_min_y = line_min_y.min(cand.min_y);
+                    let rec_max_y = line_max_y.max(cand.max_y);
+                    let has_other_adjacent = soft_boxes.iter().any(|&b| {
+                        b.id != cand.id
+                            && is_adjacent_uncounted(b, rec_min_x, rec_max_x, rec_min_y, rec_max_y)
+                    });
+                    if !has_other_adjacent
+                        && !has_split_adjacent_roman_stroke(
+                            &soft_boxes,
+                            anchor,
+                            cand,
+                            rec_min_x,
+                            rec_max_x,
+                            rec_min_y,
+                            rec_max_y,
+                        )
+                        && !has_pre_upscale_adjacent_roman_stroke(
+                            slot_crop, cw, ch, rx0, ry0, anchor, cand, rec_min_x, rec_max_x,
+                            rec_min_y, rec_max_y,
+                        )
+                    {
+                        return TierNumeralRead::Roman(2);
+                    }
+                }
+            }
+        }
         return TierNumeralRead::Uncertain;
     }
 
@@ -3509,6 +3835,293 @@ mod tests {
             "bright '5.2k' must remain Known(5_200), got {bright_res:?}"
         );
         assert!(bright_res.is_approximate);
+    }
+
+    fn paint_outlined_bitmap_sized(
+        buf: &mut [u8],
+        w: usize,
+        h: usize,
+        x0: usize,
+        y0: usize,
+        rows: &[&str],
+        color: [u8; 4],
+    ) {
+        for (ry, row) in rows.iter().enumerate() {
+            for (rx, b) in row.bytes().enumerate() {
+                if b == b'#' {
+                    let cx = x0 + rx;
+                    let cy = y0 + ry;
+                    for py in cy.saturating_sub(1)..=(cy + 1).min(h - 1) {
+                        for px in cx.saturating_sub(1)..=(cx + 1).min(w - 1) {
+                            let off = (py * w + px) * 4;
+                            buf[off..off + 4].copy_from_slice(&[6, 6, 8, 255]);
+                        }
+                    }
+                }
+            }
+        }
+        for (ry, row) in rows.iter().enumerate() {
+            for (rx, b) in row.bytes().enumerate() {
+                if b == b'#' {
+                    let cx = x0 + rx;
+                    let cy = y0 + ry;
+                    if cx < w && cy < h {
+                        let off = (cy * w + cx) * 4;
+                        buf[off..off + 4].copy_from_slice(&color);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tier_numeral_upscaled_narrow_soft_recovery_and_safety_guards() {
+        let make_slot_53 = || {
+            let mut rgba = vec![0u8; 53 * 53 * 4];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                *px = [18, 16, 22, 255];
+            }
+            FrameSnapshot {
+                width: 53,
+                height: 53,
+                rgba,
+            }
+        };
+        let white = [252, 252, 250, 255];
+        let core = [248, 248, 246, 255];
+        let soft = [180, 180, 178, 255];
+        let bar10 = ["##"; 10];
+        let paint_split_right_i = |frame: &mut FrameSnapshot, x0: usize, y0: usize| {
+            paint_outlined_bitmap_sized(&mut frame.rgba, 53, 53, x0, y0, &bar10, soft);
+            for y in [y0, y0 + 1, y0 + 8, y0 + 9] {
+                for x in x0..=(x0 + 1) {
+                    let off = (y * 53 + x) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&core);
+                }
+            }
+        };
+
+        // (a) Upscaled 53x53 `II` with right `I` split into two `< min_glyph_h` Pass-1 fragments
+        // recovers cleanly to `Roman(2)`.
+        let mut split_ii = make_slot_53();
+        paint_outlined_bitmap_sized(&mut split_ii.rgba, 53, 53, 40, 36, &bar10, white);
+        paint_split_right_i(&mut split_ii, 45, 36);
+        assert_eq!(read_tier_numeral(&split_ii), TierNumeralRead::Roman(2));
+
+        // Same split right `I` on native 70x70 (`upscaled == false`) must stay `Uncertain`.
+        let mut native_split = FrameSnapshot {
+            width: 70,
+            height: 70,
+            rgba: vec![0u8; 70 * 70 * 4],
+        };
+        for px in native_split.rgba.as_chunks_mut::<4>().0 {
+            *px = [18, 16, 22, 255];
+        }
+        let bar13 = ["##"; 13];
+        paint_outlined_bitmap(&mut native_split.rgba, 55, 48, &bar13, white);
+        paint_outlined_bitmap(&mut native_split.rgba, 61, 48, &bar13, soft);
+        for y in [48usize, 49, 59, 60] {
+            for x in 61..=62usize {
+                let off = (y * 70 + x) * 4;
+                native_split.rgba[off..off + 4].copy_from_slice(&core);
+            }
+        }
+        assert_eq!(read_tier_numeral(&native_split), TierNumeralRead::Uncertain);
+
+        // (b1) Empty base orb and bright base-orb art (no leading confident `I`) stay `None`/`Uncertain`.
+        let clean_base = make_slot_53();
+        assert_eq!(read_tier_numeral(&clean_base), TierNumeralRead::None);
+
+        let mut orb_art = make_slot_53();
+        let art_blob = ["#####"; 5];
+        paint_outlined_bitmap_sized(&mut orb_art.rgba, 53, 53, 42, 39, &art_blob, white);
+        assert!(matches!(
+            read_tier_numeral(&orb_art),
+            TierNumeralRead::None | TierNumeralRead::Uncertain
+        ));
+
+        // (b2) Confident `I` + purely soft right bar (`0 < 2` core pixels) stays `Uncertain`.
+        let mut no_core_right = make_slot_53();
+        paint_outlined_bitmap_sized(&mut no_core_right.rgba, 53, 53, 40, 36, &bar10, white);
+        paint_outlined_bitmap_sized(&mut no_core_right.rgba, 53, 53, 45, 36, &bar10, soft);
+        assert_eq!(
+            read_tier_numeral(&no_core_right),
+            TierNumeralRead::Uncertain
+        );
+
+        // (b3) Confident `I` + overly wide soft blob (`4x10`, upscaled width > 3) stays `Uncertain`.
+        let mut wide_right = make_slot_53();
+        let wide_blob = ["####"; 10];
+        paint_outlined_bitmap_sized(&mut wide_right.rgba, 53, 53, 40, 36, &bar10, white);
+        paint_outlined_bitmap_sized(&mut wide_right.rgba, 53, 53, 45, 36, &wide_blob, soft);
+        for y in [36usize, 37, 44, 45] {
+            for x in 45..=48usize {
+                let off = (y * 53 + x) * 4;
+                wide_right.rgba[off..off + 4].copy_from_slice(&core);
+            }
+        }
+        assert_eq!(read_tier_numeral(&wide_right), TierNumeralRead::Uncertain);
+
+        // (c) `III`, `IV`, and `V` remain intact on upscaled 53x53; a double-split `III`
+        // must fail safely to `Uncertain` (never misread as `Roman(2)`).
+        let mut three = make_slot_53();
+        for x0 in [37usize, 42, 47] {
+            paint_outlined_bitmap_sized(&mut three.rgba, 53, 53, x0, 36, &bar10, white);
+        }
+        assert_eq!(read_tier_numeral(&three), TierNumeralRead::Roman(3));
+
+        let mut split_three = make_slot_53();
+        paint_outlined_bitmap_sized(&mut split_three.rgba, 53, 53, 39, 36, &bar10, white);
+        paint_split_right_i(&mut split_three, 43, 36);
+        paint_split_right_i(&mut split_three, 47, 36);
+        assert_eq!(read_tier_numeral(&split_three), TierNumeralRead::Uncertain);
+
+        // Regression: `53x53` `III` where the right `I` splits into Pass-1 fragments (recoverable
+        // in soft mask) AND the left `I` (`x=35..=36, y=36..=45`) has mid-rows `40..=42` dimmed
+        // to `135` (splitting into two `5px` soft fragments) MUST return `Uncertain`, not `Roman(2)`.
+        let mut split_left_and_right_three = split_ii.clone();
+        paint_outlined_bitmap_sized(
+            &mut split_left_and_right_three.rgba,
+            53,
+            53,
+            35,
+            36,
+            &bar10,
+            white,
+        );
+        for y in 40..=42usize {
+            for x in 35..=36usize {
+                let off = (y * 53 + x) * 4;
+                split_left_and_right_three.rgba[off..off + 4]
+                    .copy_from_slice(&[135, 135, 135, 255]);
+            }
+        }
+        assert_eq!(
+            read_tier_numeral(&split_left_and_right_three),
+            TierNumeralRead::Uncertain
+        );
+
+        // Regression: `53x53` `split_ii` with a thin 1px third vertical at `x=35, y=36`
+        // (`[190,190,190,255]`) that CatmullRom `53->70` dims below soft thresholds MUST fail
+        // closed to `Uncertain` via the pre-upscale neighbor check, never `Roman(2)`.
+        let mut thin_left_three = split_ii;
+        let thin_bar10 = ["#"; 10];
+        paint_outlined_bitmap_sized(
+            &mut thin_left_three.rgba,
+            53,
+            53,
+            35,
+            36,
+            &thin_bar10,
+            [190, 190, 190, 255],
+        );
+        assert_eq!(
+            read_tier_numeral(&thin_left_three),
+            TierNumeralRead::Uncertain
+        );
+
+        let mut five = make_slot_53();
+        paint_outlined_bitmap_sized(&mut five.rgba, 53, 53, 41, 35, &ROMAN_V_TEMPLATES[0], white);
+        assert_eq!(read_tier_numeral(&five), TierNumeralRead::Roman(5));
+
+        let mut four = make_slot_53();
+        let bar12 = ["##"; 12];
+        paint_outlined_bitmap_sized(&mut four.rgba, 53, 53, 37, 35, &bar12, white);
+        paint_outlined_bitmap_sized(&mut four.rgba, 53, 53, 41, 35, &ROMAN_V_TEMPLATES[0], white);
+        assert_eq!(read_tier_numeral(&four), TierNumeralRead::Roman(4));
+    }
+
+    #[test]
+    fn stack_ocr_trailing_punct_does_not_inflate_adjacent_neighbor_window() {
+        let mut empty = vec![0u8; 70 * 70 * 4];
+        for px in empty.as_chunks_mut::<4>().0 {
+            *px = [16, 14, 20, 255];
+        }
+        let white = [252, 252, 252, 255];
+        let soft_165 = [165, 165, 165, 255];
+        let one_a: [&str; 12] = [
+            "..##", "####", "...#", "...#", "...#", "...#", "...#", "...#", "...#", "...#", "...#",
+            "...#",
+        ];
+        let two_m: [&str; 12] = [
+            "#######.", "#.....#.", "......##", "......##", "......#.", ".....##.", "...###..",
+            "...##...", "..#.....", ".#......", "###.....", "#.#.....",
+        ];
+        let punct_glint = ["##", "##", "##"];
+        let orb_crown = ["#####"; 10];
+
+        // '1' at x=8..=11 (max_gap=6, max_adj_dx=8) + trailing bright 2x3 punct specular at
+        // x=16..=17 (gap=5 <= 6, popped) + distant bright orb crown at x=24..=28 (gap from
+        // glint=7 <= 8, but distance from '1' is 13 > 8) -> must return Known(1).
+        let mut with_distant_crown = empty.clone();
+        paint_outlined_bitmap(&mut with_distant_crown, 8, 6, &one_a, white);
+        paint_outlined_bitmap(&mut with_distant_crown, 16, 15, &punct_glint, white);
+        paint_outlined_bitmap(&mut with_distant_crown, 24, 7, &orb_crown, white);
+        let crown_res = read_stack_count_detailed(&with_distant_crown, 70, 70);
+        assert_eq!(
+            crown_res.status,
+            StackRead::Known(1),
+            "trailing punct specular must not inflate seq_max_x into distant orb crown; got {crown_res:?}"
+        );
+
+        // An actually adjacent soft digit within `<= max_adj_dx` (8px) of `'1'` (x=19, dx=8)
+        // must STILL return `Uncertain` even when a trailing punct glint sits at x=16..=17.
+        let mut with_adj_soft_digit = empty.clone();
+        paint_outlined_bitmap(&mut with_adj_soft_digit, 8, 6, &one_a, white);
+        paint_outlined_bitmap(&mut with_adj_soft_digit, 16, 15, &punct_glint, white);
+        paint_outlined_bitmap(&mut with_adj_soft_digit, 19, 6, &two_m, soft_165);
+        let adj_res = read_stack_count_detailed(&with_adj_soft_digit, 70, 70);
+        assert_eq!(
+            adj_res.status,
+            StackRead::Uncertain,
+            "adjacent soft digit within max_adj_dx of '1' must still return Uncertain; got {adj_res:?}"
+        );
+
+        // Regression: popping a real separator (`.` / `,`) must NOT hide dimmed digits/suffixes
+        // right of it (`"1.1k"` and `"1,100"` dimmed at `x >= 18` to `205` -> `Uncertain`).
+        for text in ["1.1k", "1,100"] {
+            let mut dimmed = empty.clone();
+            render_test_stack_text(&mut dimmed, 70, 70, 4, 4, text, white);
+            for y in 0..70usize {
+                for x in 18..70usize {
+                    let off = (y * 70 + x) * 4;
+                    if dimmed[off] == 252 && dimmed[off + 1] == 252 && dimmed[off + 2] == 252 {
+                        dimmed[off..off + 4].copy_from_slice(&[205, 205, 205, 255]);
+                    }
+                }
+            }
+            let res = read_stack_count_detailed(&dimmed, 70, 70);
+            assert_eq!(
+                res.status,
+                StackRead::Uncertain,
+                "dimmed continuation on '{text}' (x >= 18 -> 205) must return Uncertain, never Known(1); got {res:?}"
+            );
+        }
+
+        // Regression: scaled `70->53` CatmullRom `"1.2k"` and `"1,250"` with `x >= 20` dimmed to
+        // `165` must return `Uncertain` via the fully-soft post-punct guard, never `Known(1)`.
+        for text in ["1.2k", "1,250"] {
+            let mut dimmed = empty.clone();
+            render_test_stack_text(&mut dimmed, 70, 70, 6, 4, text, white);
+            for y in 0..70usize {
+                for x in 20..70usize {
+                    let off = (y * 70 + x) * 4;
+                    if dimmed[off] == 252 && dimmed[off + 1] == 252 && dimmed[off + 2] == 252 {
+                        dimmed[off..off + 4].copy_from_slice(&soft_165);
+                    }
+                }
+            }
+            let img = image::RgbaImage::from_raw(70, 70, dimmed).expect("70x70 rgba");
+            let scaled =
+                image::imageops::resize(&img, 53, 53, image::imageops::FilterType::CatmullRom);
+            let res = read_stack_count_detailed(scaled.as_raw(), 53, 53);
+            assert_eq!(
+                res.status,
+                StackRead::Uncertain,
+                "scaled 53x53 dimmed continuation on '{text}' (x >= 20 -> 165) must return Uncertain, never Known(1); got {res:?}"
+            );
+        }
     }
 
     #[cfg(windows)]

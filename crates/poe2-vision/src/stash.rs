@@ -899,10 +899,11 @@ fn detect_stash_12_or_24(
         y += 6;
     }
 
-    let seeds_24 = collect_non_overlapping_seeds(peaks_24, 60, 3);
-    let seeds_12 = collect_non_overlapping_seeds(peaks_12, 60, 3);
+    let seeds_24 = collect_non_overlapping_seeds(peaks_24, 60, 5);
+    let seeds_12 = collect_non_overlapping_seeds(peaks_12, 60, 5);
 
     let mut out: Vec<DetectedPanelInternal> = Vec::new();
+    let mut cands_24: Vec<(usize, bool, f64, DetectedPanelInternal)> = Vec::new();
     for (sx, sy) in seeds_24 {
         if let Some((ox24, oy24, cw24, ch24, gs24)) = refine_regular_grid(
             maps,
@@ -924,32 +925,52 @@ fn detect_stash_12_or_24(
                 == Some(StashPanelKind::QuadStash)
         {
             let ref_bounds = make_ref_rect(ox24, oy24, 24, 24, cw24, ch24);
-            if !overlaps_any(ref_bounds, blocked)
-                && out
-                    .iter()
-                    .all(|p| !rects_overlap_significantly(p.ref_bounds, ref_bounds))
-            {
+            if !overlaps_any(ref_bounds, blocked) {
+                let has_above = has_continuing_row(maps, ox24, oy24, 24, 24, cw24, ch24, false);
+                let has_below = has_continuing_row(maps, ox24, oy24, 24, 24, cw24, ch24, true);
+                let outer_rows = usize::from(has_above) + usize::from(has_below);
                 let rect_client = view.to_client_rect(ref_bounds);
-                out.push(DetectedPanelInternal {
-                    panel: DetectedPanel {
-                        kind: StashPanelKind::QuadStash,
-                        rect_client,
-                        cols: 24,
-                        rows: 24,
-                        cell_w: cw24 * view.scale,
-                        cell_h: ch24 * view.scale,
+                cands_24.push((
+                    outer_rows,
+                    has_above,
+                    gs24.score,
+                    DetectedPanelInternal {
+                        panel: DetectedPanel {
+                            kind: StashPanelKind::QuadStash,
+                            rect_client,
+                            cols: 24,
+                            rows: 24,
+                            cell_w: cw24 * view.scale,
+                            cell_h: ch24 * view.scale,
+                        },
+                        ref_origin_x: ox24,
+                        ref_origin_y: oy24,
+                        ref_cell_w: cw24,
+                        ref_cell_h: ch24,
+                        ref_bounds,
+                        irregular_slots: Vec::new(),
                     },
-                    ref_origin_x: ox24,
-                    ref_origin_y: oy24,
-                    ref_cell_w: cw24,
-                    ref_cell_h: ch24,
-                    ref_bounds,
-                    irregular_slots: Vec::new(),
-                });
+                ));
             }
         }
     }
+    // Prefer candidates with no continuing grid rows outside their top/bottom edges so a
+    // row-shifted interior seed cannot suppress the true outer grid boundary.
+    cands_24.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.total_cmp(&a.2))
+    });
+    for (_, _, _, cand) in cands_24 {
+        if out
+            .iter()
+            .all(|p| !rects_overlap_significantly(p.ref_bounds, cand.ref_bounds))
+        {
+            out.push(cand);
+        }
+    }
 
+    let mut cands_12: Vec<(usize, bool, f64, DetectedPanelInternal)> = Vec::new();
     for (sx, sy) in seeds_12 {
         if let Some((ox12, oy12, cw12, ch12, gs12)) = refine_regular_grid(
             maps,
@@ -971,29 +992,46 @@ fn detect_stash_12_or_24(
                 == Some(StashPanelKind::RegularStash)
         {
             let ref_bounds = make_ref_rect(ox12, oy12, 12, 12, cw12, ch12);
-            if !overlaps_any(ref_bounds, blocked)
-                && out
-                    .iter()
-                    .all(|p| !rects_overlap_significantly(p.ref_bounds, ref_bounds))
-            {
+            if !overlaps_any(ref_bounds, blocked) {
+                let has_above = has_continuing_row(maps, ox12, oy12, 12, 12, cw12, ch12, false);
+                let has_below = has_continuing_row(maps, ox12, oy12, 12, 12, cw12, ch12, true);
+                let outer_rows = usize::from(has_above) + usize::from(has_below);
                 let rect_client = view.to_client_rect(ref_bounds);
-                out.push(DetectedPanelInternal {
-                    panel: DetectedPanel {
-                        kind: StashPanelKind::RegularStash,
-                        rect_client,
-                        cols: 12,
-                        rows: 12,
-                        cell_w: cw12 * view.scale,
-                        cell_h: ch12 * view.scale,
+                cands_12.push((
+                    outer_rows,
+                    has_above,
+                    gs12.score,
+                    DetectedPanelInternal {
+                        panel: DetectedPanel {
+                            kind: StashPanelKind::RegularStash,
+                            rect_client,
+                            cols: 12,
+                            rows: 12,
+                            cell_w: cw12 * view.scale,
+                            cell_h: ch12 * view.scale,
+                        },
+                        ref_origin_x: ox12,
+                        ref_origin_y: oy12,
+                        ref_cell_w: cw12,
+                        ref_cell_h: ch12,
+                        ref_bounds,
+                        irregular_slots: Vec::new(),
                     },
-                    ref_origin_x: ox12,
-                    ref_origin_y: oy12,
-                    ref_cell_w: cw12,
-                    ref_cell_h: ch12,
-                    ref_bounds,
-                    irregular_slots: Vec::new(),
-                });
+                ));
             }
+        }
+    }
+    cands_12.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.total_cmp(&a.2))
+    });
+    for (_, _, _, cand) in cands_12 {
+        if out
+            .iter()
+            .all(|p| !rects_overlap_significantly(p.ref_bounds, cand.ref_bounds))
+        {
+            out.push(cand);
         }
     }
 
@@ -2183,6 +2221,29 @@ fn crosses_hard_internal_seam(
     false
 }
 
+fn sort_accepted_slots(accepted: &mut [AcceptedSlot]) {
+    accepted.sort_unstable_by(|a, b| {
+        b.priority
+            .total_cmp(&a.priority)
+            .then_with(|| a.row.cmp(&b.row))
+            .then_with(|| a.col.cmp(&b.col))
+            .then_with(|| b.w.cmp(&a.w))
+            .then_with(|| b.h.cmp(&a.h))
+            .then_with(|| match (&a.match_kind, &b.match_kind) {
+                (StashMatchKind::Single(sa), StashMatchKind::Single(sb)) => sa.cmp(sb),
+                (StashMatchKind::Single(_), StashMatchKind::AmbiguousOmens(_)) => {
+                    std::cmp::Ordering::Less
+                }
+                (StashMatchKind::AmbiguousOmens(_), StashMatchKind::Single(_)) => {
+                    std::cmp::Ordering::Greater
+                }
+                (StashMatchKind::AmbiguousOmens(va), StashMatchKind::AmbiguousOmens(vb)) => {
+                    va.cmp(vb)
+                }
+            })
+    });
+}
+
 /// Scans a regular rectangular grid panel (`12x12`, `24x24`, `12x5`, or `TradeOrMerchant`) in
 /// parallel via Rayon and resolves overlapping multi-cell/1x1 matches deterministically.
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -2290,6 +2351,7 @@ where
     }
 
     let mut candidates = Vec::new();
+    let mut seam_skipped_tall = Vec::new();
     for r in 0..panel.panel.rows {
         for c in 0..panel.panel.cols {
             if !occupied[usize::from(r) * cols + usize::from(c)] {
@@ -2318,6 +2380,15 @@ where
                 if usize::from(w) * usize::from(h) > 1
                     && crosses_hard_internal_seam(&vert_seams, &horiz_seams, cols, c, r, w, h)
                 {
+                    if matches!((w, h), (1 | 2, 4)) {
+                        seam_skipped_tall.push(RegularMatchCandidate {
+                            col: c,
+                            row: r,
+                            w,
+                            h,
+                            ref_rect: panel.span_ref_rect(c, r, w, h),
+                        });
+                    }
                     continue;
                 }
                 candidates.push(RegularMatchCandidate {
@@ -2355,26 +2426,7 @@ where
 
     // Deterministic overlap resolution: sort by priority (coverage * confidence), then tie-break
     // deterministically by reading order and canonical ID, and claim grid cells greedily.
-    accepted.sort_unstable_by(|a, b| {
-        b.priority
-            .total_cmp(&a.priority)
-            .then_with(|| a.row.cmp(&b.row))
-            .then_with(|| a.col.cmp(&b.col))
-            .then_with(|| b.w.cmp(&a.w))
-            .then_with(|| b.h.cmp(&a.h))
-            .then_with(|| match (&a.match_kind, &b.match_kind) {
-                (StashMatchKind::Single(sa), StashMatchKind::Single(sb)) => sa.cmp(sb),
-                (StashMatchKind::Single(_), StashMatchKind::AmbiguousOmens(_)) => {
-                    std::cmp::Ordering::Less
-                }
-                (StashMatchKind::AmbiguousOmens(_), StashMatchKind::Single(_)) => {
-                    std::cmp::Ordering::Greater
-                }
-                (StashMatchKind::AmbiguousOmens(va), StashMatchKind::AmbiguousOmens(vb)) => {
-                    va.cmp(vb)
-                }
-            })
-    });
+    sort_accepted_slots(&mut accepted);
 
     let mut claimed = vec![false; cell_count];
     let mut resolved = Vec::with_capacity(accepted.len());
@@ -2400,6 +2452,75 @@ where
             }
         }
         resolved.push(slot);
+    }
+
+    // Bounded fallback pass for 1x4 / 2x4 unique items (e.g. WAR SPOILS staves whose grid
+    // dividers remain visible across red item backgrounds): inspect only seam-skipped 1x4/2x4
+    // rects whose cells are all still unclaimed by confirmed normal-pass items.
+    let tall_fallback_cands: Vec<RegularMatchCandidate> = seam_skipped_tall
+        .into_iter()
+        .filter(|cand| {
+            for dr in 0..cand.h {
+                for dc in 0..cand.w {
+                    if claimed[usize::from(cand.row + dr) * cols + usize::from(cand.col + dc)] {
+                        return false;
+                    }
+                }
+            }
+            true
+        })
+        .collect();
+
+    if !tall_fallback_cands.is_empty() {
+        let mut tall_accepted: Vec<AcceptedSlot> = tall_fallback_cands
+            .par_iter()
+            .filter_map(|cand| {
+                evaluate_candidate_patch(
+                    raw_frame,
+                    view,
+                    norm_1440,
+                    cand.ref_rect,
+                    ItemSlotSize {
+                        cols: cand.w,
+                        rows: cand.h,
+                    },
+                    panel.panel.kind,
+                    cand.col,
+                    cand.row,
+                    bank,
+                    match_cfg,
+                    item_policy,
+                )
+                .filter(|slot| {
+                    slot.is_unique && matches!(slot.match_kind, StashMatchKind::Single(_))
+                })
+            })
+            .collect();
+
+        sort_accepted_slots(&mut tall_accepted);
+        for slot in tall_accepted {
+            let mut overlaps = false;
+            for dr in 0..slot.h {
+                for dc in 0..slot.w {
+                    if claimed[usize::from(slot.row + dr) * cols + usize::from(slot.col + dc)] {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if overlaps {
+                    break;
+                }
+            }
+            if overlaps {
+                continue;
+            }
+            for dr in 0..slot.h {
+                for dc in 0..slot.w {
+                    claimed[usize::from(slot.row + dr) * cols + usize::from(slot.col + dc)] = true;
+                }
+            }
+            resolved.push(slot);
+        }
     }
 
     resolved.sort_unstable_by_key(|s| (s.row, s.col));
@@ -4449,6 +4570,366 @@ mod tests {
         assert_eq!(
             res.slots[0].match_kind,
             StashMatchKind::Single("artificers".to_owned())
+        );
+    }
+
+    #[test]
+    fn detect_stash_12_prefers_unshifted_grid_over_higher_scoring_row_shifted_candidate() {
+        let mut frame = blank_frame(2560, 1440);
+        let cell = NOMINAL_CELL_PX_1440;
+        let ox = 414u32;
+        let oy = 205u32;
+        let stride = (frame.width as usize) * 4;
+        let gw = (cell * 12.0).round() as u32;
+
+        // Draw canonical 12x12 WAR SPOILS grid at (414, 205) with unclamped gridline ridges so
+        // row 0's dimmer gridlines + brighter item interiors give the +1-row shifted candidate at
+        // (414, 275) a higher raw GridScore than the true (414, 205) boundary.
+        draw_grid(&mut frame, ox, oy, 12, 12, cell);
+        let row0_bot = oy + cell.round() as u32;
+        let grid_bot = oy + (12.0 * cell).round() as u32;
+        for c in 0..=12u32 {
+            let lx = ox + (f64::from(c) * cell).round() as u32;
+            for y in oy..=grid_bot {
+                let color = if y < row0_bot {
+                    [28u8, 26, 24, 255]
+                } else {
+                    [44, 40, 36, 255]
+                };
+                let off = (y as usize) * stride + (lx as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&color);
+            }
+        }
+        for r in 0..=12u32 {
+            let ly = oy + (f64::from(r) * cell).round() as u32;
+            let color = if r == 0 {
+                [28u8, 26, 24, 255]
+            } else {
+                [44, 40, 36, 255]
+            };
+            for x in ox..=(ox + gw) {
+                let off = (ly as usize) * stride + (x as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&color);
+            }
+        }
+
+        // Give row 0 slightly brighter item interiors (reducing its dark_frac contribution) while
+        // keeping its top/vertical gridlines intact so it remains a true continuing grid row.
+        let r0_y0 = oy + 10;
+        let r0_y1 = row0_bot - 10;
+        for c in 0..12u32 {
+            let cx0 = ox + (f64::from(c) * cell).round() as u32 + 10;
+            let cx1 = ox + (f64::from(c + 1) * cell).round() as u32 - 10;
+            for y in r0_y0..r0_y1 {
+                for x in cx0..cx1 {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[54, 46, 40, 255]);
+                }
+            }
+        }
+
+        // Add a dark footer strip below row 11 (y = 205 + 12*cell .. 205 + 13*cell) with a bright
+        // bottom frame line and 5 internal vertical ticks (enough to pass
+        // `all_rows_have_grid_support` for a +1-row shifted candidate at (414, 275) and boost its
+        // raw GridScore above (414, 205), while NOT forming a 6+ divider continuing grid row).
+        let foot_y0 = grid_bot;
+        let foot_y1 = oy + (13.0 * cell).round() as u32;
+        for y in (foot_y0 + 1)..foot_y1 {
+            for x in ox..(ox + gw) {
+                let off = (y as usize) * stride + (x as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&[8, 8, 10, 255]);
+            }
+        }
+        for x in ox..=(ox + gw) {
+            let off = (foot_y1 as usize) * stride + (x as usize) * 4;
+            frame.rgba[off..off + 4].copy_from_slice(&[58, 54, 50, 255]);
+        }
+        for c in [0u32, 1, 2, 3, 4, 5, 12] {
+            let lx = ox + (f64::from(c) * cell).round() as u32;
+            for y in (foot_y0 + 1)..=foot_y1 {
+                let off = (y as usize) * stride + (lx as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&[58, 54, 50, 255]);
+            }
+        }
+
+        let maps = compute_grid_maps(&frame);
+        let shifted_oy = f64::from(oy) + cell;
+        let true_gs =
+            score_regular_grid(&maps, f64::from(ox), f64::from(oy), 12, 12, cell, cell, 0)
+                .expect("true (414, 205) score");
+        let shifted_gs =
+            score_regular_grid(&maps, f64::from(ox), shifted_oy, 12, 12, cell, cell, 0)
+                .expect("shifted (414, 275) score");
+        assert!(
+            shifted_gs.score > true_gs.score,
+            "precondition: shifted (414, 275) must outscore true (414, 205) ({:.2} vs {:.2})",
+            shifted_gs.score,
+            true_gs.score
+        );
+        assert!(
+            has_continuing_row(&maps, f64::from(ox), shifted_oy, 12, 12, cell, cell, false),
+            "precondition: shifted (414, 275) must see continuing row 0 above"
+        );
+        assert!(
+            !has_continuing_row(
+                &maps,
+                f64::from(ox),
+                f64::from(oy),
+                12,
+                12,
+                cell,
+                cell,
+                false
+            ) && !has_continuing_row(
+                &maps,
+                f64::from(ox),
+                f64::from(oy),
+                12,
+                12,
+                cell,
+                cell,
+                true,
+            ),
+            "precondition: true (414, 205) must have no continuing row above or below"
+        );
+
+        let panels = detect_stash_panels(&frame, &[]);
+        let regular: Vec<_> = panels
+            .iter()
+            .filter(|p| p.kind == StashPanelKind::RegularStash)
+            .collect();
+        assert_eq!(regular.len(), 1, "expected 1 RegularStash, got {panels:?}");
+        assert!(
+            (regular[0].rect_client.y as i32 - oy as i32).abs() <= 3,
+            "must select true unshifted y={oy}, got {:?}",
+            regular[0].rect_client
+        );
+    }
+
+    #[test]
+    fn scan_regular_panel_tall_unique_fallback_recovers_seam_crossed_staff_and_protects_confirmed_items()
+     {
+        // Slender shaft at cell boundaries (so redrawn WAR SPOILS grid dividers keep
+        // `score_seam_line >= 0.82`) with ornate wide medallions inside each of the 4 spanned
+        // cells for strong multi-cell template coverage.
+        let synth_staff = |kind: u8, w: u32, h: u32| -> FrameSnapshot {
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            let cx = (w as f32) * 0.5;
+            let cell_h = h / 4;
+            let med_half = (w as f32) * 0.28;
+            for y in 6..(h - 6) {
+                let y_in_cell = y % cell_h;
+                let in_medallion = y_in_cell >= 10 && y_in_cell + 10 < cell_h;
+                for x in 0..w {
+                    let dx = ((x as f32) - cx).abs();
+                    let in_shaft = dx <= 1.5;
+                    let on_medallion = if kind == 0 {
+                        in_medallion && dx <= med_half
+                    } else {
+                        let lx = ((x as f32) - (w as f32) * 0.16).abs();
+                        let rx = ((x as f32) - (w as f32) * 0.84).abs();
+                        let diag = ((x as f32) / (w as f32)
+                            - ((y_in_cell as f32) / (cell_h as f32)))
+                            .abs();
+                        in_medallion
+                            && (lx <= (w as f32) * 0.10 || rx <= (w as f32) * 0.10 || diag <= 0.08)
+                    };
+                    if !(on_medallion || in_shaft) {
+                        continue;
+                    }
+                    let px = match kind {
+                        0 => {
+                            // 1x4 crimson-gold quarterstaff
+                            if y < cell_h {
+                                [235u8, 185, 65, 255]
+                            } else if (y / 10).is_multiple_of(2) {
+                                [195, 75, 165, 255]
+                            } else {
+                                [145, 50, 120, 255]
+                            }
+                        }
+                        _ => {
+                            // 2x4 emerald-crimson twin-column staff
+                            if y < cell_h {
+                                [55u8, 225, 95, 255]
+                            } else if y >= 3 * cell_h {
+                                [215, 75, 125, 255]
+                            } else if (y / 10).is_multiple_of(2) {
+                                [55, 195, 85, 255]
+                            } else {
+                                [165, 65, 115, 255]
+                            }
+                        }
+                    };
+                    let off = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                    rgba[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            FrameSnapshot {
+                width: w,
+                height: h,
+                rgba,
+            }
+        };
+
+        let staff_1x4 = synth_staff(0, 70, 280);
+        let staff_2x4 = synth_staff(1, 140, 280);
+        let orb_1x1 = synth_distinct_icon(0, 70, 70);
+
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "exalted-orb".to_owned(),
+                name: "Exalted Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: orb_1x1.clone(),
+            })
+            .unwrap()
+            .with_is_stackable(true),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "divine-orb".to_owned(),
+                name: "Divine Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: synth_distinct_icon(1, 70, 70),
+            })
+            .unwrap()
+            .with_is_stackable(true),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "shyaba-staff".to_owned(),
+                name: "Shyaba".to_owned(),
+                slot_size: ItemSlotSize { cols: 1, rows: 4 },
+                image: staff_1x4.clone(),
+            })
+            .unwrap()
+            .with_is_unique(true),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "pillar-staff".to_owned(),
+                name: "Pillar of the Caged God".to_owned(),
+                slot_size: ItemSlotSize { cols: 2, rows: 4 },
+                image: staff_2x4.clone(),
+            })
+            .unwrap()
+            .with_is_unique(true),
+        ];
+        let bank = PreparedIconBank::new(templates, true);
+
+        let mut frame = blank_frame(2560, 1440);
+        let ox = 120u32;
+        let oy = 180u32;
+        let cell = NOMINAL_CELL_PX_1440;
+        let stride = (frame.width as usize) * 4;
+        draw_grid(&mut frame, ox, oy, 12, 12, cell);
+
+        let span_rect = |col: u32, row: u32, w: u32, h: u32| Rect {
+            x: ox + (f64::from(col) * cell).round() as u32,
+            y: oy + (f64::from(row) * cell).round() as u32,
+            width: (f64::from(w) * cell).round() as u32,
+            height: (f64::from(h) * cell).round() as u32,
+        };
+        let fill_red_bg = |f: &mut FrameSnapshot, r: Rect| {
+            for y in (r.y + 1)..(r.y + r.height) {
+                for x in (r.x + 1)..(r.x + r.width) {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    f.rgba[off..off + 4].copy_from_slice(&[65, 14, 14, 255]);
+                }
+            }
+        };
+        let redraw_internal_seams = |f: &mut FrameSnapshot, col: u32, row: u32, w: u32, h: u32| {
+            let rect = span_rect(col, row, w, h);
+            for dr in 1..h {
+                let ly = oy + (f64::from(row + dr) * cell).round() as u32;
+                for x in rect.x..=(rect.x + rect.width) {
+                    let off = (ly as usize) * stride + (x as usize) * 4;
+                    f.rgba[off..off + 4].copy_from_slice(&[98, 88, 78, 255]);
+                }
+            }
+            for dc in 1..w {
+                let lx = ox + (f64::from(col + dc) * cell).round() as u32;
+                for y in rect.y..=(rect.y + rect.height) {
+                    let off = (y as usize) * stride + (lx as usize) * 4;
+                    f.rgba[off..off + 4].copy_from_slice(&[98, 88, 78, 255]);
+                }
+            }
+        };
+
+        // 1. 1x4 unique staff at (2, 1) with visible internal horizontal gridlines over red bg.
+        let r_1x4 = span_rect(2, 1, 1, 4);
+        fill_red_bg(&mut frame, r_1x4);
+        blit_icon(&mut frame, &staff_1x4, r_1x4);
+        redraw_internal_seams(&mut frame, 2, 1, 1, 4);
+
+        // 2. 2x4 unique staff at (5, 1) with visible internal gridlines over red bg.
+        let r_2x4 = span_rect(5, 1, 2, 4);
+        fill_red_bg(&mut frame, r_2x4);
+        blit_icon(&mut frame, &staff_2x4, r_2x4);
+        redraw_internal_seams(&mut frame, 5, 1, 2, 4);
+
+        // 3. Another 1x4 staff at (9, 1) whose top cell (9, 1) holds a confirmed 1x1 Exalted Orb:
+        //    the normal pass must lock Exalted Orb and block any fallback 1x4 overlap there.
+        let r_blocked = span_rect(9, 1, 1, 4);
+        fill_red_bg(&mut frame, r_blocked);
+        blit_icon(&mut frame, &staff_1x4, r_blocked);
+        blit_icon(&mut frame, &orb_1x1, span_rect(9, 1, 1, 1));
+        redraw_internal_seams(&mut frame, 9, 1, 1, 4);
+
+        // Precondition: internal horizontal seams on both staves genuinely exceed the 0.82 cutoff.
+        let seam_y = oy + (2.0 * cell).round() as u32;
+        assert!(
+            score_seam_line(
+                &frame,
+                seam_y,
+                r_1x4.x + 8,
+                r_1x4.x + r_1x4.width - 8,
+                false
+            ) >= 0.82,
+            "precondition: 1x4 staff seam must trigger crosses_hard_internal_seam"
+        );
+        assert!(
+            score_seam_line(
+                &frame,
+                seam_y,
+                r_2x4.x + 8,
+                r_2x4.x + r_2x4.width - 8,
+                false
+            ) >= 0.82,
+            "precondition: 2x4 staff seam must trigger crosses_hard_internal_seam"
+        );
+
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+        assert!(
+            res.slots
+                .iter()
+                .any(|s| s.match_kind == StashMatchKind::Single("shyaba-staff".to_owned())),
+            "bounded fallback must recover seam-crossed 1x4 unique staff, got {:?}",
+            res.slots
+        );
+        assert!(
+            res.slots
+                .iter()
+                .any(|s| s.match_kind == StashMatchKind::Single("pillar-staff".to_owned())),
+            "bounded fallback must recover seam-crossed 2x4 unique staff, got {:?}",
+            res.slots
+        );
+        assert!(
+            res.slots
+                .iter()
+                .any(|s| s.match_kind == StashMatchKind::Single("exalted-orb".to_owned())),
+            "confirmed 1x1 orb must remain protected from 1x4 fallback, got {:?}",
+            res.slots
+        );
+        let shyaba_count = res
+            .slots
+            .iter()
+            .filter(|s| s.match_kind == StashMatchKind::Single("shyaba-staff".to_owned()))
+            .count();
+        assert_eq!(
+            shyaba_count, 1,
+            "only the unclaimed 1x4 staff should match (never over confirmed 1x1 orb), got {:?}",
+            res.slots
         );
     }
 }
