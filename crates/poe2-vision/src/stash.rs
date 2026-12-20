@@ -1414,8 +1414,8 @@ fn detect_general_merchant_grids(
     out
 }
 
-/// Checks whether a framed specialty-tab `1x1` box contains a real colored/occupied item rather
-/// than an empty dark interior or a faint placeholder silhouette.
+/// Checks whether a framed specialty-tab `1x1` box contains a real occupied item (colored or
+/// bright monochrome/metallic) rather than an empty dark interior or a faint placeholder silhouette.
 ///
 /// Rejects dark empty placeholders that have both `< 4%` center-inset pixels with `luma >= 95`
 /// and `StackRead::NoDigits` (never rejecting `Known`/`Uncertain` stacks or bright items).
@@ -1471,15 +1471,16 @@ fn has_non_empty_specialty_item(
     let mean_chroma = sum_chroma / f64::from(total);
     let mean_luma = sum_luma / f64::from(total);
     let sat_frac = f64::from(saturated_px) / f64::from(total);
+    let bright_frac = f64::from(bright_px) / f64::from(total);
 
     let has_brightness = mean_luma >= 20.5 || bright_px >= 20;
     let has_color =
         mean_chroma >= 9.0 || (max_chroma >= 32 && sat_frac >= 0.03) || vivid_bright_px >= 12;
-    if !(has_brightness && has_color) {
+    let has_bright_monochrome = mean_luma >= 20.5 && bright_frac >= 0.10;
+    if !((has_brightness && has_color) || has_bright_monochrome) {
         return false;
     }
 
-    let bright_frac = f64::from(bright_px) / f64::from(total);
     if bright_frac < 0.04 {
         let outer_client = view.to_client_rect(rect);
         let (primary_crop, _) = specialty_inner_crops(rect);
@@ -1512,10 +1513,10 @@ fn detect_specialty_tab(
     view: &NormalizedView,
     blocked: &[Rect],
 ) -> Option<DetectedPanelInternal> {
-    let search_x_max = (maps.w / 2).min(900).saturating_sub(84);
+    let search_x_max = (maps.w / 2).min(940);
     let search_y_min = 120usize;
     let search_y_max = maps.h.saturating_sub(110).min(BOTTOM_HUD_Y_1440);
-    if search_x_max <= 12 || search_y_max <= search_y_min + 84 {
+    if search_x_max <= 66 || search_y_max <= search_y_min + 84 {
         return None;
     }
 
@@ -1535,7 +1536,7 @@ fn detect_specialty_tab(
             let mut best_for_corner: Option<(f64, usize)> = None;
             let mut s = 54usize;
             while s <= 82 {
-                if x + s + 2 >= maps.w || y + s + 2 >= search_y_max {
+                if x + s + 2 >= search_x_max || y + s + 2 >= search_y_max {
                     break;
                 }
                 let sf = s as f64;
@@ -1573,7 +1574,7 @@ fn detect_specialty_tab(
                         let rx = x.saturating_add_signed(dx).max(2);
                         for ds in -1isize..=1 {
                             let rs = best_s.saturating_add_signed(ds).clamp(54, 82);
-                            if rx + rs + 2 >= maps.w || ry + rs + 2 >= search_y_max {
+                            if rx + rs + 2 >= search_x_max || ry + rs + 2 >= search_y_max {
                                 continue;
                             }
                             let sf = rs as f64;
@@ -1705,8 +1706,8 @@ fn detect_specialty_tab(
         return None;
     }
 
-    // Keep only framed boxes that contain non-empty saturated item content (rejecting faint grey
-    // or dark no-digits placeholder silhouettes).
+    // Keep only framed boxes that contain non-empty item content (colored or bright monochrome,
+    // rejecting faint grey or dark no-digits placeholder silhouettes).
     let mut occupied_slots: Vec<Rect> = best_cluster
         .into_iter()
         .filter(|&r| has_non_empty_specialty_item(raw_frame, view, norm_1440, r))
@@ -4220,6 +4221,234 @@ mod tests {
                 .any(|s| s.match_kind == StashMatchKind::Single("divine-orb".to_owned())),
             "real occupied slot must still match, got {:?}",
             res.slots
+        );
+    }
+
+    #[test]
+    fn specialty_tab_detects_rightmost_currency_column_at_x_767() {
+        let bank = build_test_bank();
+        let mut frame = blank_frame(2560, 1440);
+        // Include standard Currency tab boxes plus the rightmost column at x=767 (75x75, right edge 842).
+        let boxes = [
+            (120u32, 250u32),
+            (240, 250),
+            (767, 250),
+            (767, 350),
+            (767, 450),
+            (767, 550),
+        ];
+        for &(bx, by) in &boxes {
+            draw_framed_box(&mut frame, bx, by, 75);
+        }
+
+        // Populate two rightmost-column slots at x=767 with distinct icons and stack counts.
+        let inner_top = Rect {
+            x: 769,
+            y: 252,
+            width: 70,
+            height: 70,
+        };
+        let inner_second = Rect {
+            x: 769,
+            y: 352,
+            width: 70,
+            height: 70,
+        };
+        blit_icon(&mut frame, &synth_distinct_icon(0, 70, 70), inner_top);
+        draw_stack_digits(&mut frame, inner_top, "145");
+        blit_icon(&mut frame, &synth_distinct_icon(1, 70, 70), inner_second);
+        draw_stack_digits(&mut frame, inner_second, "40");
+
+        // Also draw a right-side 12x5 Inventory grid to verify SpecialtyTab stays on the left half.
+        draw_grid(&mut frame, 1665, 765, 12, 5, NOMINAL_CELL_PX_1440);
+
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+        let spec_panels: Vec<_> = res
+            .panels
+            .iter()
+            .filter(|p| p.kind == StashPanelKind::SpecialtyTab)
+            .collect();
+        assert_eq!(
+            spec_panels.len(),
+            1,
+            "expected 1 SpecialtyTab panel, got {:?}",
+            res.panels
+        );
+        assert!(
+            spec_panels[0].rect_client.x + spec_panels[0].rect_client.width <= 940,
+            "SpecialtyTab must remain strictly on the left half: {:?}",
+            spec_panels[0]
+        );
+
+        let right_col_slots: Vec<_> = res
+            .slots
+            .iter()
+            .filter(|s| s.panel_kind == StashPanelKind::SpecialtyTab && s.rect.x >= 764)
+            .collect();
+        assert_eq!(
+            right_col_slots.len(),
+            2,
+            "expected both rightmost x=767 Currency slots detected, got {:?}",
+            res.slots
+        );
+        assert!(right_col_slots.iter().any(|s| {
+            s.match_kind == StashMatchKind::Single("exalted-orb".to_owned())
+                && s.stack.status == StackRead::Known(145)
+        }));
+        assert!(right_col_slots.iter().any(|s| {
+            s.match_kind == StashMatchKind::Single("divine-orb".to_owned())
+                && s.stack.status == StackRead::Known(40)
+        }));
+    }
+
+    #[test]
+    fn specialty_tab_accepts_bright_monochrome_silver_item_and_rejects_empty_placeholders() {
+        let mut frame = blank_frame(2560, 1440);
+        let boxes = [(120u32, 260u32), (240, 260), (360, 260), (480, 260)];
+        for &(bx, by) in &boxes {
+            draw_framed_box(&mut frame, bx, by, 75);
+        }
+
+        // Build a bright metallic silver/monochrome 70x70 orb (chroma <= 8, mean_luma ~ 48,
+        // bright_frac >= 15% with luma >= 95), mirroring Artificer's Orb.
+        let mut silver_rgba = vec![0u8; 70 * 70 * 4];
+        for y in 0..70u32 {
+            for x in 0..70u32 {
+                let dx = (x as f32) - 34.5;
+                let dy = (y as f32) - 34.5;
+                let r = (dx * dx + dy * dy).sqrt();
+                let off = ((y as usize) * 70 + (x as usize)) * 4;
+                if r <= 24.0 {
+                    let ring = ((r * 0.7).sin() * 25.0) + ((dx - dy) * 1.4);
+                    let base = (128.0 - r * 2.2 + ring).clamp(45.0, 215.0) as u8;
+                    // Slight warm/cool silver tint with chroma == 8 (< 9.0 threshold).
+                    let ch_r = base;
+                    let ch_g = base.saturating_sub(3);
+                    let ch_b = base.saturating_sub(8);
+                    silver_rgba[off..off + 4].copy_from_slice(&[ch_r, ch_g, ch_b, 255]);
+                }
+            }
+        }
+        let silver_icon = FrameSnapshot {
+            width: 70,
+            height: 70,
+            rgba: silver_rgba,
+        };
+
+        // Box 0: bright monochrome silver item.
+        blit_icon(
+            &mut frame,
+            &silver_icon,
+            Rect {
+                x: 122,
+                y: 262,
+                width: 70,
+                height: 70,
+            },
+        );
+
+        // Box 1: left empty dark background (luma ~ 8, bright_frac = 0%).
+        // Box 2: dim monochrome placeholder (max luma <= 74, bright_frac = 0%, NoDigits).
+        let mut dim_placeholder = silver_icon.clone();
+        for px in dim_placeholder.rgba.as_chunks_mut::<4>().0 {
+            if px[3] > 0 {
+                let v = ((u16::from(px[0]) * 32) / 100).min(72) as u8;
+                px[0] = v;
+                px[1] = v.saturating_sub(2);
+                px[2] = v.saturating_sub(4);
+                assert!(pixel_luma(*px) <= 74.0);
+            }
+        }
+        blit_icon(
+            &mut frame,
+            &dim_placeholder,
+            Rect {
+                x: 362,
+                y: 262,
+                width: 70,
+                height: 70,
+            },
+        );
+
+        let view = NormalizedView::from_dimensions(frame.width, frame.height);
+        assert!(
+            has_non_empty_specialty_item(
+                &frame,
+                &view,
+                &frame,
+                Rect {
+                    x: 120,
+                    y: 260,
+                    width: 75,
+                    height: 75,
+                }
+            ),
+            "bright monochrome silver item must pass has_non_empty_specialty_item"
+        );
+        assert!(
+            !has_non_empty_specialty_item(
+                &frame,
+                &view,
+                &frame,
+                Rect {
+                    x: 240,
+                    y: 260,
+                    width: 75,
+                    height: 75,
+                }
+            ),
+            "empty dark specialty slot must be rejected"
+        );
+        assert!(
+            !has_non_empty_specialty_item(
+                &frame,
+                &view,
+                &frame,
+                Rect {
+                    x: 360,
+                    y: 260,
+                    width: 75,
+                    height: 75,
+                }
+            ),
+            "dim monochrome placeholder (max luma <= 74, 0% bright) must be rejected"
+        );
+
+        let mut templates = build_test_bank().templates().to_vec();
+        templates.push(
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "artificers".to_owned(),
+                name: "Artificer's Orb".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: silver_icon,
+            })
+            .unwrap()
+            .with_is_stackable(true),
+        );
+        let bank = PreparedIconBank::new(templates, true);
+
+        let res = scan_stash_frame(
+            &frame,
+            &bank,
+            default_stash_item_policy,
+            &StashScanConfig::default(),
+        );
+        assert_eq!(res.panels.len(), 1);
+        assert_eq!(res.panels[0].kind, StashPanelKind::SpecialtyTab);
+        assert_eq!(
+            res.slots.len(),
+            1,
+            "only the bright silver item should match, got {:?}",
+            res.slots
+        );
+        assert_eq!(
+            res.slots[0].match_kind,
+            StashMatchKind::Single("artificers".to_owned())
         );
     }
 }

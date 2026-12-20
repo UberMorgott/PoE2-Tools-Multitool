@@ -29,6 +29,97 @@ pub const DIVINE_BASE_TYPE_ID: &str = "Metadata/Items/Currency/CurrencyModValues
 /// GGG `BaseItemTypeId` for Chaos Orb.
 pub const CHAOS_BASE_TYPE_ID: &str = "Metadata/Items/Currency/CurrencyRerollRare";
 
+/// Verified `PoE` 2 1.0 Conquerors Forgemark `(BaseItemTypeId, canonical_id, display_name)`
+/// mappings so Forgemarks achieve 2-source (`poe.ninja` + `ggg-cx`) consensus even when
+/// `poe2scout` does not expose a Forgemarks category.
+pub const FORGEMARK_BASE_TYPE_IDENTITIES: &[(&str, &str, &str)] = &[
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeWeaponLow",
+        "crimson-iron",
+        "Crimson Iron",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeWeapon",
+        "sanguine-iron",
+        "Sanguine Iron",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeWeaponHigh",
+        "sovereign-iron",
+        "Sovereign Iron",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeWeaponModTier",
+        "sanguar-resin",
+        "Sanguar Resin",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeArmourLow",
+        "scarlet-hide",
+        "Scarlet Hide",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeArmour",
+        "incurable-hide",
+        "Incurable Hide",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeArmourHigh",
+        "undying-hide",
+        "Undying Hide",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeArmourModTier",
+        "sanguar-thread",
+        "Sanguar Thread",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeJewelleryLow",
+        "vermilion-gold",
+        "Vermilion Gold",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeJewellery",
+        "auric-gold",
+        "Auric Gold",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeJewelleryHigh",
+        "eternal-gold",
+        "Eternal Gold",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeJewelleryModTier",
+        "sanguar-oil",
+        "Sanguar Oil",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeEzomyte",
+        "bloodvial-of-eldra",
+        "Bloodvial of Eldra",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeKarui",
+        "bloodvial-of-komaki",
+        "Bloodvial of Komaki",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeMaraketh",
+        "bloodvial-of-rithva",
+        "Bloodvial of Rithva",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeVampireJewellery",
+        "bloodvial-of-sevira",
+        "Bloodvial of Sevira",
+    ),
+    (
+        "Metadata/Items/Currency/ConquerorsReforgeJewel",
+        "raw-bloodstone",
+        "Raw Bloodstone",
+    ),
+];
+
 /// Mapping metadata turning a GGG `BaseItemTypeId` into a normalized [`FeedItem`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemIdentity {
@@ -416,13 +507,26 @@ pub fn parse_ggg_cx_snapshot<S: BuildHasher>(
     let final_chaos_to_exalted = chaos_to_exalted;
 
     let mut merged_identities = default_anchor_identities();
+    for &(base_id, canonical_id, name) in FORGEMARK_BASE_TYPE_IDENTITIES {
+        merged_identities.insert(
+            base_id.to_owned(),
+            ItemIdentity {
+                canonical_id: canonical_id.to_owned(),
+                name: name.to_owned(),
+                category: "Forgemarks".to_owned(),
+                image_url: None,
+                slot_cols: 1,
+                slot_rows: 1,
+            },
+        );
+    }
     for (base_id, ident) in identities {
         merged_identities
             .entry(base_id.clone())
-            .and_modify(|anchor| {
-                // Keep canonical anchor IDs ("exalted"/"divine"/"chaos") while picking up CDN art.
-                if anchor.image_url.is_none() && ident.image_url.is_some() {
-                    anchor.image_url.clone_from(&ident.image_url);
+            .and_modify(|existing| {
+                // Keep built-in canonical IDs while picking up CDN art from feed metadata.
+                if existing.image_url.is_none() && ident.image_url.is_some() {
+                    existing.image_url.clone_from(&ident.image_url);
                 }
             })
             .or_insert_with(|| ident.clone());
@@ -968,5 +1072,107 @@ mod tests {
             flux_div_priced.price_ex,
             rune_chaos_priced.price_ex
         );
+    }
+
+    #[test]
+    fn forgemarks_category_and_static_ggg_cx_identities_reach_solid_consensus() {
+        use crate::live_feeds::{EXCHANGE_CATEGORIES, parse_poe_ninja_exchange_overview};
+        use std::fmt::Write as _;
+
+        assert!(EXCHANGE_CATEGORIES.contains(&"Forgemarks"));
+
+        let hour_ts = 1_797_584_400_u64;
+        let mut markets = format!(
+            r#"{{
+                "league": "Conquerors of Wraeclast",
+                "market_pair": ["{DIVINE_BASE_TYPE_ID}", "{EXALTED_BASE_TYPE_ID}"],
+                "volume_traded": {{
+                    "{DIVINE_BASE_TYPE_ID}": 100,
+                    "{EXALTED_BASE_TYPE_ID}": 30000
+                }}
+            }}"#
+        );
+        for &(base_id, _, _) in FORGEMARK_BASE_TYPE_IDENTITIES {
+            let _ = write!(
+                markets,
+                r#",{{
+                    "league": "Conquerors of Wraeclast",
+                    "market_pair": ["{base_id}", "{EXALTED_BASE_TYPE_ID}"],
+                    "volume_traded": {{
+                        "{base_id}": 200,
+                        "{EXALTED_BASE_TYPE_ID}": 20000
+                    }}
+                }}"#
+            );
+        }
+        let ggg_json = format!(r#"{{"markets": [{markets}]}}"#);
+
+        // No external `poe2scout` identities passed: static Forgemarks table must resolve all 17.
+        let snap = parse_ggg_cx_snapshot(
+            &ggg_json,
+            "Conquerors of Wraeclast",
+            hour_ts,
+            &HashMap::new(),
+        )
+        .expect("parse forgemarks ggg cx");
+
+        for &(_, canonical_id, display_name) in FORGEMARK_BASE_TYPE_IDENTITIES {
+            let item = snap
+                .items
+                .iter()
+                .find(|i| i.canonical_id == canonical_id)
+                .unwrap_or_else(|| panic!("missing static ggg-cx mapping for {canonical_id}"));
+            assert_eq!(item.name, display_name);
+            assert_eq!(item.category, "Forgemarks");
+            assert!((item.price_ex - 100.0).abs() < 1e-9);
+            assert_eq!(item.volume, 200);
+        }
+
+        // Cross-check against `poe.ninja` `type=Forgemarks` (including renamed `crimson-leather`
+        // -> `Sanguar Thread` / `sanguar-thread`) -> 2-source Solid consensus.
+        let ninja_json = r#"{
+            "core": { "primary": "divine", "rates": { "exalted": 300.0 } },
+            "lines": [
+                { "id": "auric-gold", "primaryValue": 0.34, "volumePrimaryValue": 100.0 },
+                { "id": "crimson-leather", "primaryValue": 0.34, "volumePrimaryValue": 100.0 }
+            ],
+            "items": [
+                {
+                    "id": "auric-gold",
+                    "name": "Auric Gold",
+                    "image": "https://assets.poe.ninja/poe2/items/stackablecurrency/refinedvermiliongold.webp",
+                    "category": "Forgemarks"
+                },
+                {
+                    "id": "crimson-leather",
+                    "name": "Sanguar Thread",
+                    "image": "https://assets.poe.ninja/poe2/items/stackablecurrency/sanguarthread.webp",
+                    "category": "Forgemarks"
+                }
+            ]
+        }"#;
+        let (ninja_items, _) =
+            parse_poe_ninja_exchange_overview(ninja_json, "Forgemarks", Some(300.0))
+                .expect("parse ninja forgemarks");
+        let mut combined = ninja_items;
+        combined.extend(snap.items);
+
+        let now_unix = hour_ts + 1200;
+        let book = build_live_price_book(
+            "Conquerors of Wraeclast",
+            now_unix,
+            now_unix,
+            300.0,
+            &combined,
+            &ConsensusConfig::default(),
+        );
+        for name in ["Auric Gold", "Sanguar Thread"] {
+            let quote = book
+                .lookup_at(name, now_unix)
+                .unwrap_or_else(|| panic!("missing quote for {name}"));
+            assert_eq!(quote.confidence, PriceConfidence::Solid);
+            assert!(quote.sources.iter().any(|s| s == "poe.ninja"));
+            assert!(quote.sources.iter().any(|s| s == GGG_CX_SOURCE));
+        }
     }
 }

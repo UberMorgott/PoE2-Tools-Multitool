@@ -324,6 +324,39 @@ const DIGIT_TEMPLATES: &[(char, [&str; GLYPH_H])] = &[
     ),
 ];
 
+/// Real-capture 1080p Fontin `8x12` masks used strictly to refine confidence AFTER a digit has
+/// already passed primary classification, geometry checks, `min_score`, and `MIN_GLYPH_MARGIN`.
+const FONTIN_CONFIDENCE_REFINEMENT_MASKS: &[(char, [&str; GLYPH_H])] = &[
+    (
+        '1',
+        [
+            "....####", "########", "......##", "......##", "......##", "......##", "......##",
+            "......##", "......##", "......##", "......##", "......##",
+        ],
+    ),
+    (
+        '1',
+        [
+            "..####..", "######..", "...###..", "...###..", "...###..", "...###..", "...###..",
+            "...###..", "...###..", "...###..", "...#####", ".....#..",
+        ],
+    ),
+    (
+        '2',
+        [
+            "#######.", "#.....#.", "......##", "......##", "......#.", ".....##.", "...###..",
+            "...##...", "..#.....", ".#......", "###.....", "#.#.....",
+        ],
+    ),
+    (
+        '3',
+        [
+            ".#####..", "##...##.", "......#.", ".....#..", "....##..", "....###.", ".....##.",
+            "......##", "......##", ".....##.", ".....##.", "..###...",
+        ],
+    ),
+];
+
 #[inline]
 pub(crate) fn pixel_luma(px: [u8; 4]) -> f32 {
     0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2])
@@ -402,11 +435,37 @@ fn stack_soft_ink_matches(rgba: [u8; 4], ink: u8) -> bool {
     let luma = pixel_luma(rgba);
 
     match ink {
-        1 => cmin >= 165 && chroma < 45,
+        1 => cmin >= 135 && chroma < 45,
         2 => r >= 175 && g >= 150 && b <= 145 && luma >= 145.0,
         3 => g >= 160 && b >= 170 && r <= 145 && luma >= 140.0,
         _ => false,
     }
+}
+
+/// Checks if a pixel at `(x, y)` is 8-adjacent to any pixel belonging to `kept_glyphs`
+/// (i.e. part of an already-accepted digit's anti-aliased fringe rather than a separate digit).
+#[inline]
+fn is_adjacent_to_kept_glyph(
+    core_labels: &[u16],
+    rw: usize,
+    rh: usize,
+    kept_glyphs: &[ComponentBox],
+    x: usize,
+    y: usize,
+) -> bool {
+    let y_lo = y.saturating_sub(1);
+    let y_hi = (y + 1).min(rh - 1);
+    let x_lo = x.saturating_sub(1);
+    let x_hi = (x + 1).min(rw - 1);
+    for ny in y_lo..=y_hi {
+        for nx in x_lo..=x_hi {
+            let cid = core_labels[ny * rw + nx];
+            if cid != 0 && kept_glyphs.iter().any(|g| g.id == cid) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Checks whether any rejected or soft-ink digit-sized component with dark outline contrast sits
@@ -444,6 +503,7 @@ fn has_adjacent_uncounted_stack_digit(
             } else if !upscaled {
                 let px = cell_pixel(eff_rgba, cw, x, y);
                 if stack_soft_ink_matches(px, anchor_ink)
+                    && !is_adjacent_to_kept_glyph(core_labels, rw, rh, kept_glyphs, x, y)
                     && has_dark_contrast_neighbor(eff_rgba, cw, ch, x, y, contrast_radius)
                 {
                     soft_mask[idx] = true;
@@ -1233,7 +1293,15 @@ fn classify_glyph(
     if best_score < min_score || (best_score - second_score) < MIN_GLYPH_MARGIN {
         return None;
     }
-    Some((best_char, best_score))
+
+    let mut refined_score = best_score;
+    for &(ch, ref rows) in FONTIN_CONFIDENCE_REFINEMENT_MASKS {
+        if ch == best_char {
+            let tmpl = template_bitmap(rows);
+            refined_score = refined_score.max(score_bitmap(&sample, &tmpl));
+        }
+    }
+    Some((best_char, refined_score))
 }
 
 /// Parses recognized stack text such as `"1"`, `"34"`, `"1,250"`, `"1.2k"`, `"1,2k"`, `"5k"`.
@@ -2602,6 +2670,114 @@ mod tests {
         let with_ru = vec!["en-US".to_owned(), "ru-RU".to_owned()];
         assert!(ocr_language_available(&with_ru, GameLanguage::En));
         assert!(ocr_language_available(&with_ru, GameLanguage::Ru));
+    }
+
+    #[test]
+    fn fontin_refinement_masks_raise_123_confidence_without_darkening_false_positives() {
+        let mut empty = vec![0u8; 70 * 70 * 4];
+        for px in empty.as_chunks_mut::<4>().0 {
+            *px = [16, 14, 20, 255];
+        }
+        let white = [252, 252, 252, 255];
+
+        // 1. Real-capture 1080p Fontin '1' (both 4x12 / 5x12 variants), '2', '3' (and multi-digit
+        //    '13'/'12') must all pass >= 0.72 confidence via FONTIN_CONFIDENCE_REFINEMENT_MASKS.
+        let one_a: [&str; 12] = [
+            "..##", "####", "...#", "...#", "...#", "...#", "...#", "...#", "...#", "...#", "...#",
+            "...#",
+        ];
+        let one_b: [&str; 12] = [
+            ".###.", "####.", "..##.", "..##.", "..##.", "..##.", "..##.", "..##.", "..##.",
+            "..##.", "..###", "...#.",
+        ];
+        let two_m = &FONTIN_CONFIDENCE_REFINEMENT_MASKS[2].1;
+        let three_m = &FONTIN_CONFIDENCE_REFINEMENT_MASKS[3].1;
+
+        for (label, expected, glyphs) in [
+            ("fontin-1-a", 1u32, vec![(8usize, &one_a[..])]),
+            ("fontin-1-b", 1u32, vec![(8usize, &one_b[..])]),
+            ("fontin-2", 2u32, vec![(8usize, &two_m[..])]),
+            ("fontin-3", 3u32, vec![(8usize, &three_m[..])]),
+            (
+                "fontin-13",
+                13u32,
+                vec![(8usize, &one_a[..]), (15usize, &three_m[..])],
+            ),
+            (
+                "fontin-12",
+                12u32,
+                vec![(8usize, &one_a[..]), (15usize, &two_m[..])],
+            ),
+        ] {
+            let mut buf = empty.clone();
+            for (x0, rows) in glyphs {
+                paint_outlined_bitmap(&mut buf, x0, 6, rows, white);
+            }
+            let res = read_stack_count_detailed(&buf, 70, 70);
+            assert_eq!(
+                res.status,
+                StackRead::Known(expected),
+                "{label}: expected Known({expected}), got {res:?}"
+            );
+            assert!(
+                res.confidence >= 0.72,
+                "{label}: expected confidence >= 0.72, got {res:?}"
+            );
+        }
+
+        // 2. Solid vertical bar (no beak/foot) must STILL be rejected — refinement masks never
+        //    bypass primary classification or `has_one_glyph_geometry`.
+        let mut bar_buf = empty.clone();
+        let solid_bar = ["###"; 12];
+        paint_outlined_bitmap(&mut bar_buf, 8, 6, &solid_bar, white);
+        let bar_res = read_stack_count_detailed(&bar_buf, 70, 70);
+        assert_ne!(
+            bar_res.status,
+            StackRead::Known(1),
+            "solid vertical bar must never misread as Known(1), got {bar_res:?}"
+        );
+
+        // 3. Darkening variants of "12" (dimming the second digit '2' across 250..=170 and every
+        //    integer luma in 135..=170, including exact 164) must NEVER truncate to false `Known(1)`.
+        for luma in (135u8..=170).chain([
+            172, 178, 184, 190, 196, 202, 208, 215, 222, 229, 236, 243, 250,
+        ]) {
+            let mut buf = empty.clone();
+            paint_outlined_bitmap(&mut buf, 8, 6, &one_a, white);
+            paint_outlined_bitmap(&mut buf, 15, 6, two_m, [luma, luma, luma, 255]);
+            let res = read_stack_count_detailed(&buf, 70, 70);
+            if (135..=170).contains(&luma) {
+                assert_eq!(
+                    res.status,
+                    StackRead::Uncertain,
+                    "darkened '12' (second digit luma={luma}) must return Uncertain, never Known(1); got {res:?}"
+                );
+            } else {
+                assert!(
+                    matches!(res.status, StackRead::Known(12) | StackRead::Uncertain),
+                    "darkened '12' (second digit luma={luma}) must be Known(12) or Uncertain, never Known(1); got {res:?}"
+                );
+            }
+        }
+
+        // 4. Soft 1px anti-aliased fringe directly touching a clean '1' (luma=150) must NOT be
+        //    misclassified as an uncounted adjacent digit.
+        let mut aa_buf = empty;
+        paint_outlined_bitmap(&mut aa_buf, 8, 6, &one_a, white);
+        for y in 6..18usize {
+            let off = (y * 70 + 12) * 4;
+            aa_buf[off..off + 4].copy_from_slice(&[150, 150, 150, 255]);
+        }
+        let aa_res = read_stack_count_detailed(&aa_buf, 70, 70);
+        assert_eq!(
+            aa_res.status,
+            StackRead::Known(1),
+            "1px soft AA fringe touching clean '1' must stay Known(1), got {aa_res:?}"
+        );
+        assert!(
+            aa_res.confidence >= 0.72,
+            "expected conf >= 0.72, got {aa_res:?}"
+        );
     }
 
     #[cfg(windows)]

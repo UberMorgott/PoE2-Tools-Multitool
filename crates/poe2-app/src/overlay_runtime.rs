@@ -37,6 +37,7 @@ const PRIMARY_CORE_CATEGORIES: &[&str] = &["Currency", "Ritual"];
 
 /// Tier-1 core exchange categories synced immediately after Currency/Ritual and before Uniques.
 const SECONDARY_EXCHANGE_CATEGORIES: &[&str] = &[
+    "Forgemarks",
     "Runes",
     "Essences",
     "Delirium",
@@ -814,8 +815,8 @@ fn icon_priority_tier(entry: &CatalogIconEntry) -> u8 {
 /// Selects ALL catalog entries with valid CDN URLs ordered for progressive staged syncing:
 /// 0. ALL `1x1` non-unique `omen-of-*` Ritual Omens FIRST (so every Omen lands in batch 1)
 /// 1. `Currency` & remaining `Ritual` items (so all common currencies land in batch 1)
-/// 2. Core exchange categories (`Runes`, `Essences`, `Delirium`, `Breach`, `Expedition`,
-///    `SoulCores`, `Fragments`, `Waystones`, `Tablets`, `PrecursorTablets`, `Abyss`)
+/// 2. Core exchange categories (`Forgemarks`, `Runes`, `Essences`, `Delirium`, `Breach`,
+///    `Expedition`, `SoulCores`, `Fragments`, `Waystones`, `Tablets`, `PrecursorTablets`, `Abyss`)
 /// 3. `Uniques`
 /// 4. Remaining catalog categories, each tier sorted by price descending.
 #[must_use]
@@ -1234,6 +1235,29 @@ mod tests {
                 icon_ambiguous: false,
             });
         }
+        quotes.insert(
+            "auric-gold".to_owned(),
+            PriceQuote {
+                chaos_or_exalt_value: 400.0,
+                divine_value: None,
+                confidence: PriceConfidence::Solid,
+                sources: vec!["poe.ninja".to_owned(), "ggg-cx".to_owned()],
+                note: None,
+                diverging_range_ex: None,
+            },
+        );
+        names.insert("auric-gold".to_owned(), "Auric Gold".to_owned());
+        icons.push(CatalogIconEntry {
+            canonical_id: "auric-gold".to_owned(),
+            name: "Auric Gold".to_owned(),
+            category: "Forgemarks".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image_url:
+                "https://assets.poe.ninja/poe2/items/stackablecurrency/refinedvermiliongold.webp"
+                    .to_owned(),
+            is_unique: false,
+            icon_ambiguous: false,
+        });
         let book = LivePriceBook::new("TestLeague", now_unix_secs(), 150.0, quotes, names, icons);
         let selected = select_priority_icons(&book);
         let ritual_in_top = selected
@@ -1242,8 +1266,10 @@ mod tests {
             .filter(|e| e.category == "Ritual")
             .count();
         assert_eq!(ritual_in_top, 20);
-        // Core Ritual items must also land ahead of all 200 high-value Uniques in batch 1.
+        // Core Ritual items land ahead of Forgemarks, and Forgemarks land ahead of all 200 Uniques.
         assert!(selected.iter().take(20).all(|e| e.category == "Ritual"));
+        assert_eq!(selected[20].canonical_id, "auric-gold");
+        assert_eq!(selected[20].category, "Forgemarks");
     }
 
     #[test]

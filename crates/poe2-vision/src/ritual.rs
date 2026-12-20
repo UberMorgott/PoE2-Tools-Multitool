@@ -2017,6 +2017,7 @@ pub struct IconMatch {
     pub canonical_id: String,
     pub name: String,
     pub score: f32,
+    /// Raw Pass-1 score margin over the runner-up template (before any color tie-break).
     pub runner_up_margin: f32,
     /// Margin over the highest-scoring template with distinct icon art (ignores shared-art twins).
     pub effective_margin: f32,
@@ -3531,6 +3532,20 @@ fn is_high_grade_shared_match(
 }
 
 #[inline]
+fn is_decisive_clean_high_match(
+    outcome: &SlotMatchOutcome,
+    thresholds: &SlotMatchThresholds,
+) -> bool {
+    matches!(
+        outcome,
+        SlotMatchOutcome::Matched(m)
+            if matches!(m.visual_confidence, VisualConfidence::High)
+                && !m.icon_ambiguous
+                && m.runner_up_margin >= thresholds.high_runner_up_margin
+    )
+}
+
+#[inline]
 fn should_run_phase_refinement(
     slot_size: ItemSlotSize,
     src_exceeds_target: bool,
@@ -3542,7 +3557,7 @@ fn should_run_phase_refinement(
         && src_exceeds_target
         && base_top_score.is_finite()
         && base_top_score >= PHASE_REFINE_MIN_BASE_SCORE
-        && !is_clean_high_match(base)
+        && !is_decisive_clean_high_match(base, thresholds)
         && !is_high_grade_shared_match(base, thresholds)
 }
 
@@ -3597,8 +3612,15 @@ impl PhaseRefinementAcc {
         if best.score <= base_top_score {
             return base;
         }
-        if self.best_conflicting_id_score.is_finite()
-            && best.score - self.best_conflicting_id_score < PHASE_CROSS_ID_MIN_MARGIN
+        let mut conflicting_score = self.best_conflicting_id_score;
+        if let SlotMatchOutcome::Matched(ref base_m) = base
+            && is_clean_high_match(&base)
+            && base_m.canonical_id != best.canonical_id
+        {
+            conflicting_score = conflicting_score.max(base_m.score);
+        }
+        if conflicting_score.is_finite()
+            && best.score - conflicting_score < PHASE_CROSS_ID_MIN_MARGIN
         {
             return base;
         }
@@ -4351,7 +4373,7 @@ fn match_scored_patch_outcome(
     };
 
     // Stage-2 Omen hue/chroma discrimination when the Pass-1 winner is a 1x1 Omen with direct
-    // shape doppelgängers (including pairs whose Pass-1 margin fell below `0.08`).
+    // shape doppelgängers (including pairs whose Pass-1 margin fell below `high_runner_up_margin`).
     let owned_index;
     let index_ref: Option<&OmenDoppelgangerIndex> =
         if slot_size == ItemSlotSize::ONE_BY_ONE && winner.is_omen_template() {
@@ -4416,7 +4438,7 @@ fn match_scored_patch_outcome(
             let Some(&(_, rival_ps)) = scored.iter().find(|&&(si, _)| si == rival_idx) else {
                 continue;
             };
-            let close_score = (best.score - rival_ps.score) < thresholds.min_runner_up_margin;
+            let close_score = (best.score - rival_ps.score) < thresholds.high_runner_up_margin;
             let close_low_sat_shape = low_sat_or_red
                 && (best.gray_ncc - rival_ps.gray_ncc) <= OMEN_LOW_SAT_MAX_GRAY_DELTA
                 && rival_ps.gray_ncc >= thresholds.min_gray_ncc;
@@ -4653,19 +4675,18 @@ fn match_scored_patch_outcome(
                         } else {
                             VisualConfidence::Medium
                         };
-                        let color_margin = (rmse_margin / 255.0).min(cand_non_family_margin);
-                        let cand_runner_up_margin = if cand_dup_tie {
+                        // Preserve raw Pass-1 shape margin (never inflated by color RMSE tie-break)
+                        // so `is_decisive_clean_high_match` still triggers ±1 px phase refinement.
+                        let raw_runner_up_margin = if cand_dup_tie || best_ci != idx {
                             0.0
-                        } else if best_ci == idx {
-                            reported_margin.max(color_margin)
                         } else {
-                            color_margin
+                            reported_margin
                         };
                         return SlotMatchOutcome::Matched(IconMatch {
                             canonical_id: cand.canonical_id.clone(),
                             name: cand.name.clone(),
                             score: best_cps.score,
-                            runner_up_margin: cand_runner_up_margin,
+                            runner_up_margin: raw_runner_up_margin,
                             effective_margin: cand_non_family_margin,
                             visual_confidence,
                             icon_ambiguous,
@@ -9467,6 +9488,294 @@ mod tests {
                     SlotTint::Unknown,
                 )),
                 "bank path must also reject conflicting cross-phase High tie"
+            );
+        }
+    }
+
+    #[test]
+    fn omen_doppelganger_margin_between_min_and_high_promotes_to_high() {
+        let blue_omen = synth_omen_twin([72, 162, 232]);
+        let gold_omen = synth_omen_twin([228, 128, 56]);
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-refreshment".to_owned(),
+                name: "Omen of Refreshment".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: blue_omen.clone(),
+            })
+            .expect("prepare blue omen"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-dextral-exaltation".to_owned(),
+                name: "Omen of Dextral Exaltation".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: gold_omen,
+            })
+            .expect("prepare gold omen"),
+        ];
+        let index = OmenDoppelgangerIndex::build(&templates);
+        assert_eq!(index.neighbors_of(0).len(), 1);
+
+        let cfg = IconMatchConfig::default();
+        let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
+        let resized =
+            resize_region_box_area(&blue_omen, 0, 0, blue_omen.width, blue_omen.height, tw, th);
+        let padded = pad_edge_clamped(&resized, SHIFT_PAD);
+        let (padded_rgba, _) = padded.rgba.as_chunks::<4>();
+
+        // Margin = 0.085: >= min_runner_up_margin (0.08) and < high_runner_up_margin (0.10).
+        // Must still enter Stage-2 chroma verification and promote to High on a vivid slot.
+        let winner_ps = PatchScore {
+            score: 0.785,
+            gray_ncc: 0.85,
+            color_l1: 0.08,
+            ox: SHIFT_PAD,
+            oy: SHIFT_PAD,
+        };
+        let rival_ps = PatchScore {
+            score: 0.700,
+            gray_ncc: 0.83,
+            color_l1: 0.16,
+            ox: SHIFT_PAD,
+            oy: SHIFT_PAD,
+        };
+        let scored = [(0usize, winner_ps), (1usize, rival_ps)];
+
+        let vivid_out = match_scored_patch_outcome(
+            padded.width as usize,
+            padded_rgba,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            &scored,
+            Some(0),
+            winner_ps,
+            &cfg.one_by_one,
+            SlotTint::Blue,
+            Some(&index),
+            None,
+        );
+        assert!(
+            matches!(
+                vivid_out,
+                SlotMatchOutcome::Matched(ref m)
+                    if m.canonical_id == "omen-of-refreshment"
+                        && m.visual_confidence == VisualConfidence::High
+            ),
+            "0.085 margin vivid Omen must verify chroma and promote to High, got {vivid_out:?}"
+        );
+
+        // On a Red-tinted slot, the same 0.085 margin must stay safely AmbiguousOmens.
+        let red_out = match_scored_patch_outcome(
+            padded.width as usize,
+            padded_rgba,
+            ItemSlotSize::ONE_BY_ONE,
+            &templates,
+            &scored,
+            Some(0),
+            winner_ps,
+            &cfg.one_by_one,
+            SlotTint::Red,
+            Some(&index),
+            None,
+        );
+        assert!(
+            matches!(red_out, SlotMatchOutcome::AmbiguousOmens(_)),
+            "0.085 margin red-tinted Omen must stay AmbiguousOmens, got {red_out:?}"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
+    fn phase_refinement_upgrades_tiebreak_promoted_high_rune_and_skips_decisive_high() {
+        let cfg = IconMatchConfig::default();
+
+        let mk_high = |id: &str, score: f32, raw_margin: f32, eff_margin: f32| {
+            SlotMatchOutcome::Matched(IconMatch {
+                canonical_id: id.to_owned(),
+                name: id.to_owned(),
+                score,
+                runner_up_margin: raw_margin,
+                effective_margin: eff_margin,
+                visual_confidence: VisualConfidence::High,
+                icon_ambiguous: false,
+            })
+        };
+
+        // 1. Clean decisive High (runner_up_margin >= 0.10) exits early with zero extra work.
+        let decisive = mk_high("greater-body-rune", 0.91, 0.132, 0.132);
+        assert!(!should_run_phase_refinement(
+            ItemSlotSize::ONE_BY_ONE,
+            true,
+            &decisive,
+            0.91,
+            &cfg.one_by_one,
+        ));
+
+        // 2. Tie-break-promoted High (runner_up_margin < 0.10) enters ±1 px phase refinement.
+        let tiebreak_high = mk_high("greater-vision-rune", 0.807, 0.044, 0.25);
+        assert!(should_run_phase_refinement(
+            ItemSlotSize::ONE_BY_ONE,
+            true,
+            &tiebreak_high,
+            0.807,
+            &cfg.one_by_one,
+        ));
+
+        // 3. Accumulator upgrades to strictly higher-scoring true Rune (>= base + 0.03),
+        //    and rejects a conflicting ID within PHASE_CROSS_ID_MIN_MARGIN (0.03) of base.
+        let mut upgrade_acc = PhaseRefinementAcc::new();
+        upgrade_acc.record(mk_high("greater-storm-rune", 0.955, 0.122, 0.122));
+        assert!(matches!(
+            upgrade_acc.finish(tiebreak_high.clone(), 0.807),
+            SlotMatchOutcome::Matched(ref m) if m.canonical_id == "greater-storm-rune"
+        ));
+
+        let mut close_conflict_acc = PhaseRefinementAcc::new();
+        close_conflict_acc.record(mk_high("greater-storm-rune", 0.825, 0.110, 0.110));
+        assert!(matches!(
+            close_conflict_acc.finish(tiebreak_high, 0.807),
+            SlotMatchOutcome::Matched(ref m) if m.canonical_id == "greater-vision-rune"
+        ));
+
+        // 4. End-to-end 48x48 frame: same-family Runes where (0, 0) promotes rival Rune via
+        //    color tie-break (High, runner_up_margin < 0.10), and (+1, +1) recovers true Rune
+        //    at a strictly higher score.
+        let make_rune_48 = |tint: [u8; 3], phase_bar: bool| -> FrameSnapshot {
+            let mut rgba = vec![0u8; 48 * 48 * 4];
+            for y in 0..48i32 {
+                for x in 0..48i32 {
+                    let dx = x - 24;
+                    let dy = y - 24;
+                    let r2 = dx * dx + dy * dy;
+                    if r2 > 19 * 19 {
+                        continue;
+                    }
+                    let px = if r2 <= 5 * 5 {
+                        [tint[0], tint[1], tint[2], 255]
+                    } else if phase_bar {
+                        let stripe = if ((x as usize) / 2 + (y as usize) / 2).is_multiple_of(2) {
+                            230u8
+                        } else {
+                            10u8
+                        };
+                        [stripe, stripe, stripe.saturating_add(10), 255]
+                    } else {
+                        [120, 120, 130, 255]
+                    };
+                    let off = ((y as usize) * 48 + (x as usize)) * 4;
+                    rgba[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            FrameSnapshot {
+                width: 48,
+                height: 48,
+                rgba,
+            }
+        };
+
+        let storm_img = make_rune_48([136, 160, 178], true);
+        let vision_img = make_rune_48([136, 160, 178], false);
+
+        // Place `storm_img` shifted by (+1, +1) inside a 96x96 frame. At (0, 0), every 2x2 bin
+        // averages `storm_img`'s checkerboard stone to flat [115, 115, 125] (matching `vision_img`),
+        // whereas (+1, +1) aligns the 2px stone pattern and recovers `greater-storm-rune`!
+        let rect = Rect {
+            x: 20,
+            y: 20,
+            width: 48,
+            height: 48,
+        };
+        let mut frame = FrameSnapshot {
+            width: 96,
+            height: 96,
+            rgba: [12u8, 12, 16, 255].repeat(96 * 96),
+        };
+        for y in 0..48usize {
+            for x in 0..48usize {
+                let soff = (y * 48 + x) * 4;
+                if storm_img.rgba[soff + 3] >= 128 {
+                    let doff = ((21 + y) * 96 + (21 + x)) * 4;
+                    frame.rgba[doff..doff + 4].copy_from_slice(&storm_img.rgba[soff..soff + 4]);
+                }
+            }
+        }
+
+        let (tw, th) = normalized_template_dims(ItemSlotSize::ONE_BY_ONE);
+        let base_padded = resample_padded_from_frame(&frame, rect, tw, th, SHIFT_PAD);
+
+        // Test both moderate ([166, 156, 138]) and high-contrast ([186, 156, 138]) Desert tints:
+        // even when `rmse_margin / 255.0 > 0.10`, `runner_up_margin` must stay at the true raw
+        // Pass-1 shape margin (< 0.10) so phase refinement still runs and recovers Storm at 1.0.
+        for desert_tint in [[166u8, 156, 138], [186, 156, 138]] {
+            let desert_img = make_rune_48(desert_tint, false);
+            let templates = vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "greater-storm-rune".to_owned(),
+                    name: "Greater Storm Rune".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: storm_img.clone(),
+                })
+                .expect("prepare storm rune"),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "greater-vision-rune".to_owned(),
+                    name: "Greater Vision Rune".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: vision_img.clone(),
+                })
+                .expect("prepare vision rune"),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "greater-desert-rune".to_owned(),
+                    name: "Greater Desert Rune".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: desert_img,
+                })
+                .expect("prepare desert rune"),
+            ];
+            let bank = PreparedIconBank::new(templates.clone(), true);
+
+            let (base_out, base_top) = match_padded_patch_outcome_with_top_score(
+                &base_padded,
+                tw,
+                th,
+                ItemSlotSize::ONE_BY_ONE,
+                &templates,
+                None,
+                &cfg,
+                SlotTint::Unknown,
+                Some(bank.omen_index()),
+            );
+            assert!(
+                matches!(
+                    base_out,
+                    SlotMatchOutcome::Matched(ref m)
+                        if m.canonical_id == "greater-vision-rune"
+                            && m.visual_confidence == VisualConfidence::High
+                            && m.runner_up_margin < cfg.one_by_one.high_runner_up_margin
+                ),
+                "precondition (desert_tint={desert_tint:?}): (0,0) must tie-break-promote greater-vision-rune to High with raw shape margin < 0.10, got {base_out:?}"
+            );
+
+            let refined = match_slot_icon_in_frame_with_bank_outcome(
+                &frame,
+                rect,
+                ItemSlotSize::ONE_BY_ONE,
+                &bank,
+                &cfg,
+                SlotTint::Unknown,
+            );
+            assert!(
+                matches!(
+                    refined,
+                    SlotMatchOutcome::Matched(ref m)
+                        if m.canonical_id == "greater-storm-rune"
+                            && m.visual_confidence == VisualConfidence::High
+                            && m.score > base_top
+                            && (m.score - 1.0).abs() < 1e-4
+                ),
+                "phase refinement (desert_tint={desert_tint:?}) must recover greater-storm-rune at 1.0, got {refined:?}"
             );
         }
     }

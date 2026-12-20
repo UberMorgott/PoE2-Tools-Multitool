@@ -30,6 +30,7 @@ pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(1200);
 pub const EXCHANGE_CATEGORIES: &[&str] = &[
     "Currency",
     "Ritual",
+    "Forgemarks",
     "Fragments",
     "Essences",
     "SoulCores",
