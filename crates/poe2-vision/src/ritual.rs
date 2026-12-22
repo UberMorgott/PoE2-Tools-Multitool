@@ -2099,6 +2099,7 @@ struct PatchScore {
     score: f32,
     gray_ncc: f32,
     color_l1: f32,
+    primary_active_count: usize,
     ox: usize,
     oy: usize,
 }
@@ -2940,40 +2941,56 @@ impl PreparedIcon {
         ox: usize,
         oy: usize,
         dynamic_excl: Option<&[bool]>,
+        sobel_excl: Option<&[bool]>,
     ) -> Option<PatchScore> {
-        let (gray_ncc, sobel_ncc, color_l1) = if let Some(excl) = dynamic_excl {
+        let (gray_ncc, sobel_ncc, color_l1, primary_active_count) = if let Some(excl) = dynamic_excl
+        {
+            let s_excl = sobel_excl.unwrap_or(excl);
             let mut count = 0usize;
             let mut sum_lg = 0.0f32;
             let mut sum_tg = 0.0f32;
+            let mut sobel_count = 0usize;
             let mut sum_ls = 0.0f32;
             let mut sum_ts = 0.0f32;
             let mut l1_sum = 0.0f32;
 
             for ap in &self.active_pixels {
                 let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
-                if excl.get(pi).copied().unwrap_or(false) {
-                    continue;
+                if !excl.get(pi).copied().unwrap_or(false) {
+                    count += 1;
+                    sum_lg += padded_gray[pi];
+                    sum_tg += ap.gray_norm;
+                    let p = padded_rgba[pi];
+                    l1_sum += (f32::from(p[0]) - ap.rgb[0]).abs()
+                        + (f32::from(p[1]) - ap.rgb[1]).abs()
+                        + (f32::from(p[2]) - ap.rgb[2]).abs();
                 }
-                count += 1;
-                sum_lg += padded_gray[pi];
-                sum_tg += ap.gray_norm;
-                if self.sobel_active {
+                if self.sobel_active && !s_excl.get(pi).copied().unwrap_or(false) {
+                    sobel_count += 1;
                     sum_ls += padded_sobel[pi];
                     sum_ts += ap.sobel_norm;
                 }
-                let p = padded_rgba[pi];
-                l1_sum += (f32::from(p[0]) - ap.rgb[0]).abs()
-                    + (f32::from(p[1]) - ap.rgb[1]).abs()
-                    + (f32::from(p[2]) - ap.rgb[2]).abs();
             }
             if count < 12 || count * 2 < self.active_pixels.len() {
+                return None;
+            }
+            if self.sobel_active && sobel_count < 12 {
                 return None;
             }
             let cnt_f = count as f32;
             let mean_lg = sum_lg / cnt_f;
             let mean_tg = sum_tg / cnt_f;
-            let mean_ls = sum_ls / cnt_f;
-            let mean_ts = sum_ts / cnt_f;
+            let scnt_f = sobel_count as f32;
+            let mean_ls = if sobel_count > 0 {
+                sum_ls / scnt_f
+            } else {
+                0.0
+            };
+            let mean_ts = if sobel_count > 0 {
+                sum_ts / scnt_f
+            } else {
+                0.0
+            };
 
             let mut var_lg = 0.0f32;
             let mut var_tg = 0.0f32;
@@ -2984,15 +3001,14 @@ impl PreparedIcon {
 
             for ap in &self.active_pixels {
                 let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
-                if excl.get(pi).copied().unwrap_or(false) {
-                    continue;
+                if !excl.get(pi).copied().unwrap_or(false) {
+                    let dlg = padded_gray[pi] - mean_lg;
+                    let dtg = ap.gray_norm - mean_tg;
+                    var_lg += dlg * dlg;
+                    var_tg += dtg * dtg;
+                    dot_g += dlg * dtg;
                 }
-                let dlg = padded_gray[pi] - mean_lg;
-                let dtg = ap.gray_norm - mean_tg;
-                var_lg += dlg * dlg;
-                var_tg += dtg * dtg;
-                dot_g += dlg * dtg;
-                if self.sobel_active {
+                if self.sobel_active && !s_excl.get(pi).copied().unwrap_or(false) {
                     let dls = padded_sobel[pi] - mean_ls;
                     let dts = ap.sobel_norm - mean_ts;
                     var_ls += dls * dls;
@@ -3006,7 +3022,7 @@ impl PreparedIcon {
             }
             let gray_ncc = (dot_g / (var_lg * var_tg).sqrt()).clamp(-1.0, 1.0);
             let sobel_ncc = if self.sobel_active {
-                if (var_ls / cnt_f).sqrt() < 4.0 || var_ts <= 1e-6 {
+                if (var_ls / scnt_f).sqrt() < 4.0 || var_ts <= 1e-6 {
                     0.0
                 } else {
                     (dot_s / (var_ls * var_ts).sqrt()).clamp(-1.0, 1.0)
@@ -3015,7 +3031,7 @@ impl PreparedIcon {
                 gray_ncc
             };
             let color_l1 = l1_sum / (cnt_f * 3.0 * 255.0);
-            (gray_ncc, sobel_ncc, color_l1)
+            (gray_ncc, sobel_ncc, color_l1, count)
         } else {
             let mut mean_g = 0.0f32;
             let mut mean_s = 0.0f32;
@@ -3064,13 +3080,20 @@ impl PreparedIcon {
                 gray_ncc
             };
             let color_l1 = l1_sum / (self.mask_count * 3.0 * 255.0);
-            (gray_ncc, sobel_ncc, color_l1)
+            (gray_ncc, sobel_ncc, color_l1, self.active_pixels.len())
         };
 
         // Multi-cell templates must exhibit non-empty live visual support across at least 2
         // spanned cell bands so a multi-cell weapon can never match a single 1x1 item + empty cells.
         if self.slot_size != ItemSlotSize::ONE_BY_ONE
-            && !self.has_live_multi_cell_support(padded_w, padded_gray, padded_rgba, ox, oy)
+            && !self.has_live_multi_cell_support(
+                padded_w,
+                padded_gray,
+                padded_rgba,
+                ox,
+                oy,
+                dynamic_excl,
+            )
         {
             return None;
         }
@@ -3081,6 +3104,7 @@ impl PreparedIcon {
             score,
             gray_ncc,
             color_l1,
+            primary_active_count,
             ox,
             oy,
         })
@@ -3094,6 +3118,7 @@ impl PreparedIcon {
         padded_rgba: &[[u8; 4]],
         ox: usize,
         oy: usize,
+        primary_excl: Option<&[bool]>,
     ) -> bool {
         let rows = usize::from(self.slot_size.rows);
         let cols = usize::from(self.slot_size.cols);
@@ -3115,13 +3140,19 @@ impl PreparedIcon {
         let mut sum_chroma = [0.0f32; 4];
 
         for ap in &self.active_pixels {
+            let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+            if primary_excl
+                .and_then(|ex| ex.get(pi).copied())
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let coord = if use_rows {
                 usize::from(ap.y)
             } else {
                 usize::from(ap.x)
             };
             let b = ((coord * band_count) / dim).min(band_count - 1);
-            let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
             let g = padded_gray[pi];
             let p = padded_rgba[pi];
             let cmax = p[0].max(p[1]).max(p[2]);
@@ -3158,6 +3189,26 @@ impl PreparedIcon {
         padded_rgba: &[[u8; 4]],
         dynamic_excl: Option<&[bool]>,
     ) -> Option<PatchScore> {
+        self.best_score_across_shifts_with_masks(
+            padded_w,
+            padded_gray,
+            padded_sobel,
+            padded_rgba,
+            dynamic_excl,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn best_score_across_shifts_with_masks(
+        &self,
+        padded_w: usize,
+        padded_gray: &[f32],
+        padded_sobel: &[f32],
+        padded_rgba: &[[u8; 4]],
+        primary_excl: Option<&[bool]>,
+        sobel_excl: Option<&[bool]>,
+    ) -> Option<PatchScore> {
         let mut best: Option<PatchScore> = None;
         for oy in 0..=(SHIFT_PAD * 2) {
             for ox in 0..=(SHIFT_PAD * 2) {
@@ -3168,7 +3219,8 @@ impl PreparedIcon {
                     padded_rgba,
                     ox,
                     oy,
-                    dynamic_excl,
+                    primary_excl,
+                    sobel_excl,
                 ) && best.is_none_or(|cur| ps.score > cur.score)
                 {
                     best = Some(ps);
@@ -3777,7 +3829,17 @@ pub(crate) fn match_slot_icon_in_frame_with_bank_outcome(
         base_top_score,
         &config.one_by_one,
     ) {
-        return base;
+        return maybe_refine_with_empty_rune_sockets(
+            frame,
+            rect,
+            slot_size,
+            tw,
+            th,
+            bank.templates(),
+            Some(bank.bucket_for(slot_size)),
+            config,
+            base,
+        );
     }
 
     let mut acc = PhaseRefinementAcc::new(bank.templates(), &config.one_by_one);
@@ -3843,7 +3905,9 @@ fn match_slot_icon_in_frame_outcome(
         base_top_score,
         &config.one_by_one,
     ) {
-        return base;
+        return maybe_refine_with_empty_rune_sockets(
+            frame, rect, slot_size, tw, th, templates, None, config, base,
+        );
     }
 
     let owned_index;
@@ -3969,6 +4033,734 @@ fn match_slot_icon_outcome(
 
 const ONE_BY_ONE_PADDED_DIM: usize = 24 + SHIFT_PAD * 2;
 const ONE_BY_ONE_PADDED_LEN: usize = ONE_BY_ONE_PADDED_DIM * ONE_BY_ONE_PADDED_DIM;
+
+const MAX_EMPTY_RUNE_SOCKETS: usize = 3;
+const MULTI_CELL_PADDED_MAX_LEN: usize = (24 + SHIFT_PAD * 2) * (48 + SHIFT_PAD * 2);
+const SOCKET_MIN_CELL_PX: f32 = 18.0;
+const SOCKET_CORE_RADIUS_RATIO: f32 = 0.16;
+const SOCKET_INNER_RADIUS_RATIO: f32 = 0.24;
+const SOCKET_RING_LO_RATIO: f32 = 0.28;
+const SOCKET_RING_HI_RATIO: f32 = 0.38;
+const SOCKET_NMS_SEP_RATIO: f32 = 0.70;
+const SOCKET_CORE_MAX_MEAN_LUMA: f32 = 16.0;
+const SOCKET_CORE_MAX_P90_LUMA: f32 = 26.0;
+const SOCKET_INNER_MAX_MEAN_LUMA: f32 = 22.0;
+const SOCKET_RING_MIN_JUMP_LUMA: f32 = 22.0;
+const SOCKET_RING_MAX_MEAN_CHROMA: f32 = 42.0;
+const SOCKET_2X2_MIN_PRIMARY_ACTIVE_PIXELS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SocketCircle {
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    strength: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EmptyRuneSockets {
+    circles: [SocketCircle; MAX_EMPTY_RUNE_SOCKETS],
+    len: usize,
+}
+
+impl Default for EmptyRuneSockets {
+    fn default() -> Self {
+        Self {
+            circles: [SocketCircle {
+                cx: 0.0,
+                cy: 0.0,
+                radius: 0.0,
+                strength: 0.0,
+            }; MAX_EMPTY_RUNE_SOCKETS],
+            len: 0,
+        }
+    }
+}
+
+impl EmptyRuneSockets {
+    #[inline]
+    fn as_slice(&self) -> &[SocketCircle] {
+        &self.circles[..self.len]
+    }
+}
+
+#[inline]
+const fn supports_empty_rune_socket_fallback(slot_size: ItemSlotSize) -> bool {
+    matches!((slot_size.cols, slot_size.rows), (1 | 2, 3 | 4) | (2, 2))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SocketRadii {
+    core_sq: f32,
+    inner_sq: f32,
+    ring_lo_sq: f32,
+    ring_hi_sq: f32,
+    hi_i: isize,
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
+fn eval_empty_rune_socket_candidate(
+    rgba: &[[u8; 4]],
+    fw: usize,
+    cx: usize,
+    cy: usize,
+    radii: SocketRadii,
+) -> Option<f32> {
+    let mut core_sum = 0.0f32;
+    let mut core_cnt = 0u32;
+    let mut core_gt26 = 0u32;
+    let mut inner_sum = 0.0f32;
+    let mut inner_cnt = 0u32;
+    let mut ring_sum = 0.0f32;
+    let mut ring_chroma_sum = 0.0f32;
+    let mut ring_cnt = 0u32;
+    let mut sec_sum = [0.0f32; 8];
+    let mut sec_cnt = [0u32; 8];
+
+    let cx_i = cx as isize;
+    let cy_i = cy as isize;
+
+    for dy in -radii.hi_i..=radii.hi_i {
+        let dy2 = (dy * dy) as f32;
+        let max_dx = (radii.ring_hi_sq - dy2).max(0.0).sqrt().floor() as isize;
+        let row_off = ((cy_i + dy) as usize) * fw;
+        for dx in -max_dx..=max_dx {
+            let d2 = dy2 + (dx * dx) as f32;
+            if d2 <= radii.core_sq {
+                let luma = pixel_luma(rgba[row_off + ((cx_i + dx) as usize)]);
+                core_sum += luma;
+                core_cnt += 1;
+                core_gt26 += u32::from(luma > SOCKET_CORE_MAX_P90_LUMA);
+                inner_sum += luma;
+                inner_cnt += 1;
+            } else if d2 <= radii.inner_sq {
+                let luma = pixel_luma(rgba[row_off + ((cx_i + dx) as usize)]);
+                inner_sum += luma;
+                inner_cnt += 1;
+            } else if d2 >= radii.ring_lo_sq && d2 <= radii.ring_hi_sq {
+                let p = rgba[row_off + ((cx_i + dx) as usize)];
+                let luma = pixel_luma(p);
+                let cmax = p[0].max(p[1]).max(p[2]);
+                let cmin = p[0].min(p[1]).min(p[2]);
+                let chroma = f32::from(cmax - cmin);
+                let sector = match (dx >= 0, dy >= 0, dx.abs() >= dy.abs()) {
+                    (true, true, true) => 0,
+                    (true, true, false) => 1,
+                    (false, true, false) => 2,
+                    (false, true, true) => 3,
+                    (false, false, true) => 4,
+                    (false, false, false) => 5,
+                    (true, false, false) => 6,
+                    (true, false, true) => 7,
+                };
+                sec_sum[sector] += luma;
+                sec_cnt[sector] += 1;
+                ring_sum += luma;
+                ring_chroma_sum += chroma;
+                ring_cnt += 1;
+            }
+        }
+    }
+
+    if core_cnt == 0 || inner_cnt == 0 || ring_cnt == 0 {
+        return None;
+    }
+    let core_mean = core_sum / (core_cnt as f32);
+    if core_mean > SOCKET_CORE_MAX_MEAN_LUMA || core_gt26 * 10 > core_cnt {
+        return None;
+    }
+    let inner_mean = inner_sum / (inner_cnt as f32);
+    if inner_mean > SOCKET_INNER_MAX_MEAN_LUMA {
+        return None;
+    }
+    let ring_mean = ring_sum / (ring_cnt as f32);
+    if ring_mean < inner_mean + SOCKET_RING_MIN_JUMP_LUMA {
+        return None;
+    }
+    let ring_mean_chroma = ring_chroma_sum / (ring_cnt as f32);
+    if ring_mean_chroma > SOCKET_RING_MAX_MEAN_CHROMA || ring_mean_chroma > ring_mean * 0.65 + 8.0 {
+        return None;
+    }
+
+    let mut sec_ge_15 = 0u32;
+    let mut sec_ge_35 = 0u32;
+    for s in 0..8 {
+        if sec_cnt[s] == 0 {
+            return None;
+        }
+        let sm = sec_sum[s] / (sec_cnt[s] as f32);
+        if sm >= core_mean + 15.0 {
+            sec_ge_15 += 1;
+        }
+        if sm >= core_mean + 35.0 {
+            sec_ge_35 += 1;
+        }
+    }
+    if sec_ge_15 < 7 || sec_ge_35 < 4 {
+        return None;
+    }
+
+    Some((ring_mean - inner_mean) - 0.5 * core_mean)
+}
+
+/// Detects 1..=3 empty `PoE` 2 metallic rune socket circles strictly inside `rect` on a
+/// multi-cell item. Returns empty on 0 or > 3 independent circles (fail-closed) with zero heap
+/// allocations.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    clippy::too_many_lines,
+    clippy::similar_names
+)]
+fn detect_empty_rune_sockets(
+    frame: &FrameSnapshot,
+    rect: Rect,
+    slot_size: ItemSlotSize,
+) -> EmptyRuneSockets {
+    const MAX_RAW_PEAKS: usize = 8;
+
+    if !frame.is_valid()
+        || rect.width == 0
+        || rect.height == 0
+        || !supports_empty_rune_socket_fallback(slot_size)
+    {
+        return EmptyRuneSockets::default();
+    }
+
+    let cell_px = f32::midpoint(
+        rect.width as f32 / f32::from(slot_size.cols),
+        rect.height as f32 / f32::from(slot_size.rows),
+    );
+    if cell_px < SOCKET_MIN_CELL_PX {
+        return EmptyRuneSockets::default();
+    }
+
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    let r_core = SOCKET_CORE_RADIUS_RATIO * cell_px;
+    let r_inner = SOCKET_INNER_RADIUS_RATIO * cell_px;
+    let r_ring_lo = SOCKET_RING_LO_RATIO * cell_px;
+    let r_ring_hi = SOCKET_RING_HI_RATIO * cell_px;
+    let margin = r_ring_hi.ceil() as usize;
+
+    let rx0 = rect.x as usize;
+    let ry0 = rect.y as usize;
+    let rx1 = (rect.x.saturating_add(rect.width) as usize).min(fw);
+    let ry1 = (rect.y.saturating_add(rect.height) as usize).min(fh);
+    let cx_lo = rx0.saturating_add(margin);
+    let cy_lo = ry0.saturating_add(margin);
+    let cx_hi_excl = rx1.saturating_sub(margin);
+    let cy_hi_excl = ry1.saturating_sub(margin);
+    if cx_lo >= cx_hi_excl || cy_lo >= cy_hi_excl {
+        return EmptyRuneSockets::default();
+    }
+
+    let (rgba, _) = frame.rgba.as_chunks::<4>();
+    let radii = SocketRadii {
+        core_sq: r_core * r_core,
+        inner_sq: r_inner * r_inner,
+        ring_lo_sq: r_ring_lo * r_ring_lo,
+        ring_hi_sq: r_ring_hi * r_ring_hi,
+        hi_i: r_ring_hi.floor() as isize,
+    };
+
+    // Fast O(1) core + 8-point mid-ring prefilter probes before evaluating the full disk.
+    let d_core = (0.08 * cell_px).floor().max(1.0) as usize;
+    let r_mid = 0.33 * cell_px;
+    let r_card = (r_mid.round() as usize).min(margin);
+    let r_diag = ((r_mid * std::f32::consts::FRAC_1_SQRT_2).round() as usize).min(margin);
+
+    let stride = if cell_px < 28.0 { 1usize } else { 2usize };
+    let cluster_sep_sq = (0.35 * cell_px).powi(2);
+
+    let mut raw_peaks = [SocketCircle {
+        cx: 0.0,
+        cy: 0.0,
+        radius: r_ring_hi,
+        strength: f32::NEG_INFINITY,
+    }; MAX_RAW_PEAKS];
+    let mut raw_len = 0usize;
+
+    let mut cy = cy_lo;
+    while cy < cy_hi_excl {
+        let mut cx = cx_lo;
+        while cx < cx_hi_excl {
+            let l0 = pixel_luma(rgba[cy * fw + cx]);
+            let l1 = pixel_luma(rgba[cy * fw + (cx - d_core)]);
+            let l2 = pixel_luma(rgba[cy * fw + (cx + d_core)]);
+            let l3 = pixel_luma(rgba[(cy - d_core) * fw + cx]);
+            let l4 = pixel_luma(rgba[(cy + d_core) * fw + cx]);
+            let core_5_sum = l0 + l1 + l2 + l3 + l4;
+            let core_5_dark = u32::from(l0 <= 28.0)
+                + u32::from(l1 <= 28.0)
+                + u32::from(l2 <= 28.0)
+                + u32::from(l3 <= 28.0)
+                + u32::from(l4 <= 28.0);
+            if core_5_sum <= 120.0 && core_5_dark >= 4 {
+                let ring_probes = [
+                    pixel_luma(rgba[cy * fw + (cx + r_card)]),
+                    pixel_luma(rgba[cy * fw + (cx - r_card)]),
+                    pixel_luma(rgba[(cy + r_card) * fw + cx]),
+                    pixel_luma(rgba[(cy - r_card) * fw + cx]),
+                    pixel_luma(rgba[(cy + r_diag) * fw + (cx + r_diag)]),
+                    pixel_luma(rgba[(cy + r_diag) * fw + (cx - r_diag)]),
+                    pixel_luma(rgba[(cy - r_diag) * fw + (cx + r_diag)]),
+                    pixel_luma(rgba[(cy - r_diag) * fw + (cx - r_diag)]),
+                ];
+                let mut ge_22 = 0u32;
+                let mut max_p = 0.0f32;
+                for p in ring_probes {
+                    if p >= 22.0 {
+                        ge_22 += 1;
+                    }
+                    if p > max_p {
+                        max_p = p;
+                    }
+                }
+                if ge_22 >= 3
+                    && max_p >= 30.0
+                    && let Some(strength) =
+                        eval_empty_rune_socket_candidate(rgba, fw, cx, cy, radii)
+                {
+                    let cxf = cx as f32;
+                    let cyf = cy as f32;
+                    let mut merged = false;
+                    for peak in &mut raw_peaks[..raw_len] {
+                        let ddx = cxf - peak.cx;
+                        let ddy = cyf - peak.cy;
+                        if ddx * ddx + ddy * ddy <= cluster_sep_sq {
+                            if strength > peak.strength {
+                                peak.cx = cxf;
+                                peak.cy = cyf;
+                                peak.strength = strength;
+                            }
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if !merged {
+                        if raw_len >= MAX_RAW_PEAKS {
+                            // Too many independent dark-core rings -> conservatively refuse masking.
+                            return EmptyRuneSockets::default();
+                        }
+                        raw_peaks[raw_len] = SocketCircle {
+                            cx: cxf,
+                            cy: cyf,
+                            radius: r_ring_hi,
+                            strength,
+                        };
+                        raw_len += 1;
+                    }
+                }
+            }
+            cx += stride;
+        }
+        cy += stride;
+    }
+
+    if raw_len == 0 {
+        return EmptyRuneSockets::default();
+    }
+
+    // 1px local refinement around each surviving coarse peak.
+    let refine_rad = if stride > 1 { 2isize } else { 1isize };
+    for peak in &mut raw_peaks[..raw_len] {
+        let base_x = peak.cx as isize;
+        let base_y = peak.cy as isize;
+        let mut best_x = base_x;
+        let mut best_y = base_y;
+        let mut best_s = peak.strength;
+        for dy in -refine_rad..=refine_rad {
+            let ny = base_y + dy;
+            if ny < (cy_lo as isize) || ny >= (cy_hi_excl as isize) {
+                continue;
+            }
+            for dx in -refine_rad..=refine_rad {
+                let nx = base_x + dx;
+                if nx < (cx_lo as isize) || nx >= (cx_hi_excl as isize) {
+                    continue;
+                }
+                if let Some(s) =
+                    eval_empty_rune_socket_candidate(rgba, fw, nx as usize, ny as usize, radii)
+                    && s > best_s
+                {
+                    best_s = s;
+                    best_x = nx;
+                    best_y = ny;
+                }
+            }
+        }
+        peak.cx = best_x as f32;
+        peak.cy = best_y as f32;
+        peak.strength = best_s;
+    }
+
+    // Sort descending by strength and run greedy NMS (`min_sep = 0.70 * cell_px`).
+    raw_peaks[..raw_len].sort_unstable_by(|a, b| b.strength.total_cmp(&a.strength));
+    let min_sep_sq = (SOCKET_NMS_SEP_RATIO * cell_px).powi(2);
+    let mut out = EmptyRuneSockets::default();
+    for peak in &raw_peaks[..raw_len] {
+        let suppressed = out.circles[..out.len].iter().any(|kept| {
+            let ddx = peak.cx - kept.cx;
+            let ddy = peak.cy - kept.cy;
+            ddx * ddx + ddy * ddy < min_sep_sq
+        });
+        if suppressed {
+            continue;
+        }
+        if out.len >= MAX_EMPTY_RUNE_SOCKETS {
+            // > 3 independent socket circles -> conservatively refuse masking.
+            return EmptyRuneSockets::default();
+        }
+        out.circles[out.len] = *peak;
+        out.len += 1;
+    }
+    out
+}
+
+/// Builds stack-allocated `(primary_excl, sobel_excl)` padded masks (`<= 28 * 52 = 1456`) matching
+/// the exact source sampling rectangles of [`resample_padded_from_frame_shifted`] for `(dx, dy)`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::similar_names
+)]
+fn build_socket_padded_masks(
+    frame: &FrameSnapshot,
+    rect: Rect,
+    shift_x: i32,
+    shift_y: i32,
+    tw: u32,
+    th: u32,
+    sockets: &EmptyRuneSockets,
+) -> (
+    [bool; MULTI_CELL_PADDED_MAX_LEN],
+    [bool; MULTI_CELL_PADDED_MAX_LEN],
+) {
+    let mut primary = [false; MULTI_CELL_PADDED_MAX_LEN];
+    let mut sobel = [false; MULTI_CELL_PADDED_MAX_LEN];
+    let pw = (tw as usize) + SHIFT_PAD * 2;
+    let ph = (th as usize) + SHIFT_PAD * 2;
+    if pw * ph > MULTI_CELL_PADDED_MAX_LEN || sockets.len == 0 {
+        return (primary, sobel);
+    }
+
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    let scale_x = f64::from(rect.width) / f64::from(tw);
+    let scale_y = f64::from(rect.height) / f64::from(th);
+    let origin_x = f64::from(rect.x) + f64::from(shift_x);
+    let origin_y = f64::from(rect.y) + f64::from(shift_y);
+
+    let mut x_bounds = [(0.0f32, 0.0f32); 24 + SHIFT_PAD * 2];
+    let mut y_bounds = [(0.0f32, 0.0f32); 48 + SHIFT_PAD * 2];
+
+    if scale_x > 1.0 || scale_y > 1.0 {
+        for (px, xb) in x_bounds.iter_mut().enumerate().take(pw) {
+            let fx0 = origin_x + ((px as f64) - (SHIFT_PAD as f64)) * scale_x;
+            let fx1 = origin_x + ((px as f64) - (SHIFT_PAD as f64) + 1.0) * scale_x;
+            let sx0 = (fx0.floor().max(0.0) as usize).min(fw - 1);
+            let sx1 = (fx1.ceil().max(1.0) as usize).clamp(sx0 + 1, fw);
+            *xb = (sx0 as f32, (sx1 - 1) as f32);
+        }
+        for (py, yb) in y_bounds.iter_mut().enumerate().take(ph) {
+            let fy0 = origin_y + ((py as f64) - (SHIFT_PAD as f64)) * scale_y;
+            let fy1 = origin_y + ((py as f64) - (SHIFT_PAD as f64) + 1.0) * scale_y;
+            let sy0 = (fy0.floor().max(0.0) as usize).min(fh - 1);
+            let sy1 = (fy1.ceil().max(1.0) as usize).clamp(sy0 + 1, fh);
+            *yb = (sy0 as f32, (sy1 - 1) as f32);
+        }
+    } else {
+        let max_x = f64::from(frame.width.saturating_sub(1));
+        let max_y = f64::from(frame.height.saturating_sub(1));
+        let last_col = frame.width.saturating_sub(1) as usize;
+        let last_row = frame.height.saturating_sub(1) as usize;
+        for (px, xb) in x_bounds.iter_mut().enumerate().take(pw) {
+            let fx = (origin_x + ((px as f64) - (SHIFT_PAD as f64) + 0.5) * scale_x - 0.5)
+                .clamp(0.0, max_x);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(last_col);
+            *xb = (x0 as f32, x1 as f32);
+        }
+        for (py, yb) in y_bounds.iter_mut().enumerate().take(ph) {
+            let fy = (origin_y + ((py as f64) - (SHIFT_PAD as f64) + 0.5) * scale_y - 0.5)
+                .clamp(0.0, max_y);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(last_row);
+            *yb = (y0 as f32, y1 as f32);
+        }
+    }
+
+    let circles = sockets.as_slice();
+    for (py, &(y_lo, y_hi)) in y_bounds.iter().enumerate().take(ph) {
+        for (px, &(x_lo, x_hi)) in x_bounds.iter().enumerate().take(pw) {
+            let hit = circles.iter().any(|c| {
+                let nx = c.cx.clamp(x_lo, x_hi);
+                let ny = c.cy.clamp(y_lo, y_hi);
+                let ddx = nx - c.cx;
+                let ddy = ny - c.cy;
+                ddx * ddx + ddy * ddy <= c.radius * c.radius
+            });
+            if hit {
+                primary[py * pw + px] = true;
+            }
+        }
+    }
+
+    // 8-neighbor dilation (`±1` in X and Y) for Sobel so 3x3 edge gradients touching socket rims
+    // are excluded independently from `gray_ncc` / `color_l1`.
+    for py in 0..ph {
+        let ny_lo = py.saturating_sub(1);
+        let ny_hi = (py + 1).min(ph - 1);
+        for px in 0..pw {
+            if !primary[py * pw + px] {
+                continue;
+            }
+            let nx_lo = px.saturating_sub(1);
+            let nx_hi = (px + 1).min(pw - 1);
+            for ny in ny_lo..=ny_hi {
+                for nx in nx_lo..=nx_hi {
+                    sobel[ny * pw + nx] = true;
+                }
+            }
+        }
+    }
+
+    (primary, sobel)
+}
+
+const SOCKET_FALLBACK_PHASE_SHIFTS: [(i32, i32); 9] = [
+    (0, 0),
+    (-1, 0),
+    (1, 0),
+    (0, -1),
+    (0, 1),
+    (-1, -1),
+    (1, -1),
+    (-1, 1),
+    (1, 1),
+];
+
+/// Evaluates the full `slot_size` template bucket across `(0, 0)` + `SOURCE_PHASE_SHIFTS` with
+/// separate `primary_excl` and dilated `sobel_excl` socket masks. Tracks the best score per
+/// template across all phases BEFORE computing the global winner vs runner-up margin.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn eval_empty_rune_socket_fallback(
+    frame: &FrameSnapshot,
+    rect: Rect,
+    slot_size: ItemSlotSize,
+    tw: u32,
+    th: u32,
+    templates: &[PreparedIcon],
+    full_bucket_indices: Option<&[usize]>,
+    thresholds: &SlotMatchThresholds,
+    sockets: &EmptyRuneSockets,
+) -> Option<IconMatch> {
+    let mut candidates: Vec<(usize, Option<PatchScore>)> =
+        if let Some(indices) = full_bucket_indices {
+            indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    templates.get(idx).is_some_and(|t| {
+                        t.slot_size == slot_size && t.width == tw && t.height == th
+                    })
+                })
+                .map(|idx| (idx, None))
+                .collect()
+        } else {
+            templates
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.slot_size == slot_size && t.width == tw && t.height == th)
+                .map(|(idx, _)| (idx, None))
+                .collect()
+        };
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let padded_w = (tw as usize) + SHIFT_PAD * 2;
+    let padded_h = (th as usize) + SHIFT_PAD * 2;
+    let padded_len = padded_w * padded_h;
+    if padded_len > MULTI_CELL_PADDED_MAX_LEN {
+        return None;
+    }
+
+    for (dx, dy) in SOCKET_FALLBACK_PHASE_SHIFTS {
+        let padded = resample_padded_from_frame_shifted(frame, rect, dx, dy, tw, th, SHIFT_PAD);
+        let (primary_excl, sobel_excl) =
+            build_socket_padded_masks(frame, rect, dx, dy, tw, th, sockets);
+        let (padded_gray, padded_sobel) = compute_gray_and_sobel(&padded);
+        let (padded_rgba, _) = padded.rgba.as_chunks::<4>();
+        let p_slice = &primary_excl[..padded_len];
+        let s_slice = &sobel_excl[..padded_len];
+
+        for (tmpl_idx, best_slot) in &mut candidates {
+            if let Some(ps) = templates[*tmpl_idx].best_score_across_shifts_with_masks(
+                padded_w,
+                &padded_gray,
+                &padded_sobel,
+                padded_rgba,
+                Some(p_slice),
+                Some(s_slice),
+            ) && best_slot.is_none_or(|cur| ps.score > cur.score)
+            {
+                *best_slot = Some(ps);
+            }
+        }
+    }
+
+    let mut best_idx = None::<usize>;
+    let mut best_ps = PatchScore {
+        score: f32::NEG_INFINITY,
+        gray_ncc: f32::NEG_INFINITY,
+        color_l1: f32::INFINITY,
+        primary_active_count: 0,
+        ox: 0,
+        oy: 0,
+    };
+    for &(tmpl_idx, maybe_ps) in &candidates {
+        if let Some(ps) = maybe_ps
+            && ps.score > best_ps.score
+        {
+            best_ps = ps;
+            best_idx = Some(tmpl_idx);
+        }
+    }
+    let idx = best_idx?;
+    let winner = &templates[idx];
+
+    let req_score = thresholds.high_score.max(thresholds.min_score);
+    let req_margin = thresholds
+        .high_runner_up_margin
+        .max(thresholds.min_runner_up_margin);
+    if best_ps.score < req_score
+        || best_ps.gray_ncc < thresholds.min_gray_ncc
+        || best_ps.color_l1 > thresholds.max_color_l1
+    {
+        return None;
+    }
+
+    let mut duplicate_art_tie = false;
+    let mut distinct_second = f32::NEG_INFINITY;
+    let mut overall_second = f32::NEG_INFINITY;
+    for &(other_idx, maybe_ps) in &candidates {
+        let Some(other_ps) = maybe_ps else {
+            continue;
+        };
+        if other_idx == idx {
+            continue;
+        }
+        overall_second = overall_second.max(other_ps.score);
+        let other = &templates[other_idx];
+        if winner.has_same_art(other) {
+            if (best_ps.score - other_ps.score) < 0.01 {
+                duplicate_art_tie = true;
+            }
+        } else {
+            distinct_second = distinct_second.max(other_ps.score);
+        }
+    }
+
+    let effective_margin = if distinct_second.is_finite() {
+        best_ps.score - distinct_second
+    } else {
+        1.0
+    };
+    let reported_margin = if overall_second.is_finite() {
+        best_ps.score - overall_second
+    } else {
+        1.0
+    };
+    if winner.icon_ambiguous || duplicate_art_tie || effective_margin < req_margin {
+        return None;
+    }
+    // Sparse 2x2 templates (<32 unmasked pixels left) can falsely reach High on another socketed item.
+    if slot_size.cols == 2
+        && slot_size.rows == 2
+        && best_ps.primary_active_count < SOCKET_2X2_MIN_PRIMARY_ACTIVE_PIXELS
+    {
+        return None;
+    }
+
+    Some(IconMatch {
+        canonical_id: winner.canonical_id.clone(),
+        name: winner.name.clone(),
+        score: best_ps.score,
+        runner_up_margin: reported_margin,
+        effective_margin,
+        visual_confidence: VisualConfidence::High,
+        icon_ambiguous: false,
+    })
+}
+
+/// Shared empty-rune-socket masked fallback for both Ritual (`match_slot_icon_in_frame_outcome`)
+/// and Stash (`match_slot_icon_in_frame_with_bank_outcome`).
+///
+/// Trigger policy:
+/// - Zero socket-detection cost for `High`, ambiguous, `AmbiguousOmens`, or unsupported sizes.
+/// - Runs only on `Unmatched` or non-ambiguous `Medium` for multi-cell sizes
+///   `(1,3), (1,4), (2,2), (2,3), (2,4)`.
+/// - Recovered matches must reach clean `VisualConfidence::High`.
+/// - When `base` is `Medium`, upgrades to `High` ONLY if `recovered.canonical_id == base.canonical_id`.
+#[allow(clippy::too_many_arguments)]
+fn maybe_refine_with_empty_rune_sockets(
+    frame: &FrameSnapshot,
+    rect: Rect,
+    slot_size: ItemSlotSize,
+    tw: u32,
+    th: u32,
+    templates: &[PreparedIcon],
+    full_bucket_indices: Option<&[usize]>,
+    config: &IconMatchConfig,
+    base: SlotMatchOutcome,
+) -> SlotMatchOutcome {
+    if !supports_empty_rune_socket_fallback(slot_size) {
+        return base;
+    }
+    let base_medium_id: Option<&str> = match &base {
+        SlotMatchOutcome::Unmatched => None,
+        SlotMatchOutcome::Matched(m)
+            if matches!(m.visual_confidence, VisualConfidence::Medium) && !m.icon_ambiguous =>
+        {
+            Some(m.canonical_id.as_str())
+        }
+        SlotMatchOutcome::Matched(_) | SlotMatchOutcome::AmbiguousOmens(_) => return base,
+    };
+
+    let sockets = detect_empty_rune_sockets(frame, rect, slot_size);
+    if sockets.len == 0 {
+        return base;
+    }
+
+    if let Some(recovered) = eval_empty_rune_socket_fallback(
+        frame,
+        rect,
+        slot_size,
+        tw,
+        th,
+        templates,
+        full_bucket_indices,
+        &config.multi_cell,
+        &sockets,
+    ) && base_medium_id.is_none_or(|id| id == recovered.canonical_id)
+    {
+        return SlotMatchOutcome::Matched(recovered);
+    }
+
+    base
+}
 
 /// Detects bright white/yellow/cyan stack text extending beyond the fixed `x < 13` box in the
 /// top row (`y < 9`) of a `24x24` `1x1` patch (e.g. 4-digit stacks like `4935`), returning a
@@ -4383,6 +5175,7 @@ fn match_padded_patch_outcome_with_top_score(
         score: f32::NEG_INFINITY,
         gray_ncc: f32::NEG_INFINITY,
         color_l1: f32::INFINITY,
+        primary_active_count: 0,
         ox: 0,
         oy: 0,
     };
@@ -4468,6 +5261,7 @@ fn match_scored_patch_outcome(
         score: f32::NEG_INFINITY,
         gray_ncc: f32::NEG_INFINITY,
         color_l1: f32::INFINITY,
+        primary_active_count: 0,
         ox: 0,
         oy: 0,
     };
@@ -4669,6 +5463,7 @@ fn match_scored_patch_outcome(
                 score: f32::NEG_INFINITY,
                 gray_ncc: f32::NEG_INFINITY,
                 color_l1: f32::INFINITY,
+                primary_active_count: 0,
                 ox: 0,
                 oy: 0,
             };
@@ -9658,6 +10453,7 @@ mod tests {
             score: 0.785,
             gray_ncc: 0.85,
             color_l1: 0.08,
+            primary_active_count: 100,
             ox: SHIFT_PAD,
             oy: SHIFT_PAD,
         };
@@ -9665,6 +10461,7 @@ mod tests {
             score: 0.700,
             gray_ncc: 0.83,
             color_l1: 0.16,
+            primary_active_count: 100,
             ox: SHIFT_PAD,
             oy: SHIFT_PAD,
         };
@@ -10640,5 +11437,776 @@ mod tests {
             ),
             "has_continuing_grid_row_below must detect a 5px outward bottom bezel"
         );
+    }
+
+    fn synth_multicell_unique_art(width: u32, height: u32, variant: u8) -> FrameSnapshot {
+        let w = width as usize;
+        let h = height as usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        let wf = width as f32;
+        let hf = height as f32;
+        for y in 0..h {
+            let ny = (y as f32 + 0.5) / hf;
+            for x in 0..w {
+                let nx = (x as f32 + 0.5) / wf;
+                let off = (y * w + x) * 4;
+                // Distinct multi-band item silhouettes with rich luma/edge/color structure.
+                let inside = match variant {
+                    0 => {
+                        // Tall ornate mace / 1x4 or 2x4 unique weapon spanning full height
+                        let head = ny < 0.34 && (nx - 0.5).abs() < 0.38;
+                        let shaft = (0.30..=0.92).contains(&ny) && (nx - 0.5).abs() < 0.22;
+                        let guard = (0.32..=0.40).contains(&ny) && (nx - 0.5).abs() < 0.42;
+                        head || shaft || guard
+                    }
+                    1 => {
+                        // Wide diagonal blade / distractor silhouette
+                        let diag = ((nx - 0.15) - (ny - 0.10) * 0.65).abs() < 0.24;
+                        let pommel = ny > 0.72 && (nx - 0.68).abs() < 0.24;
+                        (0.06..=0.94).contains(&ny) && (diag || pommel)
+                    }
+                    _ => {
+                        // Armored torso / helmet / 2x2 or 2x3 unique gear
+                        (0.08..=0.92).contains(&ny)
+                            && (nx - 0.5).abs() < (0.36 + 0.08 * (ny * std::f32::consts::TAU).sin())
+                    }
+                };
+                if !inside {
+                    rgba[off..off + 4].copy_from_slice(&[8, 9, 11, 0]);
+                    continue;
+                }
+                let wave = ((nx * 13.0 + ny * 9.0).sin() * 0.5 + 0.5)
+                    * ((ny * 17.0 - nx * 7.0).cos() * 0.5 + 0.5);
+                let stripe = if ((y / 5) + (x / 7)) % 2 == 0 {
+                    28.0
+                } else {
+                    -22.0
+                };
+                let (br, bg, bb) = match variant {
+                    0 => (
+                        155.0 + 70.0 * wave + stripe,
+                        118.0 + 55.0 * wave,
+                        62.0 + 40.0 * wave,
+                    ),
+                    1 => (
+                        78.0 + 50.0 * wave,
+                        152.0 + 68.0 * wave + stripe,
+                        168.0 + 50.0 * wave,
+                    ),
+                    _ => (
+                        168.0 + 58.0 * wave + stripe,
+                        76.0 + 46.0 * wave,
+                        96.0 + 54.0 * wave,
+                    ),
+                };
+                rgba[off] = br.clamp(24.0, 245.0) as u8;
+                rgba[off + 1] = bg.clamp(24.0, 245.0) as u8;
+                rgba[off + 2] = bb.clamp(24.0, 245.0) as u8;
+                rgba[off + 3] = 255;
+            }
+        }
+        FrameSnapshot {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    #[allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+    fn stamp_item_into_frame(
+        frame: &mut FrameSnapshot,
+        rect: Rect,
+        art: &FrameSnapshot,
+        dx: i32,
+        dy: i32,
+    ) {
+        let fw = frame.width as usize;
+        let fh = frame.height as usize;
+        let aw = art.width as usize;
+        let ah = art.height as usize;
+        for sy in 0..ah {
+            let fy = rect.y as i32 + dy + sy as i32;
+            if fy < 0 || fy >= fh as i32 {
+                continue;
+            }
+            for sx in 0..aw {
+                let fx = rect.x as i32 + dx + sx as i32;
+                if fx < 0 || fx >= fw as i32 {
+                    continue;
+                }
+                let src = (sy * aw + sx) * 4;
+                if art.rgba[src + 3] > 0 {
+                    let dst = (fy as usize * fw + fx as usize) * 4;
+                    frame.rgba[dst..dst + 4].copy_from_slice(&art.rgba[src..src + 4]);
+                }
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        clippy::similar_names
+    )]
+    fn overlay_empty_rune_socket(frame: &mut FrameSnapshot, cx: f32, cy: f32, cell_px: f32) {
+        let fw = frame.width as usize;
+        let fh = frame.height as usize;
+        let r_core = 0.16 * cell_px;
+        let r_inner = 0.24 * cell_px;
+        let r_ring_lo = 0.28 * cell_px;
+        let r_ring_hi = 0.38 * cell_px;
+        let r_lim = r_ring_hi.ceil() as i32;
+        let cxi = cx.round() as i32;
+        let cyi = cy.round() as i32;
+        for dy in -r_lim..=r_lim {
+            let py = cyi + dy;
+            if py < 0 || py >= fh as i32 {
+                continue;
+            }
+            for dx in -r_lim..=r_lim {
+                let px = cxi + dx;
+                if px < 0 || px >= fw as i32 {
+                    continue;
+                }
+                let d = ((dx as f32).powi(2) + (dy as f32).powi(2)).sqrt();
+                if d > r_ring_hi {
+                    continue;
+                }
+                let off = (py as usize * fw + px as usize) * 4;
+                if d <= r_core {
+                    frame.rgba[off..off + 4].copy_from_slice(&[7, 8, 9, 255]);
+                } else if d <= r_inner {
+                    let bevel = if dx > 0 && dy > 0 { 17u8 } else { 11u8 };
+                    frame.rgba[off..off + 4].copy_from_slice(&[bevel, bevel, bevel, 255]);
+                } else if d < r_ring_lo {
+                    frame.rgba[off..off + 4].copy_from_slice(&[28, 27, 25, 255]);
+                } else {
+                    // Directional metallic pewter/bronze bevel matching real PoE 2 empty socket.
+                    let angle = (dy as f32).atan2(dx as f32);
+                    let dir = (-angle - 0.8).cos() * 0.5 + 0.5;
+                    let base = 34.0 + 62.0 * dir;
+                    let r = (base + 7.0).clamp(0.0, 255.0) as u8;
+                    let g = (base + 2.0).clamp(0.0, 255.0) as u8;
+                    let b = (base - 6.0).clamp(0.0, 255.0) as u8;
+                    frame.rgba[off..off + 4].copy_from_slice(&[r, g, b, 255]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn empty_rune_socket_fallback_recovers_1_2_and_3_sockets_across_sizes_phase_and_quad_scale() {
+        struct SocketRecoveryCase {
+            label: &'static str,
+            slot_size: ItemSlotSize,
+            cell_px: u32,
+            socket_rel: &'static [(f32, f32)],
+            phase_shift: (i32, i32),
+            target_var: u8,
+        }
+
+        let cfg = IconMatchConfig::default();
+
+        let cases = [
+            SocketRecoveryCase {
+                label: "1x4_1socket_shifted_1440p",
+                slot_size: ItemSlotSize { cols: 1, rows: 4 },
+                cell_px: 70,
+                socket_rel: &[(0.50, 0.50)],
+                phase_shift: (1, -1),
+                target_var: 0,
+            },
+            SocketRecoveryCase {
+                label: "2x3_2sockets_1440p",
+                slot_size: ItemSlotSize { cols: 2, rows: 3 },
+                cell_px: 70,
+                socket_rel: &[(0.50, 0.30), (0.50, 0.70)],
+                phase_shift: (0, 0),
+                target_var: 2,
+            },
+            SocketRecoveryCase {
+                label: "2x2_1socket_quad_stash",
+                slot_size: ItemSlotSize { cols: 2, rows: 2 },
+                cell_px: 26,
+                socket_rel: &[(0.50, 0.50)],
+                phase_shift: (0, 0),
+                target_var: 2,
+            },
+            SocketRecoveryCase {
+                label: "2x4_3sockets_1440p",
+                slot_size: ItemSlotSize { cols: 2, rows: 4 },
+                cell_px: 70,
+                socket_rel: &[(0.50, 0.22), (0.50, 0.50), (0.50, 0.78)],
+                phase_shift: (-1, 1),
+                target_var: 0,
+            },
+        ];
+
+        for case in cases {
+            let SocketRecoveryCase {
+                label,
+                slot_size,
+                cell_px,
+                socket_rel,
+                phase_shift: (shift_x, shift_y),
+                target_var,
+            } = case;
+            let slot_w = u32::from(slot_size.cols) * cell_px;
+            let slot_h = u32::from(slot_size.rows) * cell_px;
+            let target_art = synth_multicell_unique_art(slot_w, slot_h, target_var);
+            let distractor_art = synth_multicell_unique_art(slot_w, slot_h, 1);
+
+            let templates = vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: format!("target-{label}"),
+                    name: format!("Target {label}"),
+                    slot_size,
+                    image: target_art.clone(),
+                })
+                .expect("prepare target"),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: format!("distractor-{label}"),
+                    name: format!("Distractor {label}"),
+                    slot_size,
+                    image: distractor_art,
+                })
+                .expect("prepare distractor"),
+            ];
+            let bank = PreparedIconBank::new(templates.clone(), true);
+
+            let margin = 24u32;
+            let fw = slot_w + margin * 2;
+            let fh = slot_h + margin * 2;
+            let mut frame = FrameSnapshot {
+                width: fw,
+                height: fh,
+                rgba: [10u8, 10, 12, 255].repeat((fw * fh) as usize),
+            };
+            let rect = Rect {
+                x: margin,
+                y: margin,
+                width: slot_w,
+                height: slot_h,
+            };
+            stamp_item_into_frame(&mut frame, rect, &target_art, shift_x, shift_y);
+            for &(rx, ry) in socket_rel {
+                overlay_empty_rune_socket(
+                    &mut frame,
+                    rect.x as f32 + rx * slot_w as f32,
+                    rect.y as f32 + ry * slot_h as f32,
+                    cell_px as f32,
+                );
+            }
+
+            let detected = detect_empty_rune_sockets(&frame, rect, slot_size);
+            assert_eq!(
+                detected.len,
+                socket_rel.len(),
+                "{label}: expected {} detected empty rune sockets, got {}",
+                socket_rel.len(),
+                detected.len
+            );
+
+            // Verify unmasked score is strictly below the masked fallback score (and confirm the
+            // fallback evaluator itself produces a clean VisualConfidence::High match).
+            let (tw, th) = normalized_template_dims(slot_size);
+            let unmasked_padded = resample_padded_from_frame(&frame, rect, tw, th, SHIFT_PAD);
+            let unmasked_out = match_padded_patch_outcome(
+                &unmasked_padded,
+                tw,
+                th,
+                slot_size,
+                &templates,
+                None,
+                &cfg,
+                SlotTint::Unknown,
+                None,
+            );
+            let masked_direct = eval_empty_rune_socket_fallback(
+                &frame,
+                rect,
+                slot_size,
+                tw,
+                th,
+                &templates,
+                Some(bank.bucket_for(slot_size)),
+                &cfg.multi_cell,
+                &detected,
+            )
+            .unwrap_or_else(|| panic!("{label}: direct socket-masked fallback must recover High"));
+            assert_eq!(masked_direct.visual_confidence, VisualConfidence::High);
+            if let SlotMatchOutcome::Matched(ref um) = unmasked_out {
+                assert!(
+                    masked_direct.score > um.score,
+                    "{label}: masked score ({:.3}) must exceed unmasked score ({:.3})",
+                    masked_direct.score,
+                    um.score
+                );
+            }
+            if label == "1x4_1socket_shifted_1440p" || label == "2x2_1socket_quad_stash" {
+                assert!(
+                    !is_clean_high_match(&unmasked_out),
+                    "{label}: unmasked pass must fail clean High so fallback is genuinely exercised, got {unmasked_out:?}"
+                );
+            }
+
+            // Both Ritual (`match_slot_icon_in_frame_outcome`) and Stash (`match_slot_icon_in_frame_with_bank_outcome`)
+            // must recover the target at VisualConfidence::High.
+            let expected_id = format!("target-{label}");
+            let ritual_out = match_slot_icon_in_frame_outcome(
+                &frame,
+                rect,
+                slot_size,
+                &templates,
+                &cfg,
+                SlotTint::Unknown,
+                None,
+            );
+            assert!(
+                matches!(
+                    ritual_out,
+                    SlotMatchOutcome::Matched(ref m)
+                        if m.canonical_id == expected_id
+                            && m.visual_confidence == VisualConfidence::High
+                            && !m.icon_ambiguous
+                ),
+                "{label}: Ritual path expected High match for {expected_id}, got {ritual_out:?}"
+            );
+
+            let stash_out = match_slot_icon_in_frame_with_bank_outcome(
+                &frame,
+                rect,
+                slot_size,
+                &bank,
+                &cfg,
+                SlotTint::Unknown,
+            );
+            assert!(
+                matches!(
+                    stash_out,
+                    SlotMatchOutcome::Matched(ref m)
+                        if m.canonical_id == expected_id
+                            && m.visual_confidence == VisualConfidence::High
+                            && !m.icon_ambiguous
+                ),
+                "{label}: Stash path expected High match for {expected_id}, got {stash_out:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn empty_rune_socket_fallback_medium_upgrade_requires_matching_canonical_id() {
+        let slot_size = ItemSlotSize { cols: 1, rows: 4 };
+        let cell_px = 70u32;
+        let slot_w = cell_px;
+        let slot_h = 4 * cell_px;
+        let target_art = synth_multicell_unique_art(slot_w, slot_h, 0);
+        let distractor_art = synth_multicell_unique_art(slot_w, slot_h, 1);
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "tyrannys-grip".to_owned(),
+                name: "Tyranny's Grip".to_owned(),
+                slot_size,
+                image: target_art.clone(),
+            })
+            .expect("prepare target"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "other-mace".to_owned(),
+                name: "Other Mace".to_owned(),
+                slot_size,
+                image: distractor_art,
+            })
+            .expect("prepare distractor"),
+        ];
+
+        let mut frame = FrameSnapshot {
+            width: slot_w + 40,
+            height: slot_h + 40,
+            rgba: [10u8, 10, 12, 255].repeat(((slot_w + 40) * (slot_h + 40)) as usize),
+        };
+        let rect = Rect {
+            x: 20,
+            y: 20,
+            width: slot_w,
+            height: slot_h,
+        };
+        stamp_item_into_frame(&mut frame, rect, &target_art, 0, 0);
+        overlay_empty_rune_socket(
+            &mut frame,
+            rect.x as f32 + slot_w as f32 * 0.5,
+            rect.y as f32 + slot_h as f32 * 0.5,
+            cell_px as f32,
+        );
+
+        let (tw, th) = normalized_template_dims(slot_size);
+        let cfg = IconMatchConfig::default();
+
+        // Same canonical_id Medium -> upgraded to High.
+        let same_med = SlotMatchOutcome::Matched(IconMatch {
+            canonical_id: "tyrannys-grip".to_owned(),
+            name: "Tyranny's Grip".to_owned(),
+            score: 0.74,
+            runner_up_margin: 0.11,
+            effective_margin: 0.11,
+            visual_confidence: VisualConfidence::Medium,
+            icon_ambiguous: false,
+        });
+        let upgraded = maybe_refine_with_empty_rune_sockets(
+            &frame, rect, slot_size, tw, th, &templates, None, &cfg, same_med,
+        );
+        assert!(
+            matches!(
+                upgraded,
+                SlotMatchOutcome::Matched(ref m)
+                    if m.canonical_id == "tyrannys-grip"
+                        && m.visual_confidence == VisualConfidence::High
+            ),
+            "non-ambiguous Medium with matching canonical_id must upgrade to High, got {upgraded:?}"
+        );
+
+        // Different canonical_id Medium -> must keep original Medium untouched!
+        let diff_med = SlotMatchOutcome::Matched(IconMatch {
+            canonical_id: "other-mace".to_owned(),
+            name: "Other Mace".to_owned(),
+            score: 0.74,
+            runner_up_margin: 0.11,
+            effective_margin: 0.11,
+            visual_confidence: VisualConfidence::Medium,
+            icon_ambiguous: false,
+        });
+        let kept = maybe_refine_with_empty_rune_sockets(
+            &frame,
+            rect,
+            slot_size,
+            tw,
+            th,
+            &templates,
+            None,
+            &cfg,
+            diff_med.clone(),
+        );
+        assert_eq!(
+            kept, diff_med,
+            "Medium with different canonical_id must NOT be overwritten by fallback"
+        );
+
+        // Ambiguous Medium -> must skip fallback and return original untouched.
+        let ambig_med = SlotMatchOutcome::Matched(IconMatch {
+            canonical_id: "tyrannys-grip".to_owned(),
+            name: "Tyranny's Grip".to_owned(),
+            score: 0.85,
+            runner_up_margin: 0.0,
+            effective_margin: 0.30,
+            visual_confidence: VisualConfidence::Medium,
+            icon_ambiguous: true,
+        });
+        let kept_ambig = maybe_refine_with_empty_rune_sockets(
+            &frame,
+            rect,
+            slot_size,
+            tw,
+            th,
+            &templates,
+            None,
+            &cfg,
+            ambig_med.clone(),
+        );
+        assert_eq!(
+            kept_ambig, ambig_med,
+            "ambiguous matches must bypass socket fallback"
+        );
+    }
+
+    #[test]
+    fn detect_empty_rune_sockets_rejects_shields_filled_blue_edge_rings_and_over_3_circles() {
+        let cell_px = 70u32;
+        let slot_size = ItemSlotSize { cols: 2, rows: 4 };
+        let slot_w = 2 * cell_px;
+        let slot_h = 4 * cell_px;
+        let rect = Rect {
+            x: 20,
+            y: 20,
+            width: slot_w,
+            height: slot_h,
+        };
+        let fw = slot_w + 40;
+        let fh = slot_h + 40;
+        let blank = || FrameSnapshot {
+            width: fw,
+            height: fh,
+            rgba: [10u8, 10, 12, 255].repeat((fw * fh) as usize),
+        };
+
+        // 1. Round metallic shield (bright boss center, NOT dark core) -> rejected.
+        let mut shield = blank();
+        let cx = rect.x as f32 + slot_w as f32 * 0.5;
+        let cy = rect.y as f32 + slot_h as f32 * 0.5;
+        for y in 0..fh as usize {
+            for x in 0..fw as usize {
+                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                if d <= 0.40 * cell_px as f32 {
+                    let off = (y * fw as usize + x) * 4;
+                    let v = if d <= 0.24 * cell_px as f32 {
+                        78u8
+                    } else {
+                        115u8
+                    };
+                    shield.rgba[off..off + 4].copy_from_slice(&[v, v, v.saturating_sub(4), 255]);
+                }
+            }
+        }
+        assert_eq!(
+            detect_empty_rune_sockets(&shield, rect, slot_size).len,
+            0,
+            "round shield with bright center must not trigger socket masking"
+        );
+
+        // 2. Saturated glowing blue filled socket (both bright center and glowing blue ring) -> rejected.
+        let mut filled_blue = blank();
+        for y in 0..fh as usize {
+            for x in 0..fw as usize {
+                let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+                let off = (y * fw as usize + x) * 4;
+                if d <= 0.24 * cell_px as f32 {
+                    // Dark pupil inside a vivid blue ring still has saturated blue ring chroma.
+                    filled_blue.rgba[off..off + 4].copy_from_slice(&[6, 8, 12, 255]);
+                } else if (0.28 * cell_px as f32..=0.38 * cell_px as f32).contains(&d) {
+                    filled_blue.rgba[off..off + 4].copy_from_slice(&[22, 96, 225, 255]);
+                }
+            }
+        }
+        assert_eq!(
+            detect_empty_rune_sockets(&filled_blue, rect, slot_size).len,
+            0,
+            "vivid blue glowing ring / filled socket must be rejected by metallic chroma guard"
+        );
+
+        // 3. Partial ring sitting near slot edge (margin < 0.38 * cell_px) -> rejected.
+        let mut edge_ring = blank();
+        overlay_empty_rune_socket(
+            &mut edge_ring,
+            rect.x as f32 + 0.18 * cell_px as f32,
+            cy,
+            cell_px as f32,
+        );
+        assert_eq!(
+            detect_empty_rune_sockets(&edge_ring, rect, slot_size).len,
+            0,
+            "partial ring near slot edge must never trigger masking"
+        );
+
+        // 4. > 3 independent empty socket rings (4 circles) -> conservatively returns 0.
+        let mut four_circles = blank();
+        for row_frac in [0.15f32, 0.38, 0.62, 0.85] {
+            overlay_empty_rune_socket(
+                &mut four_circles,
+                cx,
+                rect.y as f32 + row_frac * slot_h as f32,
+                cell_px as f32,
+            );
+        }
+        assert_eq!(
+            detect_empty_rune_sockets(&four_circles, rect, slot_size).len,
+            0,
+            "> 3 independent circles must conservatively refuse masking"
+        );
+    }
+
+    #[test]
+    fn multi_cell_support_skips_excluded_socket_pixels() {
+        let slot_size = ItemSlotSize { cols: 1, rows: 4 };
+        let cell_px = 70u32;
+        let slot_w = cell_px;
+        let slot_h = 4 * cell_px;
+        let art = synth_multicell_unique_art(slot_w, slot_h, 0);
+        let tmpl = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "support-guard-mace".to_owned(),
+            name: "Support Guard Mace".to_owned(),
+            slot_size,
+            image: art.clone(),
+        })
+        .expect("prepare 1x4 template");
+
+        // Build a live frame where ONLY row band 0 has real item art, bands 1..3 are dark empty
+        // background, EXCEPT an empty metallic socket ring placed in band 2 (`y ≈ 62%`).
+        let mut frame = FrameSnapshot {
+            width: slot_w + 40,
+            height: slot_h + 40,
+            rgba: [10u8, 10, 12, 255].repeat(((slot_w + 40) * (slot_h + 40)) as usize),
+        };
+        let rect = Rect {
+            x: 20,
+            y: 20,
+            width: slot_w,
+            height: slot_h,
+        };
+        let band0_h = cell_px as usize;
+        for sy in 0..band0_h {
+            for sx in 0..slot_w as usize {
+                let src = (sy * slot_w as usize + sx) * 4;
+                if art.rgba[src + 3] > 0 {
+                    let dst = ((rect.y as usize + sy) * frame.width as usize
+                        + (rect.x as usize + sx))
+                        * 4;
+                    frame.rgba[dst..dst + 4].copy_from_slice(&art.rgba[src..src + 4]);
+                }
+            }
+        }
+        overlay_empty_rune_socket(
+            &mut frame,
+            rect.x as f32 + slot_w as f32 * 0.5,
+            rect.y as f32 + slot_h as f32 * 0.62,
+            cell_px as f32,
+        );
+
+        let sockets = detect_empty_rune_sockets(&frame, rect, slot_size);
+        assert_eq!(sockets.len, 1, "must detect the socket in band 2");
+
+        let (tw, th) = normalized_template_dims(slot_size);
+        let padded = resample_padded_from_frame(&frame, rect, tw, th, SHIFT_PAD);
+        let (primary_excl, _) = build_socket_padded_masks(&frame, rect, 0, 0, tw, th, &sockets);
+        let (padded_gray, _) = compute_gray_and_sobel(&padded);
+        let (padded_rgba, _) = padded.rgba.as_chunks::<4>();
+        let pw = padded.width as usize;
+        let plen = pw * padded.height as usize;
+
+        assert!(
+            tmpl.has_live_multi_cell_support(
+                pw,
+                &padded_gray,
+                padded_rgba,
+                SHIFT_PAD,
+                SHIFT_PAD,
+                None,
+            ),
+            "unmasked metallic socket ring in band 2 fakes a 2nd supported band"
+        );
+        assert!(
+            !tmpl.has_live_multi_cell_support(
+                pw,
+                &padded_gray,
+                padded_rgba,
+                SHIFT_PAD,
+                SHIFT_PAD,
+                Some(&primary_excl[..plen]),
+            ),
+            "with primary_excl skipping socket pixels, metallic ring alone must NOT satisfy 2-band support"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn empty_rune_socket_fallback_2x2_rejects_winner_below_32_primary_pixels_and_accepts_32_plus() {
+        let slot_size = ItemSlotSize { cols: 2, rows: 2 };
+        let (tw, th) = normalized_template_dims(slot_size);
+        let (cell_px, slot_px) = (70u32, 140u32);
+        let cfg = IconMatchConfig::default();
+
+        let make_bar = |x0_24: u32, x1_24: u32, cool: bool| -> FrameSnapshot {
+            let mut rgba = vec![0u8; (slot_px * slot_px * 4) as usize];
+            let (px0, px1) = ((x0_24 * slot_px) / tw, (x1_24 * slot_px) / tw);
+            let (py0, py1) = ((3 * slot_px) / th, (21 * slot_px) / th);
+            for y in py0..py1 {
+                let gy = (y * th) / slot_px;
+                let stripe = if (gy / 2).is_multiple_of(2) { 85u32 } else { 0 };
+                for x in px0..px1 {
+                    let gx = (x * tw) / slot_px;
+                    let l = (45 + ((gx * 3 + gy * 2) % 7) * 18 + stripe).clamp(35, 245) as u8;
+                    let off = ((y * slot_px + x) * 4) as usize;
+                    rgba[off..off + 4].copy_from_slice(&if cool {
+                        [l / 3, (l / 2).saturating_add(40), l, 255]
+                    } else {
+                        [l, (l / 2).saturating_add(30), l / 4, 255]
+                    });
+                }
+            }
+            FrameSnapshot {
+                width: slot_px,
+                height: slot_px,
+                rgba,
+            }
+        };
+        let prep = |id: &str, image: FrameSnapshot| {
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: id.to_owned(),
+                name: id.to_owned(),
+                slot_size,
+                image,
+            })
+            .expect("prepare 2x2")
+        };
+        let rival = prep("rival-2x2", make_bar(6, 18, true));
+
+        let run_case = |x0_24: u32, x1_24: u32, id: &str| {
+            let art = make_bar(x0_24, x1_24, false);
+            let templates = [prep(id, art.clone()), rival.clone()];
+            let mut frame = FrameSnapshot {
+                width: slot_px + 40,
+                height: slot_px + 40,
+                rgba: [10u8, 10, 12, 255].repeat(((slot_px + 40) * (slot_px + 40)) as usize),
+            };
+            let rect = Rect {
+                x: 20,
+                y: 20,
+                width: slot_px,
+                height: slot_px,
+            };
+            stamp_item_into_frame(&mut frame, rect, &art, 0, 0);
+            overlay_empty_rune_socket(&mut frame, 20.0 + 70.0, 20.0 + 70.0, cell_px as f32);
+            let sockets = detect_empty_rune_sockets(&frame, rect, slot_size);
+            assert_eq!(sockets.len, 1);
+            let padded = resample_padded_from_frame_shifted(&frame, rect, 0, 0, tw, th, SHIFT_PAD);
+            let (p_excl, s_excl) = build_socket_padded_masks(&frame, rect, 0, 0, tw, th, &sockets);
+            let (p_gray, p_sobel) = compute_gray_and_sobel(&padded);
+            let (p_rgba, _) = padded.rgba.as_chunks::<4>();
+            let (pw, plen) = (
+                padded.width as usize,
+                (padded.width * padded.height) as usize,
+            );
+            let score_one = |t: &PreparedIcon| {
+                t.best_score_across_shifts_with_masks(
+                    pw,
+                    &p_gray,
+                    &p_sobel,
+                    p_rgba,
+                    Some(&p_excl[..plen]),
+                    Some(&s_excl[..plen]),
+                )
+            };
+            let target_ps = score_one(&templates[0]).expect("target must score");
+            let rival_score = score_one(&templates[1]).map_or(f32::NEG_INFINITY, |ps| ps.score);
+            let outcome = eval_empty_rune_socket_fallback(
+                &frame,
+                rect,
+                slot_size,
+                tw,
+                th,
+                &templates,
+                None,
+                &cfg.multi_cell,
+                &sockets,
+            );
+            (target_ps, rival_score, outcome)
+        };
+
+        let (sparse_ps, sparse_rival, sparse_out) = run_case(13, 18, "sparse-2x2-winner");
+        assert!(sparse_ps.primary_active_count < SOCKET_2X2_MIN_PRIMARY_ACTIVE_PIXELS);
+        assert!(sparse_ps.score >= cfg.multi_cell.high_score);
+        assert!(sparse_ps.score - sparse_rival >= cfg.multi_cell.high_runner_up_margin);
+        assert!(sparse_out.is_none(), "got {sparse_out:?}");
+
+        let (dense_ps, _, dense_out) = run_case(13, 19, "dense-2x2-winner");
+        assert!(dense_ps.primary_active_count >= SOCKET_2X2_MIN_PRIMARY_ACTIVE_PIXELS);
+        let matched = dense_out.expect("2x2 winner with >= 32 primary pixels must pass");
+        assert_eq!(matched.canonical_id, "dense-2x2-winner");
+        assert_eq!(matched.visual_confidence, VisualConfidence::High);
     }
 }
