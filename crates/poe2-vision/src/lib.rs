@@ -59,8 +59,9 @@ pub use stash::{
     resolve_tiered_1x1_match, scan_stash_frame,
 };
 pub use win_ocr::{
-    OcrEngineHandle, OverlayVisionError, StackOcrReading, StackRead, TierNumeralRead,
-    available_ocr_languages, available_ocr_languages_checked, ensure_winrt_mta_alive,
-    ocr_language_available, parse_stack_text_u32, read_stack_count_detailed, read_stack_count_u32,
-    read_stack_status, read_tier_numeral,
+    OcrEngineHandle, OverlayVisionError, StackOcrReading, StackRead, TierNumeralMode,
+    TierNumeralRead, available_ocr_languages, available_ocr_languages_checked,
+    ensure_winrt_mta_alive, ocr_language_available, parse_stack_text_u32,
+    read_stack_count_detailed, read_stack_count_u32, read_stack_status, read_tier_numeral,
+    read_tier_numeral_with_mode,
 };

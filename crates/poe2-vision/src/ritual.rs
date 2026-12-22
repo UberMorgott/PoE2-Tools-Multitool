@@ -469,7 +469,8 @@ impl GridMaps {
         }
         let grid_w = (x1 - x0).max(1) as f64;
         let mut h11 = 0u32;
-        for dy in y_r11.saturating_sub(slack)..=(y_r11 + slack).min(self.h - 1) {
+        let outer_slack = slack.max(6);
+        for dy in y_r11.saturating_sub(slack)..=(y_r11 + outer_slack).min(self.h - 1) {
             h11 = h11.max(self.h_seg(dy, x0, x1));
         }
         if f64::from(h11) / grid_w < 6.0 {
@@ -567,7 +568,8 @@ impl GridMaps {
         }
         let grid_w = (x1 - x0).max(1) as f64;
         let mut h_best = 0u32;
-        for dy in y_lo.saturating_sub(slack)..=(y_lo + slack).min(self.h - 1) {
+        let outer_slack = slack.max(6);
+        for dy in y_lo.saturating_sub(outer_slack)..=(y_lo + slack).min(self.h - 1) {
             h_best = h_best.max(self.h_seg(dy, x0, x1));
         }
         if f64::from(h_best) / grid_w < 6.0 {
@@ -1882,7 +1884,7 @@ struct ActivePixel {
     rgb: [f32; 3],
 }
 
-/// Shared-art tiered currency orb or Uncut Support Gem family.
+/// Shared-art tiered currency orb or Uncut Gem family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TieredItemFamily {
     Transmutation,
@@ -1891,41 +1893,83 @@ pub(crate) enum TieredItemFamily {
     Exalted,
     Chaos,
     UncutSupportGem,
+    UncutSkillGem,
+    UncutSpiritGem,
 }
 
 /// Precomputed `(family, tier)` metadata for shared-art tiered `1x1` templates (`0 = base`,
-/// `2 = Greater`, `3 = Perfect`; `1..=5` for Uncut Support Gems).
+/// `2 = Greater`, `3 = Perfect`; `1..=5` for Uncut Support Gems; `1..=20` for Uncut Skill Gems;
+/// `4..=20` for Uncut Spirit Gems).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TieredCurrencyInfo {
     pub(crate) family: TieredItemFamily,
     pub(crate) tier: u8,
 }
 
-fn classify_tiered_item(canonical_id: &str, name: &str) -> Option<TieredCurrencyInfo> {
-    let low_name = name.trim().to_ascii_lowercase();
-    let low_id = canonical_id.trim().to_ascii_lowercase();
-
+fn parse_uncut_gem_tier(
+    low_id: &str,
+    low_name: &str,
+    id_prefix: &str,
+    name_prefix: &str,
+    min_level: u8,
+    max_level: u8,
+) -> Option<u8> {
     if let Some(level) = low_id
-        .strip_prefix("uncut-support-gem-")
+        .strip_prefix(id_prefix)
         .and_then(|s| s.parse::<u8>().ok())
-        .filter(|&n| (1..=5).contains(&n))
+        .filter(|&n| (min_level..=max_level).contains(&n))
     {
-        return Some(TieredCurrencyInfo {
-            family: TieredItemFamily::UncutSupportGem,
-            tier: level,
-        });
+        return Some(level);
     }
-    if let Some(rest) = low_name.strip_prefix("uncut support gem")
+    if let Some(rest) = low_name.strip_prefix(name_prefix)
         && let Some(digits) = rest
             .split(|c: char| !c.is_ascii_digit())
             .find(|s| !s.is_empty())
         && let Ok(level) = digits.parse::<u8>()
-        && (1..=5).contains(&level)
+        && (min_level..=max_level).contains(&level)
     {
-        return Some(TieredCurrencyInfo {
-            family: TieredItemFamily::UncutSupportGem,
-            tier: level,
-        });
+        return Some(level);
+    }
+    None
+}
+
+fn classify_tiered_item(canonical_id: &str, name: &str) -> Option<TieredCurrencyInfo> {
+    let low_name = name.trim().to_ascii_lowercase();
+    let low_id = canonical_id.trim().to_ascii_lowercase();
+
+    for (id_prefix, name_prefix, min_level, max_level, family) in [
+        (
+            "uncut-support-gem-",
+            "uncut support gem",
+            1u8,
+            5u8,
+            TieredItemFamily::UncutSupportGem,
+        ),
+        (
+            "uncut-skill-gem-",
+            "uncut skill gem",
+            1u8,
+            20u8,
+            TieredItemFamily::UncutSkillGem,
+        ),
+        (
+            "uncut-spirit-gem-",
+            "uncut spirit gem",
+            4u8,
+            20u8,
+            TieredItemFamily::UncutSpiritGem,
+        ),
+    ] {
+        if let Some(tier) = parse_uncut_gem_tier(
+            &low_id,
+            &low_name,
+            id_prefix,
+            name_prefix,
+            min_level,
+            max_level,
+        ) {
+            return Some(TieredCurrencyInfo { family, tier });
+        }
     }
 
     let family_from_base = |base: &str| match base {
@@ -10412,6 +10456,189 @@ mod tests {
                 3.73,
             ),
             SameFamilyColorVerdict::MediumOnly
+        );
+    }
+
+    #[test]
+    fn classify_tiered_item_supports_uncut_skill_and_spirit_gems_with_bounds() {
+        for lvl in 1u8..=20 {
+            assert_eq!(
+                classify_tiered_item(&format!("uncut-skill-gem-{lvl}"), ""),
+                Some(TieredCurrencyInfo {
+                    family: TieredItemFamily::UncutSkillGem,
+                    tier: lvl,
+                })
+            );
+            assert_eq!(
+                classify_tiered_item("custom-id", &format!("Uncut Skill Gem (Level {lvl})")),
+                Some(TieredCurrencyInfo {
+                    family: TieredItemFamily::UncutSkillGem,
+                    tier: lvl,
+                })
+            );
+            assert_eq!(
+                classify_tiered_item("custom-id", &format!("Uncut Skill Gem {lvl}")),
+                Some(TieredCurrencyInfo {
+                    family: TieredItemFamily::UncutSkillGem,
+                    tier: lvl,
+                })
+            );
+        }
+        assert_eq!(
+            classify_tiered_item("uncut-skill-gem-0", "Uncut Skill Gem (Level 0)"),
+            None
+        );
+        assert_eq!(
+            classify_tiered_item("uncut-skill-gem-21", "Uncut Skill Gem (Level 21)"),
+            None
+        );
+
+        for lvl in 4u8..=20 {
+            assert_eq!(
+                classify_tiered_item(&format!("uncut-spirit-gem-{lvl}"), ""),
+                Some(TieredCurrencyInfo {
+                    family: TieredItemFamily::UncutSpiritGem,
+                    tier: lvl,
+                })
+            );
+            assert_eq!(
+                classify_tiered_item("custom-id", &format!("Uncut Spirit Gem (Level {lvl})")),
+                Some(TieredCurrencyInfo {
+                    family: TieredItemFamily::UncutSpiritGem,
+                    tier: lvl,
+                })
+            );
+            assert_eq!(
+                classify_tiered_item("custom-id", &format!("Uncut Spirit Gem {lvl}")),
+                Some(TieredCurrencyInfo {
+                    family: TieredItemFamily::UncutSpiritGem,
+                    tier: lvl,
+                })
+            );
+        }
+        for bad in [0u8, 1, 2, 3, 21] {
+            assert_eq!(
+                classify_tiered_item(
+                    &format!("uncut-spirit-gem-{bad}"),
+                    &format!("Uncut Spirit Gem (Level {bad})"),
+                ),
+                None
+            );
+        }
+
+        for lvl in 1u8..=5 {
+            assert_eq!(
+                classify_tiered_item(&format!("uncut-support-gem-{lvl}"), ""),
+                Some(TieredCurrencyInfo {
+                    family: TieredItemFamily::UncutSupportGem,
+                    tier: lvl,
+                })
+            );
+        }
+        assert_eq!(
+            classify_tiered_item("uncut-support-gem-6", "Uncut Support Gem (Level 6)"),
+            None
+        );
+        assert_eq!(
+            classify_tiered_item("greater-exalted-orb", "Greater Exalted Orb"),
+            Some(TieredCurrencyInfo {
+                family: TieredItemFamily::Exalted,
+                tier: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn ritual_rejects_12x11_vendor_grid_with_outward_shifted_bezel() {
+        let w = 2560usize;
+        let h = 1440usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        for px in rgba.as_chunks_mut::<4>().0 {
+            *px = [28, 25, 22, 255];
+        }
+
+        let ox = 410usize;
+        let oy = 355usize;
+        let cell = NOMINAL_CELL_PX_1440;
+        let cols = 12usize;
+        let rows = 11usize;
+        let gw = (cell * (cols as f64)).round() as usize;
+        let gh = (cell * (rows as f64)).round() as usize;
+        let top_shift = 5usize;
+
+        // Dark header chrome above the vendor grid bounded by outer window walls.
+        let hdr_top = oy - 140;
+        for y in hdr_top..oy {
+            for x in ox..=(ox + gw) {
+                let off = (y * w + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[14, 14, 16, 255]);
+            }
+            for &wx in &[ox, ox + gw] {
+                let off = (y * w + wx) * 4;
+                rgba[off..off + 4].copy_from_slice(&[90, 82, 72, 255]);
+            }
+        }
+        // Dark cell interiors for all 12x11 rows.
+        for y in (oy - top_shift)..=(oy + gh) {
+            for x in ox..=(ox + gw) {
+                let off = (y * w + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[10, 10, 12, 255]);
+            }
+        }
+        // Vertical gridlines across all 11 rows.
+        for c in 0..=cols {
+            let lx = ox + ((c as f64) * cell).round() as usize;
+            for y in (oy - top_shift)..=(oy + gh) {
+                let off = (y * w + lx) * 4;
+                rgba[off..off + 4].copy_from_slice(&[68, 62, 54, 255]);
+            }
+        }
+        // Horizontal gridlines: outer top bezel shifted 5px outward (`oy - 5`), internal + bottom normal.
+        for r in 0..=rows {
+            let ly = if r == 0 {
+                oy - top_shift
+            } else {
+                oy + ((r as f64) * cell).round() as usize
+            };
+            for x in ox..=(ox + gw) {
+                let off = (ly * w + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[68, 62, 54, 255]);
+            }
+        }
+
+        let frame = FrameSnapshot {
+            width: w as u32,
+            height: h as u32,
+            rgba,
+        };
+        assert!(
+            locate_ritual_grid(&frame).is_none(),
+            "12x11 vendor grid with 5px outward top bezel must NOT be captured as 12x10 Ritual grid"
+        );
+
+        // Also verify continuing-row-below catches a 5px outward bottom bezel.
+        let mut frame_bot = frame;
+        let y_r11 = oy + gh;
+        for x in ox..=(ox + gw) {
+            let old_off = (y_r11 * w + x) * 4;
+            frame_bot.rgba[old_off..old_off + 4].copy_from_slice(&[10, 10, 12, 255]);
+            let shifted_off = ((y_r11 + 5) * w + x) * 4;
+            frame_bot.rgba[shifted_off..shifted_off + 4].copy_from_slice(&[68, 62, 54, 255]);
+        }
+        let maps_bot = compute_grid_maps(&frame_bot);
+        let y1_r10 = oy + (10.0 * cell).round() as usize;
+        assert!(
+            maps_bot.has_continuing_grid_row_below(
+                ox as f64,
+                oy as f64,
+                cell,
+                cell,
+                ox,
+                ox + gw,
+                y1_r10,
+                2,
+            ),
+            "has_continuing_grid_row_below must detect a 5px outward bottom bezel"
         );
     }
 }

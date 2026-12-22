@@ -76,13 +76,26 @@ pub enum StackRead {
     Uncertain,
 }
 
+/// Mode controlling the recognized Roman tier numeral range and bottom-right ROI width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierNumeralMode {
+    /// Narrow bottom-right ROI (`x >= 52%`, max 3 glyphs, `I`..`V` only) used for tiered
+    /// currency orbs (`None`/`II`/`III`) and Uncut Support Gems (`I`..`V`).
+    Short,
+    /// Widened bottom-right ROI (`x >= 18%`, max 5 glyphs, `I`/`V`/`X`, canonical `I`..`XX`)
+    /// used for Uncut Skill and Spirit Gems (`1..=20`).
+    Extended,
+}
+
 /// Outcome of pure-Rust Roman tier numeral OCR on a `1x1` item slot's bottom-right corner
-/// (e.g. Greater `II` / Perfect `III` tiered currency orbs and Uncut Support Gems `I`..`V`).
+/// (e.g. Greater `II` / Perfect `III` tiered currency orbs, Uncut Support Gems `I`..`V`,
+/// and Uncut Skill/Spirit Gems `I`..`XX`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TierNumeralRead {
     /// No bright neutral/gold-white Roman numeral strokes in the bottom-right corner (base tier).
     None,
-    /// Confidently recognized Roman numeral value (`1..=5` for `I`..`V`).
+    /// Confidently recognized Roman numeral value (`1..=5` in [`TierNumeralMode::Short`],
+    /// `1..=20` in [`TierNumeralMode::Extended`]).
     Roman(u8),
     /// Bright strokes were present in the bottom-right corner but were clipped or ambiguous.
     Uncertain,
@@ -1886,7 +1899,7 @@ pub fn parse_stack_text_u32(raw: &str) -> Option<(u32, bool)> {
 }
 
 // ============================================================================
-// Pure-Rust Bottom-Right Roman Tier Numeral OCR (`I`, `II`, `III`, `IV`, `V`)
+// Pure-Rust Bottom-Right Roman Tier Numeral OCR (`I`..`V` Short, `I`..`XX` Extended)
 // ============================================================================
 
 const ROMAN_V_TEMPLATES: &[[&str; GLYPH_H]] = &[
@@ -1897,6 +1910,21 @@ const ROMAN_V_TEMPLATES: &[[&str; GLYPH_H]] = &[
     [
         "##....##", "##....##", ".##...##", ".##..##.", ".##..##.", "..#..##.", "..##.##.",
         "..##.#..", "...###..", "...###..", "...##...", "...##...",
+    ],
+];
+
+const ROMAN_X_TEMPLATES: &[[&str; GLYPH_H]] = &[
+    [
+        "##....##", "##....##", ".##..##.", ".##..##.", "..####..", "...##...", "...##...",
+        "..####..", ".##..##.", ".##..##.", "##....##", "##....##",
+    ],
+    [
+        "###..###", ".##..##.", ".##..##.", "..####..", "..####..", "...##...", "..####..",
+        "..####..", ".##..##.", ".##..##.", ".##..##.", "###..###",
+    ],
+    [
+        "##....##", ".##..##.", ".##..##.", "..#..#..", "..####..", "...##...", "...##...",
+        "..####..", "..#..#..", ".##..##.", ".##..##.", "##....##",
     ],
 ];
 
@@ -2148,6 +2176,337 @@ fn is_roman_v_glyph(labels: &[u16], stride: usize, b: ComponentBox) -> bool {
     best_v >= 0.56
 }
 
+fn is_roman_x_glyph(labels: &[u16], stride: usize, b: ComponentBox) -> bool {
+    let bw = b.max_x - b.min_x + 1;
+    let bh = b.max_y - b.min_y + 1;
+    if bw < 5 || bh < 8 {
+        return false;
+    }
+    let aspect = (bw as f32) / (bh as f32);
+    let fill = (b.area as f32) / ((bw * bh) as f32);
+    if !(0.46..=1.20).contains(&aspect) || fill >= 0.80 {
+        return false;
+    }
+
+    let top_end = (bh / 3).max(2);
+    let bot_start = (bh * 2) / 3;
+    let mid_start = bh / 4;
+    let mid_end = ((bh * 3) / 4).max(mid_start + 1);
+
+    let mut top_max_span = 0usize;
+    let mut top_has_split = false;
+    let mut bot_max_span = 0usize;
+    let mut bot_has_split = false;
+    let mut mid_min_span = usize::MAX;
+
+    for r in 0..bh {
+        let y = b.min_y + r;
+        let mut r_min = usize::MAX;
+        let mut r_max = 0usize;
+        let mut runs = 0usize;
+        let mut in_run = false;
+        for x in b.min_x..=b.max_x {
+            let on = labels[y * stride + x] == b.id;
+            if on {
+                r_min = r_min.min(x);
+                r_max = r_max.max(x);
+                if !in_run {
+                    runs += 1;
+                    in_run = true;
+                }
+            } else {
+                in_run = false;
+            }
+        }
+        if r_min == usize::MAX {
+            continue;
+        }
+        let span = r_max - r_min + 1;
+        if r < top_end {
+            top_max_span = top_max_span.max(span);
+            if runs >= 2 {
+                top_has_split = true;
+            }
+        }
+        if r >= bot_start {
+            bot_max_span = bot_max_span.max(span);
+            if runs >= 2 {
+                bot_has_split = true;
+            }
+        }
+        if r >= mid_start && r < mid_end {
+            mid_min_span = mid_min_span.min(span);
+        }
+    }
+
+    let end_min_span = top_max_span.min(bot_max_span);
+    if !top_has_split
+        || !bot_has_split
+        || end_min_span < 5
+        || mid_min_span == usize::MAX
+        || (mid_min_span as f32) > (end_min_span as f32) * 0.72
+    {
+        return false;
+    }
+
+    let sample = resample_glyph_mask(labels, stride, b);
+    let best_x = ROMAN_X_TEMPLATES
+        .iter()
+        .map(|rows| score_bitmask(sample, pack_template_rows(rows)))
+        .fold(0.0f32, f32::max);
+    let best_v = ROMAN_V_TEMPLATES
+        .iter()
+        .map(|rows| score_bitmask(sample, pack_template_rows(rows)))
+        .fold(0.0f32, f32::max);
+    best_x >= 0.56 && best_x >= best_v + 0.12
+}
+
+#[inline]
+fn is_roman_faint_remnant_pixel(rgba: [u8; 4]) -> bool {
+    if is_roman_aa_pixel(rgba) || is_roman_soft_pixel(rgba) || is_roman_core_pixel(rgba) {
+        return true;
+    }
+    let r = u16::from(rgba[0]);
+    let g = u16::from(rgba[1]);
+    let b = u16::from(rgba[2]);
+    let cmin = r.min(g).min(b);
+    let cmax = r.max(g).max(b);
+    let chroma = cmax.saturating_sub(cmin);
+    let luma = pixel_luma(rgba);
+
+    luma >= 115.0 && r >= 105 && g >= 100 && b >= 85 && chroma <= 75 && r.saturating_sub(g) <= 35
+}
+
+/// Strict `V` check for [`TierNumeralMode::Extended`] that stays completely disjoint from `X`:
+/// requires [`is_roman_v_glyph`], minimum extended height (`>= max(15% of ch, 9)`), no re-widening
+/// after a middle pinch, single bottom run (no bottom split), narrower bottom than top, and a
+/// clear template margin over [`ROMAN_X_TEMPLATES`].
+fn is_roman_v_glyph_extended(labels: &[u16], stride: usize, ch: usize, b: ComponentBox) -> bool {
+    let bh = b.max_y - b.min_y + 1;
+    let min_v_h = ((ch * 15) / 100).max(9);
+    if bh < min_v_h || !is_roman_v_glyph(labels, stride, b) {
+        return false;
+    }
+    let top_end = (bh / 3).max(2);
+    let mid_start = bh / 2;
+    let bot_start = (bh * 2) / 3;
+    let last_rows_start = bh.saturating_sub(2).max(bot_start);
+    let mut top_max_span = 0usize;
+    let mut last_max_span = 0usize;
+    let mut min_span_so_far = usize::MAX;
+    let mut pinch_min_x = 0usize;
+    let mut pinch_max_x = usize::MAX;
+
+    for r in 0..bh {
+        let y = b.min_y + r;
+        let mut r_min = usize::MAX;
+        let mut r_max = 0usize;
+        let mut runs = 0usize;
+        let mut in_run = false;
+        for x in b.min_x..=b.max_x {
+            let on = labels[y * stride + x] == b.id;
+            if on {
+                r_min = r_min.min(x);
+                r_max = r_max.max(x);
+                if !in_run {
+                    runs += 1;
+                    in_run = true;
+                }
+            } else {
+                in_run = false;
+            }
+        }
+        if r_min == usize::MAX {
+            continue;
+        }
+        let span = r_max - r_min + 1;
+        if r < top_end {
+            top_max_span = top_max_span.max(span);
+        }
+        if r >= bot_start && runs >= 2 {
+            return false;
+        }
+        if r >= mid_start && min_span_so_far != usize::MAX {
+            let widened_both_sides = r_min < pinch_min_x && r_max > pinch_max_x;
+            if span > min_span_so_far + 1 || widened_both_sides {
+                return false;
+            }
+        }
+        if r >= top_end && span < min_span_so_far {
+            min_span_so_far = span;
+            pinch_min_x = r_min;
+            pinch_max_x = r_max;
+        }
+        if r >= last_rows_start {
+            last_max_span = last_max_span.max(span);
+        }
+    }
+    if last_max_span == 0 || (last_max_span as f32) > (top_max_span as f32) * 0.65 {
+        return false;
+    }
+
+    let sample = resample_glyph_mask(labels, stride, b);
+    let best_v = ROMAN_V_TEMPLATES
+        .iter()
+        .map(|rows| score_bitmask(sample, pack_template_rows(rows)))
+        .fold(0.0f32, f32::max);
+    let best_x = ROMAN_X_TEMPLATES
+        .iter()
+        .map(|rows| score_bitmask(sample, pack_template_rows(rows)))
+        .fold(0.0f32, f32::max);
+    best_v >= best_x + 0.12
+}
+
+/// Inspects `1..=4px` directly below a `V` candidate's bottom row for faint/soft/AA dark-contrasted
+/// Roman-hue pixels widening outward past the apex (remnants of bottom-eroded `X` lower legs).
+#[allow(clippy::too_many_arguments)]
+fn has_eroded_x_lower_remnants(
+    eff_rgba: &[u8],
+    cw: usize,
+    ch: usize,
+    rx0: usize,
+    ry0: usize,
+    labels: &[u16],
+    rw: usize,
+    g: ComponentBox,
+    contrast_radius: usize,
+) -> bool {
+    let mut apex_min_x = usize::MAX;
+    let mut apex_max_x = 0usize;
+    for x in g.min_x..=g.max_x {
+        if labels[g.max_y * rw + x] == g.id {
+            apex_min_x = apex_min_x.min(x);
+            apex_max_x = apex_max_x.max(x);
+        }
+    }
+    if apex_min_x == usize::MAX {
+        return false;
+    }
+
+    let abs_apex_min_x = rx0 + apex_min_x;
+    let abs_apex_max_x = rx0 + apex_max_x;
+    let apex_span = apex_max_x - apex_min_x + 1;
+    let scan_x0 = (rx0 + g.min_x).saturating_sub(1);
+    let scan_x1 = (rx0 + g.max_x + 1).min(cw.saturating_sub(1));
+
+    let mut left_widening_px = 0usize;
+    let mut right_widening_px = 0usize;
+    let mut rem_min_x = usize::MAX;
+    let mut rem_max_x = 0usize;
+
+    for dy in 1..=4usize {
+        let abs_y = ry0 + g.max_y + dy;
+        if abs_y >= ch {
+            break;
+        }
+        let mut row_min_x = usize::MAX;
+        let mut row_max_x = 0usize;
+        let mut row_runs = 0usize;
+        let mut in_run = false;
+        for abs_x in scan_x0..=scan_x1 {
+            let px = cell_pixel(eff_rgba, cw, abs_x, abs_y);
+            let on = is_roman_faint_remnant_pixel(px)
+                && has_dark_contrast_neighbor(eff_rgba, cw, ch, abs_x, abs_y, contrast_radius);
+            if on {
+                row_min_x = row_min_x.min(abs_x);
+                row_max_x = row_max_x.max(abs_x);
+                rem_min_x = rem_min_x.min(abs_x);
+                rem_max_x = rem_max_x.max(abs_x);
+                if abs_x < abs_apex_min_x {
+                    left_widening_px += 1;
+                } else if abs_x > abs_apex_max_x {
+                    right_widening_px += 1;
+                }
+                if !in_run {
+                    row_runs += 1;
+                    in_run = true;
+                }
+            } else {
+                in_run = false;
+            }
+        }
+        if row_runs >= 2 && row_max_x.saturating_sub(row_min_x) + 1 > apex_span + 1 {
+            return true;
+        }
+    }
+
+    left_widening_px >= 1
+        && right_widening_px >= 1
+        && rem_max_x.saturating_sub(rem_min_x) + 1 > apex_span + 1
+}
+
+fn parse_roman_numeral(s: &str, mode: TierNumeralMode) -> Option<u8> {
+    match mode {
+        TierNumeralMode::Short => match s {
+            "I" => Some(1),
+            "II" => Some(2),
+            "III" => Some(3),
+            "IV" => Some(4),
+            "V" => Some(5),
+            _ => None,
+        },
+        TierNumeralMode::Extended => match s {
+            "I" => Some(1),
+            "II" => Some(2),
+            "III" => Some(3),
+            "IV" => Some(4),
+            "V" => Some(5),
+            "VI" => Some(6),
+            "VII" => Some(7),
+            "VIII" => Some(8),
+            "IX" => Some(9),
+            "X" => Some(10),
+            "XI" => Some(11),
+            "XII" => Some(12),
+            "XIII" => Some(13),
+            "XIV" => Some(14),
+            "XV" => Some(15),
+            "XVI" => Some(16),
+            "XVII" => Some(17),
+            "XVIII" => Some(18),
+            "XIX" => Some(19),
+            "XX" => Some(20),
+            _ => None,
+        },
+    }
+}
+
+/// Returns `true` when `>= 2` vertically stacked narrow fragments in `frags` combine into a
+/// stroke spanning `>= 6px` tall with `>= 6` pixels overlapping `[y_lo..=y_hi]`.
+fn has_stacked_roman_fragments(frags: &[ComponentBox], y_lo: usize, y_hi: usize) -> bool {
+    for (i, &seed) in frags.iter().enumerate() {
+        let mut ux0 = seed.min_x;
+        let mut ux1 = seed.max_x;
+        let mut uy0 = seed.min_y;
+        let mut uy1 = seed.max_y;
+        let mut sum_area = seed.area;
+        let mut count = 1usize;
+
+        for (j, &other) in frags.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            if other.min_x <= seed.max_x + 1 && seed.min_x <= other.max_x + 1 {
+                let next_x0 = ux0.min(other.min_x);
+                let next_x1 = ux1.max(other.max_x);
+                if next_x1 - next_x0 < 5 {
+                    ux0 = next_x0;
+                    ux1 = next_x1;
+                    uy0 = uy0.min(other.min_y);
+                    uy1 = uy1.max(other.max_y);
+                    sum_area += other.area;
+                    count += 1;
+                }
+            }
+        }
+
+        if count >= 2 && (uy1 - uy0 + 1) >= 6 && sum_area >= 6 && uy0 <= y_hi && uy1 >= y_lo {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects a vertically split uncounted Roman `I` stroke (e.g. `III` whose third stroke broke into
 /// `< 6px`-tall soft fragments sharing a narrow `x` band) so upscaled `II` recovery never
 /// downgrades `Perfect` (`III`) to `Greater` (`II`).
@@ -2180,42 +2539,7 @@ fn has_split_adjacent_roman_stroke(
         })
         .collect();
 
-    for (i, &seed) in frags.iter().enumerate() {
-        let mut ux0 = seed.min_x;
-        let mut ux1 = seed.max_x;
-        let mut uy0 = seed.min_y;
-        let mut uy1 = seed.max_y;
-        let mut sum_area = seed.area;
-        let mut count = 1usize;
-
-        for (j, &other) in frags.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            if other.min_x <= seed.max_x + 1 && seed.min_x <= other.max_x + 1 {
-                let next_x0 = ux0.min(other.min_x);
-                let next_x1 = ux1.max(other.max_x);
-                if next_x1 - next_x0 < 5 {
-                    ux0 = next_x0;
-                    ux1 = next_x1;
-                    uy0 = uy0.min(other.min_y);
-                    uy1 = uy1.max(other.max_y);
-                    sum_area += other.area;
-                    count += 1;
-                }
-            }
-        }
-
-        if count >= 2
-            && (uy1 - uy0 + 1) >= 6
-            && sum_area >= 6
-            && uy0 <= rec_max_y
-            && uy1 >= rec_min_y
-        {
-            return true;
-        }
-    }
-    false
+    has_stacked_roman_fragments(&frags, rec_min_y, rec_max_y)
 }
 
 /// Checks the pre-upscale crop immediately left/right of the recovered `II` (excluding both
@@ -2282,15 +2606,331 @@ fn has_pre_upscale_adjacent_roman_stroke(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
+fn leftmost_crosses_rx0_seam(
+    eff_rgba: &[u8],
+    cw: usize,
+    ch: usize,
+    rx0: usize,
+    ry0: usize,
+    rw: usize,
+    labels: &[u16],
+    leftmost: ComponentBox,
+    line_min_y: usize,
+    line_max_y: usize,
+    abs_y0: usize,
+    abs_y1: usize,
+    contrast_radius: usize,
+) -> bool {
+    let seam_x = rx0 - 1;
+    for abs_y in abs_y0..=abs_y1 {
+        let ly = abs_y - ry0;
+        let adj_lo = ly.saturating_sub(1).max(line_min_y);
+        let adj_hi = (ly + 1).min(line_max_y);
+        let touches_leftmost = (adj_lo..=adj_hi).any(|ny| labels[ny * rw] == leftmost.id);
+        if touches_leftmost {
+            let px = cell_pixel(eff_rgba, cw, seam_x, abs_y);
+            if (is_roman_core_pixel(px) || is_roman_soft_pixel(px) || is_roman_aa_pixel(px))
+                && has_dark_contrast_neighbor(eff_rgba, cw, ch, seam_x, abs_y, contrast_radius)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_left_continuation_mask(
+    eff_rgba: &[u8],
+    cw: usize,
+    ch: usize,
+    rx0: usize,
+    ry0: usize,
+    rw: usize,
+    labels: &[u16],
+    line: &[ComponentBox],
+    line_min_y: usize,
+    line_max_y: usize,
+    strip_x0: usize,
+    strip_w: usize,
+    abs_y0: usize,
+    strip_h: usize,
+    contrast_radius: usize,
+) -> Vec<bool> {
+    let leftmost = line[0];
+    let mut strip_mask = vec![false; strip_w * strip_h];
+    for sy in 0..strip_h {
+        let abs_y = abs_y0 + sy;
+        let ly = abs_y - ry0;
+        for sx in 0..strip_w {
+            let abs_x = strip_x0 + sx;
+            if abs_x >= rx0 {
+                let lx = abs_x - rx0;
+                let cid = labels[ly * rw + lx];
+                if cid != 0 && line.iter().any(|g| g.id == cid) {
+                    continue;
+                }
+                if leftmost.min_x > 0 && lx + 1 == leftmost.min_x {
+                    let adj_lo = ly.saturating_sub(1).max(line_min_y);
+                    let adj_hi = (ly + 1).min(line_max_y);
+                    if (adj_lo..=adj_hi).any(|ny| labels[ny * rw + leftmost.min_x] == leftmost.id) {
+                        continue;
+                    }
+                }
+            }
+            let px = cell_pixel(eff_rgba, cw, abs_x, abs_y);
+            if (is_roman_core_pixel(px) || is_roman_soft_pixel(px))
+                && has_dark_contrast_neighbor(eff_rgba, cw, ch, abs_x, abs_y, contrast_radius)
+            {
+                strip_mask[sy * strip_w + sx] = true;
+            }
+        }
+    }
+    strip_mask
+}
+
+/// Inspects full-crop pixels immediately to the left of `line[0]` (including pixels outside `rx0`
+/// or dropped by component filters) so a truncated preceding Roman glyph (e.g. the `X` of `XVIII`
+/// in `Extended` or `V` of `XVIII` in `Short`) never produces a shorter numeral (`VIII` / `III`).
+#[allow(clippy::too_many_arguments)]
+fn has_left_roman_continuation(
+    eff_rgba: &[u8],
+    cw: usize,
+    ch: usize,
+    rx0: usize,
+    ry0: usize,
+    rw: usize,
+    labels: &[u16],
+    line: &[ComponentBox],
+    line_min_y: usize,
+    line_max_y: usize,
+    max_gap: usize,
+    contrast_radius: usize,
+) -> bool {
+    let leftmost = line[0];
+    let abs_left_x = rx0 + leftmost.min_x;
+    if abs_left_x == 0 {
+        return true;
+    }
+
+    let abs_y0 = ry0 + line_min_y;
+    let abs_y1 = (ry0 + line_max_y).min(ch.saturating_sub(1));
+    if abs_y0 > abs_y1 {
+        return false;
+    }
+
+    if leftmost.min_x == 0
+        && leftmost_crosses_rx0_seam(
+            eff_rgba,
+            cw,
+            ch,
+            rx0,
+            ry0,
+            rw,
+            labels,
+            leftmost,
+            line_min_y,
+            line_max_y,
+            abs_y0,
+            abs_y1,
+            contrast_radius,
+        )
+    {
+        return true;
+    }
+
+    let strip_x0 = abs_left_x.saturating_sub(max_gap + 6);
+    let strip_w = abs_left_x.saturating_sub(strip_x0);
+    let strip_h = abs_y1 - abs_y0 + 1;
+    if strip_w == 0 || strip_h == 0 {
+        return false;
+    }
+
+    let strip_mask = build_left_continuation_mask(
+        eff_rgba,
+        cw,
+        ch,
+        rx0,
+        ry0,
+        rw,
+        labels,
+        line,
+        line_min_y,
+        line_max_y,
+        strip_x0,
+        strip_w,
+        abs_y0,
+        strip_h,
+        contrast_radius,
+    );
+
+    let mut visited = vec![false; strip_w * strip_h];
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut frags: Vec<ComponentBox> = Vec::new();
+    for sy in 0..strip_h {
+        for sx in 0..strip_w {
+            let idx = sy * strip_w + sx;
+            if !strip_mask[idx] || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            queue.push_back((sx, sy));
+            let (mut min_x, mut max_x, mut min_y, mut max_y, mut area) = (sx, sx, sy, sy, 0usize);
+            while let Some((cx, cy)) = queue.pop_front() {
+                area += 1;
+                (min_x, max_x) = (min_x.min(cx), max_x.max(cx));
+                (min_y, max_y) = (min_y.min(cy), max_y.max(cy));
+                for ny in cy.saturating_sub(1)..=(cy + 1).min(strip_h - 1) {
+                    for nx in cx.saturating_sub(1)..=(cx + 1).min(strip_w - 1) {
+                        let nidx = ny * strip_w + nx;
+                        if strip_mask[nidx] && !visited[nidx] {
+                            visited[nidx] = true;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+            if abs_left_x.saturating_sub(strip_x0 + max_x) > max_gap {
+                continue;
+            }
+            let (bw, bh) = (max_x - min_x + 1, max_y - min_y + 1);
+            if bh >= 6 && area >= 6 {
+                return true;
+            }
+            if (1..=5).contains(&bw) && bh >= 2 && area >= 2 {
+                frags.push(ComponentBox {
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                    area,
+                    id: 0,
+                    ink: 1,
+                });
+            }
+        }
+    }
+
+    has_stacked_roman_fragments(&frags, 0, strip_h - 1)
+}
+
+/// Detects vertically stacked unaccounted fragments (e.g. a split `I` missing 1–2 middle rows ->
+/// two ~5px pieces that miss `bh >= 6`) inside or immediately right of `line`, masking out
+/// accepted `line` glyph bounding boxes.
+#[allow(clippy::too_many_arguments)]
+fn has_unaccounted_stacked_roman_fragments(
+    eff_rgba: &[u8],
+    cw: usize,
+    ch: usize,
+    rx0: usize,
+    ry0: usize,
+    rw: usize,
+    line: &[ComponentBox],
+    line_min_y: usize,
+    line_max_y: usize,
+    max_gap: usize,
+    contrast_radius: usize,
+) -> bool {
+    let (Some(first), Some(last)) = (line.first(), line.last()) else {
+        return false;
+    };
+    let band_x0 = first.min_x;
+    let band_x1 = (last.max_x + max_gap + 6).min(rw.saturating_sub(1));
+    if band_x0 > band_x1 || line_min_y > line_max_y {
+        return false;
+    }
+    let band_w = band_x1 - band_x0 + 1;
+    let band_h = line_max_y - line_min_y + 1;
+
+    let mut band_mask = vec![false; band_w * band_h];
+    for by in 0..band_h {
+        let ly = line_min_y + by;
+        let abs_y = ry0 + ly;
+        for bx in 0..band_w {
+            let lx = band_x0 + bx;
+            if line
+                .iter()
+                .any(|g| lx >= g.min_x && lx <= g.max_x && ly >= g.min_y && ly <= g.max_y)
+            {
+                continue;
+            }
+            let abs_x = rx0 + lx;
+            let px = cell_pixel(eff_rgba, cw, abs_x, abs_y);
+            if (is_roman_core_pixel(px) || is_roman_soft_pixel(px))
+                && has_dark_contrast_neighbor(eff_rgba, cw, ch, abs_x, abs_y, contrast_radius)
+            {
+                band_mask[by * band_w + bx] = true;
+            }
+        }
+    }
+
+    let mut visited = vec![false; band_w * band_h];
+    let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
+    let mut frags: Vec<ComponentBox> = Vec::new();
+    for by in 0..band_h {
+        for bx in 0..band_w {
+            let idx = by * band_w + bx;
+            if !band_mask[idx] || visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            queue.push_back((bx, by));
+            let (mut min_x, mut max_x, mut min_y, mut max_y, mut area) = (bx, bx, by, by, 0usize);
+            while let Some((cx, cy)) = queue.pop_front() {
+                area += 1;
+                (min_x, max_x) = (min_x.min(cx), max_x.max(cx));
+                (min_y, max_y) = (min_y.min(cy), max_y.max(cy));
+                for ny in cy.saturating_sub(1)..=(cy + 1).min(band_h - 1) {
+                    for nx in cx.saturating_sub(1)..=(cx + 1).min(band_w - 1) {
+                        let nidx = ny * band_w + nx;
+                        if band_mask[nidx] && !visited[nidx] {
+                            visited[nidx] = true;
+                            queue.push_back((nx, ny));
+                        }
+                    }
+                }
+            }
+            let (bw, bh) = (max_x - min_x + 1, max_y - min_y + 1);
+            if (1..=5).contains(&bw) && bh >= 2 && area >= 2 {
+                frags.push(ComponentBox {
+                    min_x,
+                    min_y,
+                    max_x,
+                    max_y,
+                    area,
+                    id: 0,
+                    ink: 1,
+                });
+            }
+        }
+    }
+
+    has_stacked_roman_fragments(&frags, 0, band_h - 1)
+}
+
 /// Inspects the bottom-right corner (`x >= 52%`, `y >= 54%`) of an original-resolution `1x1` slot
 /// crop for bright neutral/gold-white `PoE` 2 tier Roman numerals (`I`, `II`, `III`, `IV`, `V`).
 ///
+/// Delegates to [`read_tier_numeral_with_mode`] with [`TierNumeralMode::Short`].
+#[must_use]
+pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
+    read_tier_numeral_with_mode(slot_crop, TierNumeralMode::Short)
+}
+
+/// Inspects the bottom-right corner of an original-resolution `1x1` slot crop for bright
+/// neutral/gold-white `PoE` 2 tier Roman numerals under the requested [`TierNumeralMode`].
+///
 /// Returns [`TierNumeralRead::None`] when no bright Roman numeral strokes appear in the corner
-/// (base-tier currency orb), [`TierNumeralRead::Roman`] for a clean `I`..`V` match, or
+/// (base-tier currency orb), [`TierNumeralRead::Roman`] for a clean canonical match (`1..=5` in
+/// [`TierNumeralMode::Short`], `1..=20` in [`TierNumeralMode::Extended`]), or
 /// [`TierNumeralRead::Uncertain`] when bright bottom-right strokes are clipped or ambiguous.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
+pub fn read_tier_numeral_with_mode(
+    slot_crop: &FrameSnapshot,
+    mode: TierNumeralMode,
+) -> TierNumeralRead {
     if !slot_crop.is_valid() || slot_crop.width < 16 || slot_crop.height < 16 {
         return TierNumeralRead::Uncertain;
     }
@@ -2324,7 +2964,10 @@ pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
 
     let cw = eff_w as usize;
     let ch = eff_h as usize;
-    let rx0 = (cw * 52) / 100;
+    let rx0 = match mode {
+        TierNumeralMode::Short => (cw * 52) / 100,
+        TierNumeralMode::Extended => (cw * 18) / 100,
+    };
     let ry0 = (ch * 54) / 100;
     let rw = cw.saturating_sub(rx0);
     let rh = ch.saturating_sub(ry0);
@@ -2349,7 +2992,8 @@ pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
         }
     }
 
-    let min_right_x = (rw * 48) / 100;
+    let abs_min_right_x = (cw * 75) / 100;
+    let min_right_x = abs_min_right_x.saturating_sub(rx0);
     let min_bottom_y = (rh * 42) / 100;
 
     if core_count < 8 {
@@ -2519,6 +3163,10 @@ pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
     let anchor_h = anchor.max_y - anchor.min_y + 1;
     let y_tol = if upscaled { 4 } else { 3 };
     let max_gap = ((anchor_h as f32) * 0.55).max(5.0).round() as usize;
+    let max_glyphs = match mode {
+        TierNumeralMode::Short => 3,
+        TierNumeralMode::Extended => 5,
+    };
 
     let mut line = vec![anchor];
     for &b in candidates.iter().rev() {
@@ -2537,38 +3185,96 @@ pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
             break;
         }
         line.push(b);
-        if line.len() > 3 {
+        if line.len() > max_glyphs {
             return TierNumeralRead::Uncertain;
         }
     }
     line.reverse();
 
-    let mut numeral = String::with_capacity(line.len());
-    for &g in &line {
-        if is_roman_i_glyph(&labels, rw, g) {
-            numeral.push('I');
-        } else if is_roman_v_glyph(&labels, rw, g) {
-            numeral.push('V');
-        } else {
+    if mode == TierNumeralMode::Extended && line.len() >= 2 {
+        let mut min_h = usize::MAX;
+        let mut max_h = 0usize;
+        let mut min_bot = usize::MAX;
+        let mut max_bot = 0usize;
+        for &g in &line {
+            let gh = g.max_y - g.min_y + 1;
+            min_h = min_h.min(gh);
+            max_h = max_h.max(gh);
+            min_bot = min_bot.min(g.max_y);
+            max_bot = max_bot.max(g.max_y);
+        }
+        let max_bot_diff = if upscaled { 2 } else { 1 };
+        if min_h * 100 < max_h * 85 || max_bot.saturating_sub(min_bot) > max_bot_diff {
             return TierNumeralRead::Uncertain;
         }
     }
 
-    let read = match numeral.as_str() {
-        "I" => TierNumeralRead::Roman(1),
-        "II" => TierNumeralRead::Roman(2),
-        "III" => TierNumeralRead::Roman(3),
-        "IV" => TierNumeralRead::Roman(4),
-        "V" => TierNumeralRead::Roman(5),
-        _ => return TierNumeralRead::Uncertain,
+    let mut numeral_buf = [0u8; 5];
+    let mut numeral_len = 0usize;
+    for &g in &line {
+        let ch = if is_roman_i_glyph(&labels, rw, g) {
+            b'I'
+        } else if mode == TierNumeralMode::Extended {
+            if is_roman_x_glyph(&labels, rw, g) {
+                b'X'
+            } else if is_roman_v_glyph_extended(&labels, rw, ch, g)
+                && !has_eroded_x_lower_remnants(
+                    &eff_rgba,
+                    cw,
+                    ch,
+                    rx0,
+                    ry0,
+                    &labels,
+                    rw,
+                    g,
+                    contrast_radius,
+                )
+            {
+                b'V'
+            } else {
+                return TierNumeralRead::Uncertain;
+            }
+        } else if is_roman_v_glyph(&labels, rw, g) {
+            b'V'
+        } else {
+            return TierNumeralRead::Uncertain;
+        };
+        numeral_buf[numeral_len] = ch;
+        numeral_len += 1;
+    }
+
+    let Ok(numeral_str) = std::str::from_utf8(&numeral_buf[..numeral_len]) else {
+        return TierNumeralRead::Uncertain;
     };
+    let Some(tier_val) = parse_roman_numeral(numeral_str, mode) else {
+        return TierNumeralRead::Uncertain;
+    };
+    let read = TierNumeralRead::Roman(tier_val);
 
     // Guard against misreading `III` as `II` when a 1px-thin or softened (>=165) stroke was
-    // dropped by the strict core threshold or `bw >= 2` candidate filter.
+    // dropped by the strict core threshold or `bw >= 2` candidate filter, and against truncated
+    // preceding glyphs left of `line[0]` (including pixels outside `rx0`, e.g. `XVIII` -> `VIII`
+    // or `Short` `XVIII` -> `III`).
     let line_min_x = line.iter().map(|g| g.min_x).min().unwrap_or(0);
     let line_max_x = line.iter().map(|g| g.max_x).max().unwrap_or(0);
     let line_min_y = line.iter().map(|g| g.min_y).min().unwrap_or(0);
     let line_max_y = line.iter().map(|g| g.max_y).max().unwrap_or(0);
+    if has_left_roman_continuation(
+        &eff_rgba,
+        cw,
+        ch,
+        rx0,
+        ry0,
+        rw,
+        &labels,
+        &line,
+        line_min_y,
+        line_max_y,
+        max_gap,
+        contrast_radius,
+    ) {
+        return TierNumeralRead::Uncertain;
+    }
     let (soft_boxes, soft_labels) = collect_soft_roman_boxes(
         &eff_rgba,
         cw,
@@ -2604,7 +3310,8 @@ pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
     if adjacent_count > 0 {
         // Narrow upscaled-only recovery for `II` when CatmullRom resampling splits the right `I`
         // stroke into `< min_glyph_h` Pass-1 fragments while the soft mask preserves the intact `I`.
-        if upscaled
+        if mode == TierNumeralMode::Short
+            && upscaled
             && read == TierNumeralRead::Roman(1)
             && line.len() == 1
             && adjacent_count == 1
@@ -2674,6 +3381,22 @@ pub fn read_tier_numeral(slot_crop: &FrameSnapshot) -> TierNumeralRead {
                 }
             }
         }
+        return TierNumeralRead::Uncertain;
+    }
+
+    if has_unaccounted_stacked_roman_fragments(
+        &eff_rgba,
+        cw,
+        ch,
+        rx0,
+        ry0,
+        rw,
+        &line,
+        line_min_y,
+        line_max_y,
+        max_gap,
+        contrast_radius,
+    ) {
         return TierNumeralRead::Uncertain;
     }
 
@@ -4121,6 +4844,590 @@ mod tests {
                 StackRead::Uncertain,
                 "scaled 53x53 dimmed continuation on '{text}' (x >= 20 -> 165) must return Uncertain, never Known(1); got {res:?}"
             );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tier_numeral_extended_reads_all_canonical_i_through_xx_and_rejects_malformed() {
+        let make_slot = |w: u32, h: u32| {
+            let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                *px = [18, 16, 22, 255];
+            }
+            FrameSnapshot {
+                width: w,
+                height: h,
+                rgba,
+            }
+        };
+
+        let white = [252, 252, 250, 255];
+        let bar12 = ["##"; 12];
+        let glyph_rows = |ch: char| -> &[&str] {
+            match ch {
+                'I' => &bar12,
+                'V' => &ROMAN_V_TEMPLATES[0],
+                'X' => &ROMAN_X_TEMPLATES[0],
+                _ => unreachable!("unexpected roman glyph {ch}"),
+            }
+        };
+        let glyph_w = |ch: char| -> usize {
+            match ch {
+                'I' => 2,
+                'V' | 'X' => GLYPH_W,
+                _ => unreachable!("unexpected roman glyph {ch}"),
+            }
+        };
+
+        // Paints a right-aligned Roman string ending at `right_edge` (exclusive) on a 70x70 crop.
+        let render_roman_70 = |text: &str, right_edge: usize, color: [u8; 4]| -> FrameSnapshot {
+            let mut frame = make_slot(70, 70);
+            let gap = 2usize;
+            let total_w: usize = text.chars().map(glyph_w).sum::<usize>()
+                + gap * text.chars().count().saturating_sub(1);
+            let mut cursor_x = right_edge.saturating_sub(total_w);
+            for ch in text.chars() {
+                paint_outlined_bitmap(&mut frame.rgba, cursor_x, 48, glyph_rows(ch), color);
+                cursor_x += glyph_w(ch) + gap;
+            }
+            frame
+        };
+
+        // 1. All 20 canonical Roman numerals I..=XX read cleanly in Extended mode.
+        let canonical: [(&str, u8); 20] = [
+            ("I", 1),
+            ("II", 2),
+            ("III", 3),
+            ("IV", 4),
+            ("V", 5),
+            ("VI", 6),
+            ("VII", 7),
+            ("VIII", 8),
+            ("IX", 9),
+            ("X", 10),
+            ("XI", 11),
+            ("XII", 12),
+            ("XIII", 13),
+            ("XIV", 14),
+            ("XV", 15),
+            ("XVI", 16),
+            ("XVII", 17),
+            ("XVIII", 18),
+            ("XIX", 19),
+            ("XX", 20),
+        ];
+        for (text, expected) in canonical {
+            let slot = render_roman_70(text, 66, white);
+            assert_eq!(
+                read_tier_numeral_with_mode(&slot, TierNumeralMode::Extended),
+                TierNumeralRead::Roman(expected),
+                "Extended mode failed for canonical '{text}' ({expected})"
+            );
+            // Short mode must remain strictly I..=V and never accept X or > 5.
+            let short = read_tier_numeral(&slot);
+            assert_eq!(
+                short,
+                read_tier_numeral_with_mode(&slot, TierNumeralMode::Short),
+                "read_tier_numeral must match Short mode for '{text}'"
+            );
+            if expected <= 5 {
+                assert_eq!(
+                    short,
+                    TierNumeralRead::Roman(expected),
+                    "Short mode regressed on '{text}'"
+                );
+            } else {
+                assert_eq!(
+                    short,
+                    TierNumeralRead::Uncertain,
+                    "Short mode must reject '{text}' as Uncertain, got {short:?}"
+                );
+            }
+        }
+
+        // 2. Upscaled 54x55 crops (crisp 1080p-scale glyphs rendered directly on 54x55)
+        //    for representative Extended numerals including 5-glyph `XVIII` and `XX`.
+        for (text, expected) in [
+            ("I", 1u8),
+            ("IV", 4),
+            ("IX", 9),
+            ("X", 10),
+            ("XI", 11),
+            ("XIV", 14),
+            ("XV", 15),
+            ("XVIII", 18),
+            ("XIX", 19),
+            ("XX", 20),
+        ] {
+            let mut slot_54 = make_slot(54, 55);
+            let gap = 2usize;
+            let total_w: usize = text.chars().map(glyph_w).sum::<usize>()
+                + gap * text.chars().count().saturating_sub(1);
+            let mut cursor_x = 51usize.saturating_sub(total_w);
+            for ch in text.chars() {
+                paint_outlined_bitmap_sized(
+                    &mut slot_54.rgba,
+                    54,
+                    55,
+                    cursor_x,
+                    36,
+                    glyph_rows(ch),
+                    white,
+                );
+                cursor_x += glyph_w(ch) + gap;
+            }
+            assert_eq!(
+                read_tier_numeral_with_mode(&slot_54, TierNumeralMode::Extended),
+                TierNumeralRead::Roman(expected),
+                "upscaled 54x55 Extended mode failed for '{text}'"
+            );
+        }
+
+        // Regression: bottom-eroded `X` in `XI` must NEVER misclassify as `V` (`Roman(6)`).
+        let eroded_x = [
+            "##....##", "##....##", ".##..##.", ".##..##.", "..####..", "...##...", "...##...",
+            "..####..", ".##..##.",
+        ];
+        let mut eroded_xi = make_slot(70, 70);
+        paint_outlined_bitmap(&mut eroded_xi.rgba, 53, 48, &eroded_x, white);
+        paint_outlined_bitmap(&mut eroded_xi.rgba, 63, 48, &bar12, white);
+        assert_eq!(
+            read_tier_numeral_with_mode(&eroded_xi, TierNumeralMode::Extended),
+            TierNumeralRead::Uncertain,
+            "bottom-eroded X in XI must fail closed to Uncertain, never Roman(6)"
+        );
+
+        // 3. Clean corner and red Waystone numeral still return None in Extended mode.
+        assert_eq!(
+            read_tier_numeral_with_mode(&make_slot(70, 70), TierNumeralMode::Extended),
+            TierNumeralRead::None
+        );
+        let red_xv = render_roman_70("XV", 66, [235, 70, 65, 255]);
+        assert_eq!(
+            read_tier_numeral_with_mode(&red_xv, TierNumeralMode::Extended),
+            TierNumeralRead::None
+        );
+
+        // 4. Malformed Roman sequences and >5-glyph strings must return Uncertain.
+        for bad in [
+            "IIX", "VX", "IIII", "XXI", "VIV", "IVX", "IIV", "VV", "XXV", "XVIIII",
+        ] {
+            let slot = render_roman_70(bad, 66, white);
+            assert_eq!(
+                read_tier_numeral_with_mode(&slot, TierNumeralMode::Extended),
+                TierNumeralRead::Uncertain,
+                "malformed '{bad}' must return Uncertain"
+            );
+        }
+
+        // 5. Left-clipped XVIII across `rx0 = (70 * 18) / 100 = 12` must return Uncertain
+        //    (NEVER Roman(8)), whereas unclipped XVIII starting at `x = 12` or `x = 13` reads
+        //    cleanly as Roman(18).
+        let mut seam_clipped = make_slot(70, 70);
+        let mut flush_rx0 = make_slot(70, 70);
+        let mut inside_rx0 = make_slot(70, 70);
+        for (ch, x0) in [('X', 12usize), ('V', 26), ('I', 40), ('I', 47), ('I', 54)] {
+            paint_outlined_bitmap(&mut seam_clipped.rgba, x0 - 1, 48, glyph_rows(ch), white);
+            paint_outlined_bitmap(&mut flush_rx0.rgba, x0, 48, glyph_rows(ch), white);
+            paint_outlined_bitmap(&mut inside_rx0.rgba, x0 + 1, 48, glyph_rows(ch), white);
+        }
+        assert_eq!(
+            read_tier_numeral_with_mode(&seam_clipped, TierNumeralMode::Extended),
+            TierNumeralRead::Uncertain,
+            "1px left-clipped XVIII crossing rx0=12 must return Uncertain, never Roman(8)"
+        );
+        assert_eq!(
+            read_tier_numeral_with_mode(&flush_rx0, TierNumeralMode::Extended),
+            TierNumeralRead::Roman(18),
+            "unclipped XVIII flush with rx0=12 (dark outline at x=11) must read Roman(18)"
+        );
+        assert_eq!(
+            read_tier_numeral_with_mode(&inside_rx0, TierNumeralMode::Extended),
+            TierNumeralRead::Roman(18),
+            "XVIII starting 1px inside rx0=12 must read Roman(18)"
+        );
+        // Half-clipped X straddling rx0=12 (`X` at 8..=15, `I3` at 52..=53 >= abs_min_right_x=52)
+        // AND fully-outside X on 56x56 (`X` at 2..=9 < rx0=10, `VIII` fully inside ROI ending at
+        // 47 >= abs_min_right_x=42): both must return Uncertain, NEVER Roman(8).
+        let mut half_clipped_xviii = make_slot(70, 70);
+        for (ch, x0) in [('X', 8usize), ('V', 22), ('I', 36), ('I', 44), ('I', 52)] {
+            paint_outlined_bitmap(&mut half_clipped_xviii.rgba, x0, 48, glyph_rows(ch), white);
+        }
+        assert_eq!(
+            read_tier_numeral_with_mode(&half_clipped_xviii, TierNumeralMode::Extended),
+            TierNumeralRead::Uncertain,
+            "partially clipped X before VIII must return Uncertain, never Roman(8)"
+        );
+        let mut outside_x_xviii = make_slot(56, 56);
+        for (ch, x0) in [('X', 2usize), ('V', 16), ('I', 30), ('I', 38), ('I', 46)] {
+            paint_outlined_bitmap_sized(
+                &mut outside_x_xviii.rgba,
+                56,
+                56,
+                x0,
+                40,
+                glyph_rows(ch),
+                white,
+            );
+        }
+        assert_eq!(
+            read_tier_numeral_with_mode(&outside_x_xviii, TierNumeralMode::Extended),
+            TierNumeralRead::Uncertain,
+            "X fully left of rx0=10 before VIII must trigger left continuation guard, never Roman(8)"
+        );
+
+        // 6. Non-X wide glyphs (e.g. 'H' with full-width crossbar) must NOT classify as X.
+        let h_glyph: [&str; GLYPH_H] = [
+            "##....##", "##....##", "##....##", "##....##", "##....##", "########", "########",
+            "##....##", "##....##", "##....##", "##....##", "##....##",
+        ];
+        let mut h_slot = make_slot(70, 70);
+        paint_outlined_bitmap(&mut h_slot.rgba, 56, 48, &h_glyph, white);
+        assert_eq!(
+            read_tier_numeral_with_mode(&h_slot, TierNumeralMode::Extended),
+            TierNumeralRead::Uncertain,
+            "'H' glyph must never classify as Roman X"
+        );
+
+        // 7. Upscaled narrow soft `I -> II` recovery is strictly Short-only, disabled in Extended.
+        let mut split_ii = make_slot(53, 53);
+        let core = [248, 248, 246, 255];
+        let soft = [180, 180, 178, 255];
+        let bar10 = ["##"; 10];
+        paint_outlined_bitmap_sized(&mut split_ii.rgba, 53, 53, 40, 36, &bar10, white);
+        paint_outlined_bitmap_sized(&mut split_ii.rgba, 53, 53, 45, 36, &bar10, soft);
+        for y in [36usize, 37, 44, 45] {
+            for x in 45..=46usize {
+                let off = (y * 53 + x) * 4;
+                split_ii.rgba[off..off + 4].copy_from_slice(&core);
+            }
+        }
+        assert_eq!(
+            read_tier_numeral_with_mode(&split_ii, TierNumeralMode::Short),
+            TierNumeralRead::Roman(2)
+        );
+        assert_eq!(
+            read_tier_numeral_with_mode(&split_ii, TierNumeralMode::Extended),
+            TierNumeralRead::Uncertain,
+            "Extended mode must NOT run Short's upscaled soft I->II recovery"
+        );
+
+        // 8. Bright artwork solely in the widened left band (x in 18%..52%, < abs_min_right_x)
+        //    must NOT produce a false Roman read or Uncertain on a clean bottom-right corner.
+        let mut left_art = make_slot(70, 70);
+        paint_outlined_bitmap(&mut left_art.rgba, 15, 48, &ROMAN_X_TEMPLATES[0], white);
+        assert_eq!(
+            read_tier_numeral_with_mode(&left_art, TierNumeralMode::Extended),
+            TierNumeralRead::None,
+            "bright artwork left of abs_min_right_x must stay None"
+        );
+    }
+
+    #[test]
+    fn tier_numeral_xviii_boundary_cells_never_truncate_to_viii_or_iii() {
+        let white = [252, 252, 250, 255];
+        let bar12 = ["##"; 12];
+        let glyph_rows = |ch: char| -> &[&str] {
+            match ch {
+                'I' => &bar12,
+                'V' => &ROMAN_V_TEMPLATES[0],
+                'X' => &ROMAN_X_TEMPLATES[0],
+                _ => unreachable!("unexpected roman glyph {ch}"),
+            }
+        };
+        let glyph_w = |ch: char| -> usize {
+            match ch {
+                'I' => 2,
+                'V' | 'X' => GLYPH_W,
+                _ => unreachable!("unexpected roman glyph {ch}"),
+            }
+        };
+
+        let render_xviii = |dim: usize, empty_gap: usize| -> (FrameSnapshot, usize) {
+            let mut rgba = vec![0u8; dim * dim * 4];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                *px = [18, 16, 22, 255];
+            }
+            let total_w: usize = "XVIII".chars().map(glyph_w).sum::<usize>() + 4 * empty_gap;
+            let right_edge = dim - 4;
+            let start_x = right_edge.saturating_sub(total_w);
+            let y0 = dim - 16;
+            let mut cursor_x = start_x;
+            for ch in "XVIII".chars() {
+                paint_outlined_bitmap_sized(
+                    &mut rgba,
+                    dim,
+                    dim,
+                    cursor_x,
+                    y0,
+                    glyph_rows(ch),
+                    white,
+                );
+                cursor_x += glyph_w(ch) + empty_gap;
+            }
+            (
+                FrameSnapshot {
+                    width: dim as u32,
+                    height: dim as u32,
+                    rgba,
+                },
+                start_x,
+            )
+        };
+
+        // Exact boundary matrix at 56x56 (gap=5,6), 60x60 (gap=6), and 70x70 (gap=5), checking
+        // both empty-column spacing (`empty_gap`) and bbox-delta spacing (`empty_gap = delta - 1`).
+        for (dim, empty_gap) in [
+            (56usize, 4usize), // bbox delta 5
+            (56, 5),           // empty gap 5 / bbox delta 6
+            (56, 6), // empty gap 6 (X starts at x=6 < rx0=10 -> must be Uncertain, never 8)
+            (60, 5), // bbox delta 6
+            (60, 6), // empty gap 6 (X starts at x=10 == rx0=10 -> fits cleanly -> Roman(18))
+            (70, 4), // bbox delta 5
+            (70, 5), // empty gap 5
+        ] {
+            let (slot, start_x) = render_xviii(dim, empty_gap);
+            let ext_rx0 = (dim * 18) / 100;
+            let ext = read_tier_numeral_with_mode(&slot, TierNumeralMode::Extended);
+            let short = read_tier_numeral_with_mode(&slot, TierNumeralMode::Short);
+
+            if start_x >= ext_rx0 {
+                assert_eq!(
+                    ext,
+                    TierNumeralRead::Roman(18),
+                    "Extended must read Roman(18) when full XVIII fits (dim={dim}, gap={empty_gap}, start_x={start_x}, rx0={ext_rx0}); got {ext:?}"
+                );
+            } else {
+                assert_eq!(
+                    ext,
+                    TierNumeralRead::Uncertain,
+                    "Extended must return Uncertain (NEVER Roman(8)) when XVIII is truncated left of rx0 (dim={dim}, gap={empty_gap}, start_x={start_x}, rx0={ext_rx0}); got {ext:?}"
+                );
+            }
+            assert_eq!(
+                short,
+                TierNumeralRead::Uncertain,
+                "Short mode must NEVER return Roman(3) on XVIII (dim={dim}, gap={empty_gap}); got {short:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn tier_numeral_extended_bottom_eroded_x_never_reads_as_v_or_vi() {
+        let white = [252, 252, 250, 255];
+        let faint = [135, 135, 135, 255];
+        let make_slot = |dim: usize| {
+            let mut rgba = vec![0u8; dim * dim * 4];
+            for px in rgba.as_chunks_mut::<4>().0 {
+                *px = [18, 16, 22, 255];
+            }
+            FrameSnapshot {
+                width: dim as u32,
+                height: dim as u32,
+                rgba,
+            }
+        };
+
+        // 1. Exhaustive bottom-erosion sweep: erase bottom 1..=5 rows from ALL ROMAN_X_TEMPLATES
+        //    (standalone `X` AND `XI` with both 10px and 12px `I`, across 54/56/60/70px cells).
+        for (tmpl_idx, tmpl) in ROMAN_X_TEMPLATES.iter().enumerate() {
+            for erase_rows in 1..=5usize {
+                let kept_h = GLYPH_H - erase_rows;
+                let eroded = &tmpl[..kept_h];
+
+                for dim in [54usize, 56, 60, 70] {
+                    let y0 = dim - 18;
+
+                    // Standalone eroded X -> NEVER Roman(5).
+                    let mut solo = make_slot(dim);
+                    paint_outlined_bitmap_sized(
+                        &mut solo.rgba,
+                        dim,
+                        dim,
+                        dim - 14,
+                        y0,
+                        eroded,
+                        white,
+                    );
+                    let solo_res = read_tier_numeral_with_mode(&solo, TierNumeralMode::Extended);
+                    assert_ne!(
+                        solo_res,
+                        TierNumeralRead::Roman(5),
+                        "eroded X tmpl[{tmpl_idx}] (-{erase_rows} rows, bh={kept_h}, dim={dim}) must NEVER read as Roman(5); got {solo_res:?}"
+                    );
+
+                    // Eroded X + I (`XI` with 10px and 12px I, both top-aligned and bottom-aligned)
+                    // -> NEVER Roman(6) and NEVER Roman(1).
+                    for i_h in [10usize, 12] {
+                        let i_rows = vec!["##"; i_h];
+                        for bottom_aligned in [false, true] {
+                            let x_y = if bottom_aligned {
+                                (y0 + i_h).saturating_sub(kept_h)
+                            } else {
+                                y0
+                            };
+                            let mut xi = make_slot(dim);
+                            paint_outlined_bitmap_sized(
+                                &mut xi.rgba,
+                                dim,
+                                dim,
+                                dim - 17,
+                                x_y,
+                                eroded,
+                                white,
+                            );
+                            paint_outlined_bitmap_sized(
+                                &mut xi.rgba,
+                                dim,
+                                dim,
+                                dim - 7,
+                                y0,
+                                &i_rows,
+                                white,
+                            );
+                            let xi_res =
+                                read_tier_numeral_with_mode(&xi, TierNumeralMode::Extended);
+                            assert_ne!(
+                                xi_res,
+                                TierNumeralRead::Roman(6),
+                                "eroded XI tmpl[{tmpl_idx}] (-{erase_rows} rows, i_h={i_h}, bottom_aligned={bottom_aligned}, dim={dim}) must NEVER read as Roman(6); got {xi_res:?}"
+                            );
+                            assert_ne!(
+                                xi_res,
+                                TierNumeralRead::Roman(1),
+                                "eroded XI tmpl[{tmpl_idx}] (-{erase_rows} rows, i_h={i_h}, bottom_aligned={bottom_aligned}, dim={dim}) must NEVER read as Roman(1); got {xi_res:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Dimmed-lower-leg X (top rows bright like a V, lower 3-4 rows dimmed to faint 135
+        //    widening outward 1..4px below max_y) -> must be rejected by lower-remnant guard.
+        let mut faint_legs_v = make_slot(70);
+        paint_outlined_bitmap(&mut faint_legs_v.rgba, 56, 46, &ROMAN_V_TEMPLATES[0], white);
+        paint_outlined_bitmap(
+            &mut faint_legs_v.rgba,
+            56,
+            58,
+            &[".##..##.", "##....##"],
+            faint,
+        );
+        assert_eq!(
+            read_tier_numeral_with_mode(&faint_legs_v, TierNumeralMode::Extended),
+            TierNumeralRead::Uncertain,
+            "V candidate with faint outward-widening X leg remnants 1..4px below max_y must return Uncertain"
+        );
+
+        // Sanity: clean 12px V and VI still read cleanly in Extended mode.
+        let mut clean_v = make_slot(70);
+        paint_outlined_bitmap(&mut clean_v.rgba, 56, 48, &ROMAN_V_TEMPLATES[0], white);
+        assert_eq!(
+            read_tier_numeral_with_mode(&clean_v, TierNumeralMode::Extended),
+            TierNumeralRead::Roman(5)
+        );
+        let mut clean_vi = make_slot(70);
+        let bar12 = ["##"; 12];
+        paint_outlined_bitmap(&mut clean_vi.rgba, 53, 48, &ROMAN_V_TEMPLATES[0], white);
+        paint_outlined_bitmap(&mut clean_vi.rgba, 63, 48, &bar12, white);
+        assert_eq!(
+            read_tier_numeral_with_mode(&clean_vi, TierNumeralMode::Extended),
+            TierNumeralRead::Roman(6)
+        );
+    }
+
+    #[test]
+    fn tier_numeral_split_i_returns_uncertain_never_drops_numeral() {
+        let white = [252, 252, 250, 255];
+        let dark = [6, 6, 8, 255];
+        let glyph_w = |ch: char| -> usize {
+            match ch {
+                'I' => 2,
+                'V' | 'X' => GLYPH_W,
+                _ => unreachable!("unexpected roman glyph {ch}"),
+            }
+        };
+
+        // Cover trailing and interior split `I` on XI, XII, XIII, VI with both 1-row and 2-row
+        // middle gaps across 56x56, 60x60, and 70x70 crops (including 11px `I` with 1-row gap ->
+        // two 5px fragments that previously bypassed the `bh >= 6` adjacency filter).
+        let cases: [(&str, usize); 6] = [
+            ("XI", 1),
+            ("XII", 2),
+            ("XII", 1),
+            ("XIII", 3),
+            ("XIII", 2),
+            ("VI", 1),
+        ];
+
+        for dim in [56usize, 60, 70] {
+            for i_height in [11usize, 12] {
+                let i_rows = vec!["##"; i_height];
+                for gap_rows in [1usize, 2] {
+                    let mid_y = i_height / 2;
+                    for &(text, split_idx) in &cases {
+                        let mut rgba = vec![0u8; dim * dim * 4];
+                        for px in rgba.as_chunks_mut::<4>().0 {
+                            *px = [18, 16, 22, 255];
+                        }
+                        let gap = 2usize;
+                        let total_w: usize = text.chars().map(glyph_w).sum::<usize>()
+                            + gap * text.chars().count().saturating_sub(1);
+                        let mut cursor_x = (dim - 4).saturating_sub(total_w);
+                        let y0 = dim - 16;
+                        let mut split_x = 0usize;
+
+                        for (idx, ch) in text.chars().enumerate() {
+                            if idx == split_idx {
+                                split_x = cursor_x;
+                            }
+                            let rows: &[&str] = match ch {
+                                'I' => &i_rows,
+                                'V' => &ROMAN_V_TEMPLATES[0],
+                                'X' => &ROMAN_X_TEMPLATES[0],
+                                _ => unreachable!("unexpected roman glyph {ch}"),
+                            };
+                            paint_outlined_bitmap_sized(
+                                &mut rgba, dim, dim, cursor_x, y0, rows, white,
+                            );
+                            cursor_x += glyph_w(ch) + gap;
+                        }
+
+                        // Erase 1 or 2 middle rows of the target `I` to split it into ~5px halves.
+                        for dy in 0..gap_rows {
+                            let y = y0 + mid_y + dy;
+                            for x in split_x..(split_x + 2) {
+                                let off = (y * dim + x) * 4;
+                                rgba[off..off + 4].copy_from_slice(&dark);
+                            }
+                        }
+
+                        let frame = FrameSnapshot {
+                            width: dim as u32,
+                            height: dim as u32,
+                            rgba,
+                        };
+                        let res = read_tier_numeral_with_mode(&frame, TierNumeralMode::Extended);
+                        assert_eq!(
+                            res,
+                            TierNumeralRead::Uncertain,
+                            "Extended split I (text={text}, split_idx={split_idx}, dim={dim}, i_h={i_height}, gap_rows={gap_rows}) must return Uncertain; got {res:?}"
+                        );
+                        if text == "VI" {
+                            let short_res =
+                                read_tier_numeral_with_mode(&frame, TierNumeralMode::Short);
+                            assert_eq!(
+                                short_res,
+                                TierNumeralRead::Uncertain,
+                                "Short split I on VI (dim={dim}, i_h={i_height}, gap_rows={gap_rows}) must return Uncertain, never Roman(5); got {short_res:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
