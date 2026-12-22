@@ -661,11 +661,12 @@ impl OverlayRuntime {
         };
 
         let scan_cfg = OverlayScanConfig::from_settings(settings);
+        let mut expedition_panel_client: Option<Rect> = None;
 
         if settings.modules.expedition {
-            let anns = self
+            let (anns, panel_client) = self
                 .expedition
-                .analyze_with_config(frame, book_ref, scan_cfg);
+                .analyze_with_config_and_bounds(frame, book_ref, scan_cfg);
             if !anns.is_empty() {
                 return Some(OverlayScanResult {
                     module_id: "expedition",
@@ -674,6 +675,7 @@ impl OverlayRuntime {
                     ritual_grid_client: None,
                 });
             }
+            expedition_panel_client = panel_client;
         }
 
         if settings.modules.ritual {
@@ -722,9 +724,13 @@ impl OverlayRuntime {
         }
 
         if settings.modules.stash_pricer {
-            let (unit_anns, stack_anns) =
-                self.stash
-                    .analyze_with_config(frame, book_ref, &icon_bank, scan_cfg, &[]);
+            let (unit_anns, stack_anns) = self.stash.analyze_with_config(
+                frame,
+                book_ref,
+                &icon_bank,
+                scan_cfg,
+                expedition_panel_client.as_slice(),
+            );
             if !unit_anns.is_empty() {
                 return Some(OverlayScanResult {
                     module_id: "stash",

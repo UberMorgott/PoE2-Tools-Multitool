@@ -1106,7 +1106,10 @@ fn detect_inventory_12x5(
     let x_min = (maps.w / 2).saturating_sub(140).max(4);
     let x_max = maps.w.saturating_sub(nom_w + 4);
     let y_min = 480usize.min(maps.h.saturating_sub(nom_h + 4));
-    let y_max = maps.h.saturating_sub(nom_h + 4);
+    let y_max = maps
+        .h
+        .saturating_sub(nom_h + 4)
+        .min(BOTTOM_HUD_Y_1440.saturating_sub(nom_h));
     if x_min > x_max || y_min > y_max {
         return None;
     }
@@ -1160,7 +1163,8 @@ fn detect_inventory_12x5(
             y_max,
         ) {
             let ref_bounds = make_ref_rect(ox, oy, 12, 5, cw, ch);
-            if overlaps_any(ref_bounds, blocked)
+            if (ref_bounds.y.saturating_add(ref_bounds.height) as usize) > BOTTOM_HUD_Y_1440
+                || overlaps_any(ref_bounds, blocked)
                 || has_continuing_row(maps, ox, oy, 12, 5, cw, ch, true)
                 || has_continuing_row(maps, ox, oy, 12, 5, cw, ch, false)
             {
@@ -4207,6 +4211,39 @@ mod tests {
             s.panel_kind == StashPanelKind::Inventory
                 && s.match_kind == StashMatchKind::Single("divine-orb".to_owned())
         }));
+    }
+
+    #[test]
+    fn rejects_inventory_12x5_in_bottom_hud_skill_bar_zone_and_accepts_valid_position() {
+        let cell = NOMINAL_CELL_PX_1440;
+
+        // Synthetic 12x5 grid at y=1068 (bottom_y ≈ 1418, bottom-right skill bar zone): MUST be rejected.
+        let mut hud_frame = blank_frame(2560, 1440);
+        draw_grid(&mut hud_frame, 1665, 1068, 12, 5, cell);
+        let (view, norm_1440) = normalize_to_1440(&hud_frame);
+        let maps = compute_grid_maps(&norm_1440);
+        assert!(
+            detect_inventory_12x5(&maps, &view, &[]).is_none(),
+            "12x5 grid extending into bottom HUD (y=1068, bottom_y=1418) must be rejected"
+        );
+        let hud_panels = detect_stash_panels(&hud_frame, &[]);
+        assert!(
+            hud_panels
+                .iter()
+                .all(|p| p.kind != StashPanelKind::Inventory),
+            "detect_stash_panels must not emit phantom Inventory in bottom HUD: {hud_panels:?}"
+        );
+
+        // Valid 12x5 inventory grid at y=765 (bottom_y ≈ 1115 <= BOTTOM_HUD_Y_1440): MUST be detected.
+        let mut valid_frame = blank_frame(2560, 1440);
+        draw_grid(&mut valid_frame, 1665, 765, 12, 5, cell);
+        let valid_panels = detect_stash_panels(&valid_frame, &[]);
+        assert!(
+            valid_panels
+                .iter()
+                .any(|p| p.kind == StashPanelKind::Inventory),
+            "valid 12x5 inventory grid at y=765 must be detected: {valid_panels:?}"
+        );
     }
 
     #[test]

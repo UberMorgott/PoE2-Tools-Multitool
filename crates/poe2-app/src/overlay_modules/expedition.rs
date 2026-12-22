@@ -120,7 +120,6 @@ impl ExpeditionModule {
     }
 
     /// Runs single-shot Expedition analysis using a per-scan [`OverlayScanConfig`].
-    #[allow(clippy::too_many_lines)]
     #[must_use]
     pub fn analyze_with_config(
         &self,
@@ -128,20 +127,35 @@ impl ExpeditionModule {
         prices: &dyn PriceBook,
         cfg: OverlayScanConfig,
     ) -> Vec<OverlayAnnotation> {
+        self.analyze_with_config_and_bounds(frame, prices, cfg).0
+    }
+
+    /// Runs single-shot Expedition analysis using a per-scan [`OverlayScanConfig`], also returning
+    /// the detected Runeshape panel bounds in client coordinates even if OCR yields 0 annotations
+    /// so downstream stash fallback can exclude the open Runeshape book.
+    #[allow(clippy::too_many_lines)]
+    #[must_use]
+    pub fn analyze_with_config_and_bounds(
+        &self,
+        frame: &FrameSnapshot,
+        prices: &dyn PriceBook,
+        cfg: OverlayScanConfig,
+    ) -> (Vec<OverlayAnnotation>, Option<Rect>) {
         if !frame.is_valid() || frame.width < 320 || frame.height < 240 {
-            return Vec::new();
+            return (Vec::new(), None);
         }
 
         let (view, norm) = normalize_to_1440(frame);
         let Some(panel) = locate_runeshape_panel(&norm) else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
+        let panel_client = Some(view.to_client_rect(panel.panel_rect));
 
         let Some(engine) = self.get_or_init_ocr(cfg.language) else {
-            return Vec::new();
+            return (Vec::new(), panel_client);
         };
         let Ok(pass1_lines) = engine.recognize_lines(&norm, panel.text_list_rect) else {
-            return Vec::new();
+            return (Vec::new(), panel_client);
         };
 
         let mut resolved = resolve_runeshape_rows(
@@ -178,7 +192,7 @@ impl ExpeditionModule {
             }
         }
 
-        build_annotations_from_rows(
+        let annotations = build_annotations_from_rows(
             &panel,
             resolved,
             &view,
@@ -186,7 +200,8 @@ impl ExpeditionModule {
             norm.height,
             prices,
             cfg,
-        )
+        );
+        (annotations, panel_client)
     }
 }
 
@@ -215,6 +230,7 @@ fn count_priced_rows(rows: &[ResolvedRow], prices: &dyn PriceBook) -> usize {
             ResolvedRow::Parsed { item_name, .. } => prices
                 .lookup_fuzzy(item_name)
                 .is_some_and(|(_, q)| is_valid_quote(&q)),
+            ResolvedRow::UnpricedReward { .. } => false,
         })
         .count()
 }
@@ -230,6 +246,10 @@ enum ResolvedRow {
         item_name: String,
         rect: Rect,
         quote: PriceQuote,
+    },
+    UnpricedReward {
+        item_name: String,
+        rect: Rect,
     },
 }
 
@@ -354,12 +374,99 @@ enum ParsedCandidateRank {
     PricedExact = 3,
 }
 
+const UNIQUE_CATEGORY_REWARDS: &[&str] = &[
+    "unique helmet",
+    "unique gloves",
+    "unique boots",
+    "unique body armour",
+    "unique weapon",
+    "unique ring",
+    "unique amulet",
+    "unique belt",
+    "unique shield",
+    "unique quiver",
+    "unique focus",
+    "unique flask",
+    "unique charm",
+    "unique jewel",
+    "уникальный шлем",
+    "уникальные перчатки",
+    "уникальные сапоги",
+    "уникальный нательный доспех",
+    "уникальный доспех",
+    "уникальное оружие",
+    "уникальное кольцо",
+    "уникальный амулет",
+    "уникальный пояс",
+    "уникальный щит",
+    "уникальный колчан",
+    "уникальный фокус",
+    "уникальный флакон",
+    "уникальный оберег",
+    "уникальный самоцвет",
+];
+
+const NON_MARKET_EXACT_REWARDS: &[&str] = &[
+    "verisium pile",
+    "залежи веризия",
+    "куча веризия",
+    "currency",
+    "random currency",
+    "валюта",
+    "случайная валюта",
+];
+
+const RANDOM_REWARD_WORDS: &[&str] = &[
+    "currency", "unique", "rune", "essence", "omen", "jewel", "flask", "charm", "weapon", "armour",
+    "helmet", "gloves", "boots", "ring", "amulet", "belt", "shield", "quiver", "focus", "gem",
+    "waystone", "tablet", "fragment",
+];
+
 fn is_known_reward_pattern(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
+    let lower = name.trim().to_lowercase();
     lower.starts_with("random ")
         || lower.contains("currency")
         || lower.starts_with("случайн")
         || lower.contains("валют")
+}
+
+fn is_known_non_market_runeshape_reward(line: &str) -> bool {
+    let lower = line.trim().to_lowercase();
+    if lower.is_empty() || lower.starts_with("skill level") || lower.starts_with("level ") {
+        return false;
+    }
+    if let Some(rest) = lower
+        .strip_prefix("skill:")
+        .or_else(|| lower.strip_prefix("умение:"))
+        .or_else(|| lower.strip_prefix("support:"))
+        .or_else(|| lower.strip_prefix("поддержка:"))
+    {
+        return rest.trim().chars().any(char::is_alphabetic);
+    }
+    if NON_MARKET_EXACT_REWARDS.contains(&lower.as_str())
+        || UNIQUE_CATEGORY_REWARDS.contains(&lower.as_str())
+    {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix("random ") {
+        let rest = rest.trim();
+        return RANDOM_REWARD_WORDS
+            .iter()
+            .any(|&w| rest == w || rest.strip_prefix(w).is_some_and(|s| s.starts_with(' ')));
+    }
+    false
+}
+
+fn find_non_market_reward(lines: &[OcrLine]) -> Option<(String, Rect)> {
+    for line in lines {
+        let Some(candidate) = clean_exact_name_candidate(&line.text) else {
+            continue;
+        };
+        if is_known_non_market_runeshape_reward(&candidate) {
+            return Some((candidate, line.rect));
+        }
+    }
+    None
 }
 
 fn rank_parsed_candidate(item_name: &str, prices: &dyn PriceBook) -> ParsedCandidateRank {
@@ -448,15 +555,33 @@ fn select_row_after_pass2(
         });
     }
 
-    // 3. Fall back to the highest-ranked remaining parsed candidate (e.g. `Random Currency`
-    //    strictly above unpriced noise, or unpriced real items when price book is partial).
-    let fallback = match (best_p2, best_p1) {
+    // 3. Known non-market Runeshape reward patterns (either parsed with qty like `"1x Random Currency"`
+    //    or unparsed like `"Skill: ..."`, `"Support: ..."`, `"Verisium Pile"`, `"Unique Helmet"`),
+    //    checked on Pass-2 first then Pass-1 (crucial for rows beyond `MAX_PASS2_STRIPS`),
+    //    strictly above unpriced parsed OCR noise (e.g. `"1x II"`).
+    let best_remaining_parsed = match (best_p2, best_p1) {
         (Some(p2), Some(p1)) if p2.0 >= p1.0 => Some(p2),
         (Some(_) | None, Some(p1)) => Some(p1),
         (Some(p2), None) => Some(p2),
         (None, None) => None,
     };
-    fallback.map(|(_, qty, item_name, rect)| ResolvedRow::Parsed {
+    if let Some((rank, qty, item_name, rect)) = &best_remaining_parsed
+        && *rank >= ParsedCandidateRank::KnownRewardPattern
+    {
+        return Some(ResolvedRow::Parsed {
+            qty: *qty,
+            item_name: item_name.clone(),
+            rect: *rect,
+        });
+    }
+    if let Some((item_name, rect)) =
+        find_non_market_reward(pass2_lines).or_else(|| find_non_market_reward(unparsed_p1))
+    {
+        return Some(ResolvedRow::UnpricedReward { item_name, rect });
+    }
+
+    // 4. Fall back to any remaining unpriced parsed `Nx <item>` candidate (e.g. partial price book).
+    best_remaining_parsed.map(|(_, qty, item_name, rect)| ResolvedRow::Parsed {
         qty,
         item_name,
         rect,
@@ -527,9 +652,9 @@ where
         let orphan_cy = rect.y.saturating_add(rect.height / 2);
         let duplicate = resolved.iter().any(|r| {
             let r_rect = match r {
-                ResolvedRow::Parsed { rect, .. } | ResolvedRow::ExactUnknownQty { rect, .. } => {
-                    *rect
-                }
+                ResolvedRow::Parsed { rect, .. }
+                | ResolvedRow::ExactUnknownQty { rect, .. }
+                | ResolvedRow::UnpricedReward { rect, .. } => *rect,
             };
             let r_cy = r_rect.y.saturating_add(r_rect.height / 2);
             orphan_cy.abs_diff(r_cy) <= 16
@@ -691,6 +816,22 @@ fn build_annotations_from_rows(
                     tooltip_lines,
                     is_slot: false,
                 });
+            }
+            ResolvedRow::UnpricedReward { item_name, rect } => {
+                if cfg.show_unknown_badges {
+                    let badge_1440 = badge_rect_for_row(panel, rect, norm_w, norm_h);
+                    lowest_badge_bottom =
+                        lowest_badge_bottom.max(badge_1440.y.saturating_add(badge_1440.height));
+                    let client_rect = view.to_client_rect(badge_1440);
+                    annotations.push(OverlayAnnotation {
+                        rect: client_rect,
+                        badge_text: "?".to_owned(),
+                        highlight_rank: None,
+                        confidence: PriceConfidence::Unknown,
+                        tooltip_lines: vec![format!("{item_name} (нет рыночной цены)")],
+                        is_slot: false,
+                    });
+                }
             }
         }
     }
@@ -1798,6 +1939,514 @@ mod tests {
         assert!(anns.iter().all(|a| a.confidence == PriceConfidence::Solid));
         assert_eq!(anns[3].highlight_rank, Some(1));
         assert!(anns[3].tooltip_lines[0].contains("masterwork-rune"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn non_market_runeshape_rows_emit_unknown_badges_and_respect_toggle() {
+        let row_labels = [
+            "Verisium Pile",
+            "Support: Scouring Flame",
+            "Support: Runeforged Blades",
+            "Skill: Verisium Manifestations",
+            "Skill: Powered by Verisium",
+            "Skill: Remnants of Kalguur",
+            "Skill: Grim Pillars",
+            "Skill: Bitter Dead",
+        ];
+        let row_rects: Vec<Rect> = (0..row_labels.len() as u32)
+            .map(|i| Rect {
+                x: 60,
+                y: 180 + i * 64,
+                width: 680,
+                height: 54,
+            })
+            .collect();
+        let panel = RuneshapePanel {
+            panel_rect: Rect {
+                x: 40,
+                y: 100,
+                width: 720,
+                height: 660,
+            },
+            text_list_rect: Rect {
+                x: 260,
+                y: 170,
+                width: 480,
+                height: 540,
+            },
+            row_rects: row_rects.clone(),
+        };
+        let book = LivePriceBook::new(
+            "TestLeague",
+            now_unix_secs(),
+            150.0,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Vec::new(),
+        );
+        let pass1_lines: Vec<OcrLine> = row_labels
+            .iter()
+            .enumerate()
+            .map(|(i, text)| OcrLine {
+                text: (*text).to_owned(),
+                rect: Rect {
+                    x: 270,
+                    y: row_rects[i].y + 12,
+                    width: 320,
+                    height: 24,
+                },
+            })
+            .collect();
+
+        let resolved =
+            resolve_runeshape_rows(&panel, pass1_lines, &book, 2560, 1440, |_, _| Vec::new());
+        assert_eq!(resolved.len(), 8, "all 8 non-market rows must resolve");
+        assert_eq!(super::count_priced_rows(&resolved, &book), 0);
+        assert!(
+            resolved
+                .iter()
+                .all(|r| matches!(r, ResolvedRow::UnpricedReward { .. }))
+        );
+
+        let view = NormalizedView::from_dimensions(2560, 1440);
+        let with_unknown = build_annotations_from_rows(
+            &panel,
+            resolved.clone(),
+            &view,
+            2560,
+            1440,
+            &book,
+            OverlayScanConfig {
+                language: GameLanguage::En,
+                display_currency: DisplayCurrency::Exalted,
+                show_unknown_badges: true,
+                show_legend: true,
+                min_display_ex: 0.0,
+            },
+        );
+        let question_anns: Vec<_> = with_unknown
+            .iter()
+            .filter(|a| a.badge_text == "?")
+            .collect();
+        assert_eq!(question_anns.len(), 8, "anns={with_unknown:?}");
+        assert!(question_anns.iter().all(|a| {
+            a.confidence == PriceConfidence::Unknown
+                && a.highlight_rank.is_none()
+                && a.tooltip_lines
+                    .iter()
+                    .any(|l| l.contains("(нет рыночной цены)"))
+        }));
+        assert!(
+            with_unknown.iter().any(|a| a.badge_text == LEGEND_TEXT_RU),
+            "legend pill must appear when show_legend=true: {with_unknown:?}"
+        );
+
+        let without_unknown = build_annotations_from_rows(
+            &panel,
+            resolved,
+            &view,
+            2560,
+            1440,
+            &book,
+            OverlayScanConfig {
+                language: GameLanguage::En,
+                display_currency: DisplayCurrency::Exalted,
+                show_unknown_badges: false,
+                show_legend: true,
+                min_display_ex: 0.0,
+            },
+        );
+        assert!(
+            without_unknown.is_empty(),
+            "show_unknown_badges=false must emit 0 annotations (including no legend): {without_unknown:?}"
+        );
+    }
+
+    #[test]
+    fn reward_pattern_and_non_market_matchers_handle_cyrillic_and_reject_noise() {
+        assert!(super::is_known_reward_pattern("Случайная Валюта"));
+        assert!(super::is_known_reward_pattern("Random Currency"));
+
+        assert!(super::is_known_non_market_runeshape_reward(
+            "Случайная Валюта"
+        ));
+        assert!(super::is_known_non_market_runeshape_reward(
+            "Skill: Verisium Manifestations"
+        ));
+        assert!(super::is_known_non_market_runeshape_reward(
+            "Умение: Проявления веризия"
+        ));
+        assert!(super::is_known_non_market_runeshape_reward(
+            "Support: Scouring Flame"
+        ));
+        assert!(super::is_known_non_market_runeshape_reward(
+            "Поддержка: Опаляющее пламя"
+        ));
+        assert!(super::is_known_non_market_runeshape_reward("Verisium Pile"));
+        assert!(super::is_known_non_market_runeshape_reward(
+            "Залежи веризия"
+        ));
+        assert!(super::is_known_non_market_runeshape_reward("Куча веризия"));
+        assert!(super::is_known_non_market_runeshape_reward("Unique Helmet"));
+        assert!(super::is_known_non_market_runeshape_reward(
+            "Уникальный шлем"
+        ));
+
+        // Must reject arbitrary OCR noise/typos, false substring matches, and skill level headers.
+        assert!(!super::is_known_non_market_runeshape_reward(
+            "Perfect Orb of Augmentaton"
+        ));
+        assert!(!super::is_known_non_market_runeshape_reward(
+            "Skill Level 20: Lightning Arrow"
+        ));
+        assert!(!super::is_known_non_market_runeshape_reward("Level 19"));
+        assert!(!super::is_known_non_market_runeshape_reward("Skill: "));
+        assert!(!super::is_known_non_market_runeshape_reward("Уникальный"));
+        assert!(!super::is_known_non_market_runeshape_reward("Concurrency"));
+        assert!(!super::is_known_non_market_runeshape_reward(
+            "Уникальный 123"
+        ));
+        assert!(!super::is_known_non_market_runeshape_reward(
+            "Уникальный мусор"
+        ));
+    }
+
+    #[test]
+    fn pass2_priced_row_overrides_pass1_non_market_currency_label() {
+        let row_rect = Rect {
+            x: 60,
+            y: 200,
+            width: 680,
+            height: 54,
+        };
+        let panel = RuneshapePanel {
+            panel_rect: Rect {
+                x: 40,
+                y: 120,
+                width: 720,
+                height: 220,
+            },
+            text_list_rect: Rect {
+                x: 260,
+                y: 180,
+                width: 480,
+                height: 120,
+            },
+            row_rects: vec![row_rect],
+        };
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        quotes.insert(
+            "exalted".to_owned(),
+            mock_quote(1.0, 150.0, PriceConfidence::Solid),
+        );
+        names.insert("exalted".to_owned(), "Exalted Orb".to_owned());
+        let book = LivePriceBook::new(
+            "TestLeague",
+            now_unix_secs(),
+            150.0,
+            quotes,
+            names,
+            Vec::new(),
+        )
+        .with_scout_available(true);
+
+        let pass1_lines = vec![OcrLine {
+            text: "Currency".to_owned(),
+            rect: Rect {
+                x: 270,
+                y: row_rect.y + 12,
+                width: 140,
+                height: 24,
+            },
+        }];
+
+        let mut pass2_called = false;
+        let resolved = resolve_runeshape_rows(&panel, pass1_lines, &book, 2560, 1440, |_, _| {
+            pass2_called = true;
+            vec![OcrLine {
+                text: "2x Exalted Orb".to_owned(),
+                rect: Rect {
+                    x: 270,
+                    y: row_rect.y + 12,
+                    width: 180,
+                    height: 24,
+                },
+            }]
+        });
+
+        assert!(
+            pass2_called,
+            "Pass-2 must still run when Pass-1 only matched a non-market label"
+        );
+        assert_eq!(resolved.len(), 1, "resolved={resolved:?}");
+        assert!(matches!(
+            &resolved[0],
+            ResolvedRow::Parsed { qty: 2, item_name, .. } if item_name == "Exalted Orb"
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn expedition_bounds_exclude_specialty_tab_while_preserving_inventory() {
+        use poe2_core::ItemSlotSize;
+        use poe2_vision::game_view::normalize_to_1440;
+        use poe2_vision::ritual::{IconTemplate, PreparedIcon, PreparedIconBank};
+        use poe2_vision::stash::{StashPanelKind, detect_stash_panels};
+
+        use crate::overlay_modules::stash::StashModule;
+
+        let synth_orb = |gold: bool, side: u32| -> FrameSnapshot {
+            let mut rgba = vec![0u8; (side as usize) * (side as usize) * 4];
+            let c = (side as f32) * 0.5;
+            let r = (side as f32) * 0.42;
+            for y in 0..side {
+                for x in 0..side {
+                    let dx = ((x as f32) - c) / r;
+                    let dy = ((y as f32) - c) / r;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d > 1.0 {
+                        continue;
+                    }
+                    let t = 1.0 - d;
+                    let px = if gold {
+                        let ridge = if dx.abs() < 0.16 { 60.0 } else { 0.0 };
+                        [
+                            (185.0 * t + 50.0 + ridge).min(255.0) as u8,
+                            (140.0 * t + 35.0 + ridge * 0.6).min(255.0) as u8,
+                            (35.0 * t + 10.0).min(255.0) as u8,
+                            255,
+                        ]
+                    } else {
+                        let ring = if (d - 0.52).abs() < 0.16 { 80.0 } else { 0.0 };
+                        [
+                            (60.0 * t + 30.0 + ring).min(255.0) as u8,
+                            (145.0 * t + 45.0 + ring).min(255.0) as u8,
+                            (215.0 * t + 40.0).min(255.0) as u8,
+                            255,
+                        ]
+                    };
+                    let off = ((y as usize) * (side as usize) + (x as usize)) * 4;
+                    rgba[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            FrameSnapshot {
+                width: side,
+                height: side,
+                rgba,
+            }
+        };
+        let blit = |frame: &mut FrameSnapshot, icon: &FrameSnapshot, ox: u32, oy: u32| {
+            let stride = (frame.width as usize) * 4;
+            for y in 0..icon.height {
+                for x in 0..icon.width {
+                    let soff = ((y as usize) * (icon.width as usize) + (x as usize)) * 4;
+                    if icon.rgba[soff + 3] >= 128 {
+                        let doff = ((oy + y) as usize) * stride + ((ox + x) as usize) * 4;
+                        frame.rgba[doff..doff + 4].copy_from_slice(&icon.rgba[soff..soff + 4]);
+                    }
+                }
+            }
+        };
+        let draw_box = |frame: &mut FrameSnapshot, x: u32, y: u32, side: u32| {
+            let stride = (frame.width as usize) * 4;
+            for py in y..(y + side) {
+                for px in x..(x + side) {
+                    let border = px == x || px == x + side - 1 || py == y || py == y + side - 1;
+                    let color = if border {
+                        [72, 64, 54, 255]
+                    } else {
+                        [10, 10, 12, 255]
+                    };
+                    let off = (py as usize) * stride + (px as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        };
+        let draw_inv_grid = |frame: &mut FrameSnapshot, ox: u32, oy: u32, cell: f64| {
+            let gw = (cell * 12.0).round() as u32;
+            let gh = (cell * 5.0).round() as u32;
+            let stride = (frame.width as usize) * 4;
+            for y in oy..(oy + gh) {
+                for x in ox..(ox + gw) {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[10, 10, 12, 255]);
+                }
+            }
+            for c in 0..=12u32 {
+                let lx = ox + (f64::from(c) * cell).round() as u32;
+                for y in oy..=(oy + gh) {
+                    let off = (y as usize) * stride + (lx as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[64, 58, 50, 255]);
+                }
+            }
+            for r in 0..=5u32 {
+                let ly = oy + (f64::from(r) * cell).round() as u32;
+                for x in ox..=(ox + gw) {
+                    let off = (ly as usize) * stride + (x as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[64, 58, 50, 255]);
+                }
+            }
+        };
+
+        let (_, mut frame) = normalize_to_1440(&load_image_snapshot(&fixture_path(
+            "en/expedition_runeshape_sample.jpg",
+        )));
+        let base_panel = poe2_vision::expedition::locate_runeshape_panel(&frame)
+            .expect("base Runeshape panel must detect")
+            .panel_rect;
+
+        // Paint 3 framed 68x68 specialty-like slots inside the lower empty parchment of the
+        // Expedition panel and blit a priced icon into the first left-side slot.
+        let left_icon = synth_orb(true, 68);
+        let inv_icon = synth_orb(false, 68);
+        let box_y = base_panel.y + base_panel.height - 130;
+        for i in 0..3u32 {
+            draw_box(&mut frame, base_panel.x + 80 + i * 110, box_y, 68);
+        }
+        blit(&mut frame, &left_icon, base_panel.x + 80, box_y);
+
+        // Paint a canonical right-side 12x5 player Inventory grid and blit a distinct priced icon.
+        let inv_x = 1660u32;
+        let inv_y = 720u32;
+        draw_inv_grid(&mut frame, inv_x, inv_y, 70.18);
+        blit(&mut frame, &inv_icon, inv_x + 1, inv_y + 1);
+
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        quotes.insert(
+            "test-left-orb".to_owned(),
+            mock_quote(25.0, 150.0, PriceConfidence::Solid),
+        );
+        names.insert("test-left-orb".to_owned(), "Test Left Orb".to_owned());
+        quotes.insert(
+            "test-inv-orb".to_owned(),
+            mock_quote(50.0, 150.0, PriceConfidence::Solid),
+        );
+        names.insert("test-inv-orb".to_owned(), "Test Inv Orb".to_owned());
+        let book = LivePriceBook::new(
+            "TestLeague",
+            now_unix_secs(),
+            150.0,
+            quotes,
+            names,
+            Vec::new(),
+        );
+        let bank = PreparedIconBank::new(
+            vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "test-left-orb".to_owned(),
+                    name: "Test Left Orb".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: left_icon,
+                })
+                .unwrap()
+                .with_is_stackable(true),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "test-inv-orb".to_owned(),
+                    name: "Test Inv Orb".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: inv_icon,
+                })
+                .unwrap()
+                .with_is_stackable(true),
+            ],
+            true,
+        );
+
+        let cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Exalted,
+            show_unknown_badges: false,
+            show_legend: false,
+            min_display_ex: 0.0,
+        };
+        let module = ExpeditionModule::new(GameLanguage::En, false, 0.0);
+        let (exp_anns, panel_client) = module.analyze_with_config_and_bounds(&frame, &book, cfg);
+        assert!(
+            exp_anns.is_empty(),
+            "unrelated book + show_unknown_badges=false yields 0 Expedition annotations"
+        );
+        let panel_rect = panel_client.expect("Runeshape panel bounds must still be returned");
+
+        // Positive control WITHOUT exclusion: StashModule detects SpecialtyTab + Inventory and
+        // emits BOTH the left-side SpecialtyTab badge ("25 Ex") and right-side Inventory badge ("50 Ex").
+        let panels_unexcluded = detect_stash_panels(&frame, &[]);
+        assert!(
+            panels_unexcluded
+                .iter()
+                .any(|p| p.kind == StashPanelKind::SpecialtyTab),
+            "positive control must detect left-side SpecialtyTab without exclusion: {panels_unexcluded:?}"
+        );
+        assert!(
+            panels_unexcluded
+                .iter()
+                .any(|p| p.kind == StashPanelKind::Inventory),
+            "positive control must detect right-side Inventory: {panels_unexcluded:?}"
+        );
+        let stash = StashModule::default();
+        let (unexcluded_anns, _) = stash.analyze_with_config(&frame, &book, &bank, cfg, &[]);
+        assert!(
+            unexcluded_anns
+                .iter()
+                .any(|a| a.rect.x < frame.width / 2 && a.badge_text == "25 Ex"),
+            "positive control must emit left-side SpecialtyTab badge when unexcluded: {unexcluded_anns:?}"
+        );
+        assert!(
+            unexcluded_anns
+                .iter()
+                .any(|a| a.rect.x >= frame.width / 2 && a.badge_text == "50 Ex"),
+            "positive control must emit right-side Inventory badge when unexcluded: {unexcluded_anns:?}"
+        );
+
+        // WITH exclusion (&[panel_rect]): suppresses ONLY the left-side SpecialtyTab badge while
+        // preserving the right-side Inventory badge.
+        let panels_excluded = detect_stash_panels(&frame, &[panel_rect]);
+        assert!(
+            panels_excluded
+                .iter()
+                .all(|p| p.kind != StashPanelKind::SpecialtyTab),
+            "excluded Expedition panel must suppress SpecialtyTab: {panels_excluded:?}"
+        );
+        assert!(
+            panels_excluded
+                .iter()
+                .any(|p| p.kind == StashPanelKind::Inventory),
+            "excluded Expedition panel must preserve right-side Inventory: {panels_excluded:?}"
+        );
+        let (excluded_anns, _) =
+            stash.analyze_with_config(&frame, &book, &bank, cfg, &[panel_rect]);
+        assert!(
+            excluded_anns.iter().all(|a| a.rect.x >= frame.width / 2),
+            "left-side SpecialtyTab badge must be suppressed when excluded: {excluded_anns:?}"
+        );
+        assert_eq!(
+            excluded_anns.len(),
+            1,
+            "expected only the right-side Inventory badge: {excluded_anns:?}"
+        );
+        assert_eq!(excluded_anns[0].badge_text, "50 Ex");
+
+        // End-to-end through OverlayRuntime with the same non-empty LivePriceBook + PreparedIconBank:
+        // Expedition returns ([], Some(panel_rect)), stash fallback excludes panel_rect and returns
+        // ONLY the right-side Inventory badge.
+        let rt = crate::overlay_runtime::OverlayRuntime::new(Path::new("data_test_unused"));
+        let epoch = rt.begin_refresh_epoch();
+        assert!(rt.commit_if_current(epoch, book, bank));
+        let mut settings = crate::MultitoolSettings::default();
+        settings.modules.expedition = true;
+        settings.modules.ritual = false;
+        settings.modules.essence_vaal = false;
+        settings.modules.stash_pricer = true;
+        settings.overlay.show_unknown_badges = false;
+        let result = rt
+            .analyze_frame(&frame, &settings)
+            .expect("OverlayRuntime must fall through to right-side Inventory");
+        assert_eq!(result.module_id, "stash");
+        assert_eq!(result.annotations.len(), 1, "anns={:?}", result.annotations);
+        assert!(result.annotations[0].rect.x >= frame.width / 2);
+        assert_eq!(result.annotations[0].badge_text, "50 Ex");
     }
 
     #[cfg(windows)]
