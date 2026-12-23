@@ -68,10 +68,11 @@ These rules apply to every session and subagent working in `E:\DEV\poe`.
 ## 6. No GitHub Actions CI — Local Checks & Local Releases Only
 
 - **Do NOT use GitHub Actions CI** (no `.github/workflows/*.yml`). All verification (`qgate -All -Full`) runs strictly on the local machine.
+- **Production builds are ALWAYS stripped + UPX (mandatory):** Every production/release `Hinekora.exe` (both GitHub releases and local production installs) MUST be built with stripped static-CRT (`-C target-feature=+crt-static -C link-arg=/DEBUG:NONE -C link-arg=/NOCOFFGRPINFO`), verified clean with `dumpbin`, and compressed with `upx --best --lzma` (+ `upx -t`). Never ship or install an unstripped or non-UPX production binary.
 - **Local release procedure** (staged in `D:\TMP\temp\hinekora-release\`, deleted after upload):
   1. Build embedded SPA (`npm --prefix web run type-check && npm --prefix web run build`) and pass `qgate -All -Full` locally.
   2. Build portable stripped static-CRT binary:
      `RUSTFLAGS='-C target-feature=+crt-static -C link-arg=/DEBUG:NONE -C link-arg=/NOCOFFGRPINFO' cargo build --release --locked --target x86_64-pc-windows-msvc -p poe2-app`
   3. Verify zero dynamic MSVC/UCRT imports and zero PDB/CodeView info via `dumpbin /imports` and `dumpbin /headers`.
-  4. Copy to `Hinekora.exe`, compress with local `upx --best --lzma` (`upx 5.3.1`) + `upx -t`, and smoke-test `--no-tray --no-browser --no-auto-dump --no-auto-sync --print-url` against `/api/health`.
+  4. Copy to `Hinekora.exe`, compress with local `upx --best --lzma` (`upx 5.3.1`) + `upx -t`, and smoke-test `--no-tray --no-browser --no-auto-dump --no-auto-sync --print-url` against `/api/status` and `/api/updates/status` (passing the session token).
   5. Write post-UPX UTF-8 (no BOM) `SHA256SUMS.txt` (`<lowercase-sha256>  Hinekora.exe`), push tag `vX.Y.Z`, publish directly via `gh release create vX.Y.Z Hinekora.exe SHA256SUMS.txt`, and clean up `D:\TMP\temp\hinekora-release\`.
