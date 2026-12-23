@@ -2406,14 +2406,19 @@ fn score_omen_pair_chroma(
     oy: usize,
     winner_idx: usize,
     pair: &OmenDoppelgangerPair,
-) -> (f32, f32, f32) {
+    dynamic_excl: Option<&[bool]>,
+) -> Option<(f32, f32, f32)> {
     let winner_is_a = pair.idx_a == winner_idx;
+    let mut used = 0usize;
     let mut sum_w = 0.0f32;
     let mut sum_dist_w = 0.0f32;
     let mut sum_dist_r = 0.0f32;
 
     for dp in &pair.pixels {
         let pi = (oy + usize::from(dp.y)) * padded_w + (ox + usize::from(dp.x));
+        if dynamic_excl.is_some_and(|ex| ex.get(pi).copied().unwrap_or(false)) {
+            continue;
+        }
         let p = padded_rgba[pi];
         let live_rgb = [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])];
         let live_sat = rgb_chroma(live_rgb);
@@ -2429,15 +2434,16 @@ fn score_omen_pair_chroma(
         let w_tmpl = (dp.sat_max / 40.0).clamp(0.40, 1.50);
         let w_live = (live_sat / 30.0).clamp(0.10, 1.50);
         let w = w_tmpl * w_live * dp.distinctness;
+        used += 1;
         sum_w += w;
         sum_dist_w += w * dist_w;
         sum_dist_r += w * dist_r;
     }
 
-    if sum_w <= 1e-6 {
-        return (1.0, 1.0, 0.0);
+    if used < OMEN_MIN_INFORMATIVE_PIXELS || sum_w <= 1e-6 {
+        return None;
     }
-    (sum_dist_w / sum_w, sum_dist_r / sum_w, sum_w)
+    Some((sum_dist_w / sum_w, sum_dist_r / sum_w, sum_w))
 }
 
 fn visual_fingerprint(width: u32, height: u32, rgba: &[u8]) -> u64 {
@@ -5591,16 +5597,27 @@ fn match_scored_patch_outcome(
             return SlotMatchOutcome::Unmatched;
         }
 
-        // Measure live mask average saturation at the winning Pass-1 shift.
+        // Measure live mask average saturation at the winning Pass-1 shift, skipping
+        // dynamically excluded overlay pixels (long stack digits, BR medallion, bevel).
         let mut sat_sum = 0.0f32;
+        let mut sat_cnt = 0usize;
         for ap in &winner.active_pixels {
             let pi = (best.oy + usize::from(ap.y)) * padded_w + (best.ox + usize::from(ap.x));
+            if dynamic_excl_slice.is_some_and(|ex| ex.get(pi).copied().unwrap_or(false)) {
+                continue;
+            }
             let p = padded_rgba[pi];
             let cmax = p[0].max(p[1]).max(p[2]);
             let cmin = p[0].min(p[1]).min(p[2]);
             sat_sum += f32::from(cmax - cmin);
+            sat_cnt += 1;
         }
-        let live_mask_avg_sat = sat_sum / winner.mask_count;
+        #[allow(clippy::cast_precision_loss)]
+        let live_mask_avg_sat = if sat_cnt > 0 {
+            sat_sum / (sat_cnt as f32)
+        } else {
+            0.0
+        };
         let low_sat_or_red =
             slot_tint == SlotTint::Red || live_mask_avg_sat < OMEN_MODERATE_SAT_MIN;
 
@@ -5644,8 +5661,17 @@ fn match_scored_patch_outcome(
                 if pair.pixels.len() < OMEN_MIN_INFORMATIVE_PIXELS {
                     return SlotMatchOutcome::AmbiguousOmens(ambig_indices);
                 }
-                let (dist_w, dist_r, weight_sum) =
-                    score_omen_pair_chroma(padded_w, padded_rgba, best.ox, best.oy, idx, pair);
+                let Some((dist_w, dist_r, weight_sum)) = score_omen_pair_chroma(
+                    padded_w,
+                    padded_rgba,
+                    best.ox,
+                    best.oy,
+                    idx,
+                    pair,
+                    dynamic_excl_slice,
+                ) else {
+                    return SlotMatchOutcome::AmbiguousOmens(ambig_indices);
+                };
                 let hue_margin = dist_r - dist_w;
                 if weight_sum <= 1e-4
                     || dist_w > OMEN_STAGE2_MAX_WINNER_DIST
@@ -6433,9 +6459,19 @@ const DEFERRED_MEDALLION_14X14: [u8; DEFERRED_MEDALLION_LEN] = [
 ];
 
 const DEFERRED_MEDALLION_MIN_NCC: f32 = 0.65;
-const DEFERRED_MEDALLION_MAX_ABS_RG: f32 = 10.0;
-const DEFERRED_MEDALLION_MIN_MEAN_LUMA: f32 = 40.0;
-const DEFERRED_MEDALLION_MIN_MAX_LUMA: f32 = 80.0;
+const DEFERRED_SILVER_MEDALLION_MAX_ABS_RG: f32 = 10.0;
+const DEFERRED_SILVER_MEDALLION_MIN_MEAN_LUMA: f32 = 40.0;
+const DEFERRED_SILVER_MEDALLION_MIN_MAX_LUMA: f32 = 80.0;
+const DEFERRED_GOLD_MEDALLION_MIN_SIGNED_RG: f32 = 12.0;
+const DEFERRED_GOLD_MEDALLION_MAX_SIGNED_RG: f32 = 55.0;
+const DEFERRED_GOLD_MEDALLION_MIN_MEAN_LUMA: f32 = 85.0;
+const DEFERRED_GOLD_MEDALLION_MIN_MAX_LUMA: f32 = 160.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredMedallionKind {
+    Silver,
+    Gold,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DeferredSlotStyle {
@@ -6503,20 +6539,21 @@ fn sample_medallion_roi_ncc(
     Some((dot / (var_p.sqrt() * ref_norm)).clamp(-1.0, 1.0))
 }
 
-/// Detects the desaturated silver bottom-right deferred-item medallion inside `slot`'s
-/// bottom-right cell, rejecting gold medallions and non-deferred items.
+/// Detects the bottom-right deferred-item medallion inside `slot`'s bottom-right cell and
+/// classifies it as `Silver` (unaffordable/dimmed deferred) or `Gold` (reappeared buyable
+/// deferred), rejecting non-deferred items.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-fn has_deferred_silver_medallion(
+fn detect_deferred_medallion(
     frame: &FrameSnapshot,
     grid: &RitualGrid,
     slot: DetectedSlot,
-) -> bool {
+) -> Option<DeferredMedallionKind> {
     if !frame.is_valid() || slot.cols == 0 || slot.rows == 0 {
-        return false;
+        return None;
     }
     let br_cell = grid.cell_rect(slot.col + slot.cols - 1, slot.row + slot.rows - 1);
     let base_x = (f64::from(br_cell.x) + f64::from(br_cell.width) * (42.0 / 70.0)).round() as i32;
@@ -6538,7 +6575,7 @@ fn has_deferred_silver_medallion(
     }
     let ref_norm = ref_var.sqrt();
     if ref_norm <= 1e-6 {
-        return false;
+        return None;
     }
 
     let mut best_ncc = f32::NEG_INFINITY;
@@ -6572,14 +6609,13 @@ fn has_deferred_silver_medallion(
         }
     }
 
-    let Some((bx, by)) = best_origin else {
-        return false;
-    };
+    let (bx, by) = best_origin?;
     if best_ncc < DEFERRED_MEDALLION_MIN_NCC {
-        return false;
+        return None;
     }
 
     let mut abs_rg_sum = 0.0f32;
+    let mut signed_rg_sum = 0.0f32;
     let mut luma_sum = 0.0f32;
     let mut max_luma = 0.0f32;
     let count = (rw * rh) as f32;
@@ -6587,6 +6623,7 @@ fn has_deferred_silver_medallion(
         for rx in bx..(bx + rw) {
             let p = frame_px(frame, rx, ry);
             abs_rg_sum += f32::from(p[0].abs_diff(p[1]));
+            signed_rg_sum += f32::from(p[0]) - f32::from(p[1]);
             let l = pixel_luma(p);
             luma_sum += l;
             if l > max_luma {
@@ -6595,64 +6632,127 @@ fn has_deferred_silver_medallion(
         }
     }
 
-    (abs_rg_sum / count) <= DEFERRED_MEDALLION_MAX_ABS_RG
-        && (luma_sum / count) >= DEFERRED_MEDALLION_MIN_MEAN_LUMA
-        && max_luma >= DEFERRED_MEDALLION_MIN_MAX_LUMA
+    let mean_abs_rg = abs_rg_sum / count;
+    let mean_signed_rg = signed_rg_sum / count;
+    let mean_luma = luma_sum / count;
+
+    if mean_abs_rg <= DEFERRED_SILVER_MEDALLION_MAX_ABS_RG
+        && mean_luma >= DEFERRED_SILVER_MEDALLION_MIN_MEAN_LUMA
+        && max_luma >= DEFERRED_SILVER_MEDALLION_MIN_MAX_LUMA
+    {
+        return Some(DeferredMedallionKind::Silver);
+    }
+    if (DEFERRED_GOLD_MEDALLION_MIN_SIGNED_RG..=DEFERRED_GOLD_MEDALLION_MAX_SIGNED_RG)
+        .contains(&mean_signed_rg)
+        && mean_luma >= DEFERRED_GOLD_MEDALLION_MIN_MEAN_LUMA
+        && max_luma >= DEFERRED_GOLD_MEDALLION_MIN_MAX_LUMA
+    {
+        return Some(DeferredMedallionKind::Gold);
+    }
+    None
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn rect_luma_and_rg(
+fn rect_luma_and_rg_stats(
     frame: &FrameSnapshot,
     x0: u32,
     y0: u32,
     x1: u32,
     y1: u32,
-) -> Option<(f32, f32)> {
+) -> Option<(f32, f32, f32)> {
     let x1 = x1.min(frame.width);
     let y1 = y1.min(frame.height);
     if x1 <= x0 || y1 <= y0 {
         return None;
     }
     let mut luma_sum = 0.0f32;
-    let mut rg_sum = 0.0f32;
+    let mut abs_rg_sum = 0.0f32;
+    let mut signed_rg_sum = 0.0f32;
     let mut cnt = 0u32;
     for y in y0..y1 {
         for x in x0..x1 {
             let p = frame_px(frame, x, y);
             luma_sum += pixel_luma(p);
-            rg_sum += f32::from(p[0].abs_diff(p[1]));
+            abs_rg_sum += f32::from(p[0].abs_diff(p[1]));
+            signed_rg_sum += f32::from(p[0]) - f32::from(p[1]);
             cnt += 1;
         }
     }
-    (cnt > 0).then(|| (luma_sum / (cnt as f32), rg_sum / (cnt as f32)))
+    (cnt > 0).then(|| {
+        let n = cnt as f32;
+        (luma_sum / n, abs_rg_sum / n, signed_rg_sum / n)
+    })
 }
 
-fn side_has_silver_bevel(
+fn side_has_inner_bevel<F>(
     frame: &FrameSnapshot,
-    outer: (u32, u32, u32, u32),
+    d_out_lo: u32,
+    d_out_hi: u32,
+    ring_rect: F,
     inner: (u32, u32, u32, u32),
-) -> bool {
-    let Some((outer_luma, outer_rg)) = rect_luma_and_rg(frame, outer.0, outer.1, outer.2, outer.3)
+    is_gold: bool,
+) -> bool
+where
+    F: Fn(u32) -> (u32, u32, u32, u32),
+{
+    let Some((inner_luma, _, _)) =
+        rect_luma_and_rg_stats(frame, inner.0, inner.1, inner.2, inner.3)
     else {
         return false;
     };
-    let Some((inner_luma, _)) = rect_luma_and_rg(frame, inner.0, inner.1, inner.2, inner.3) else {
+
+    let mut best1: Option<(f32, f32, f32)> = None;
+    let mut best2: Option<(f32, f32, f32)> = None;
+    for d in d_out_lo..=d_out_hi {
+        let (x0, y0, x1, y1) = ring_rect(d);
+        let Some(stats) = rect_luma_and_rg_stats(frame, x0, y0, x1, y1) else {
+            continue;
+        };
+        if best1.is_none_or(|b1| stats.0 > b1.0) {
+            best2 = best1;
+            best1 = Some(stats);
+        } else if best2.is_none_or(|b2| stats.0 > b2.0) {
+            best2 = Some(stats);
+        }
+    }
+
+    let Some(b1) = best1 else {
         return false;
     };
-    outer_rg <= 12.0 && outer_luma >= 40.0 && (outer_luma - inner_luma) >= 18.0
+    let (outer_luma, outer_abs_rg, outer_signed_rg) = if let Some(b2) = best2 {
+        (
+            f32::midpoint(b1.0, b2.0),
+            f32::midpoint(b1.1, b2.1),
+            f32::midpoint(b1.2, b2.2),
+        )
+    } else {
+        b1
+    };
+
+    if (outer_luma - inner_luma) < 18.0 {
+        return false;
+    }
+    if is_gold {
+        outer_luma >= 45.0 && (10.0..=50.0).contains(&outer_signed_rg)
+    } else {
+        outer_luma >= 40.0 && outer_abs_rg <= 12.0
+    }
 }
 
+/// Detects a bright silver (`is_gold == false`) or gold (`is_gold == true`) inner bevel on at
+/// least 3 sides of `slot_rect`, using the top-2 brightest rings in scaled `d = 2..=6` vs the
+/// `d = 7..=10` interior reference band so `±1..2px` grid shifts cannot drop the bevel peak.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-fn detect_silver_inner_bevel(
+fn detect_inner_bevel(
     frame: &FrameSnapshot,
     slot_rect: Rect,
-    br_cell: Rect,
-    br_x: u32,
-    br_y: u32,
+    cell_w: f64,
+    cell_h: f64,
+    is_gold: bool,
 ) -> bool {
     let rx0 = slot_rect.x;
     let ry0 = slot_rect.y;
@@ -6662,52 +6762,84 @@ fn detect_silver_inner_bevel(
         .saturating_add(slot_rect.height)
         .min(frame.height);
 
-    let scale = f64::midpoint(f64::from(br_cell.width), f64::from(br_cell.height)) / 70.0;
-    let d_out_lo = (1.0 * scale).round().max(1.0) as u32;
-    let d_out_hi = (4.0 * scale).round().max(f64::from(d_out_lo)) as u32;
-    let d_in_lo = (7.0 * scale).round().max(f64::from(d_out_hi + 1)) as u32;
-    let d_in_hi = (9.0 * scale).round().max(f64::from(d_in_lo)) as u32;
-    let trim = d_in_hi + 1;
+    let scale_x = (cell_w / 70.0).max(1.0 / 70.0);
+    let scale_y = (cell_h / 70.0).max(1.0 / 70.0);
+    let d_out_lo_x = (2.0 * scale_x).round().max(1.0) as u32;
+    let d_out_hi_x = (6.0 * scale_x).round().max(f64::from(d_out_lo_x)) as u32;
+    let d_in_lo_x = (7.0 * scale_x).round().max(f64::from(d_out_hi_x + 1)) as u32;
+    let d_in_hi_x = (10.0 * scale_x).round().max(f64::from(d_in_lo_x)) as u32;
+    let trim_x = d_in_hi_x + 1;
+
+    let d_out_lo_y = (2.0 * scale_y).round().max(1.0) as u32;
+    let d_out_hi_y = (6.0 * scale_y).round().max(f64::from(d_out_lo_y)) as u32;
+    let d_in_lo_y = (7.0 * scale_y).round().max(f64::from(d_out_hi_y + 1)) as u32;
+    let d_in_hi_y = (10.0 * scale_y).round().max(f64::from(d_in_lo_y)) as u32;
+    let trim_y = d_in_hi_y + 1;
+
+    let br_x = rx1.saturating_sub((cell_w * (30.0 / 70.0)).ceil() as u32);
+    let br_y = ry1.saturating_sub((cell_h * (28.0 / 70.0)).ceil() as u32);
 
     let mut matching_sides = 0u32;
-    if rx1 > rx0 + 2 * trim
-        && ry1 > ry0 + d_in_hi + 1
-        && side_has_silver_bevel(
+    if rx1 > rx0 + 2 * trim_x
+        && ry1 > ry0 + d_in_hi_y + 1
+        && side_has_inner_bevel(
             frame,
-            (rx0 + trim, ry0 + d_out_lo, rx1 - trim, ry0 + d_out_hi + 1),
-            (rx0 + trim, ry0 + d_in_lo, rx1 - trim, ry0 + d_in_hi + 1),
+            d_out_lo_y,
+            d_out_hi_y,
+            |d| (rx0 + trim_x, ry0 + d, rx1 - trim_x, ry0 + d + 1),
+            (
+                rx0 + trim_x,
+                ry0 + d_in_lo_y,
+                rx1 - trim_x,
+                ry0 + d_in_hi_y + 1,
+            ),
+            is_gold,
         )
     {
         matching_sides += 1;
     }
-    let bot_x1 = (rx1.saturating_sub(trim)).min(br_x);
-    if bot_x1 > rx0 + trim + 4
-        && ry1 > ry0 + d_in_hi + 1
-        && side_has_silver_bevel(
+    let bot_x1 = rx1.saturating_sub(trim_x).min(br_x);
+    if bot_x1 > rx0 + trim_x + 4
+        && ry1 > ry0 + d_in_hi_y + 1
+        && side_has_inner_bevel(
             frame,
-            (rx0 + trim, ry1 - d_out_hi - 1, bot_x1, ry1 - d_out_lo),
-            (rx0 + trim, ry1 - d_in_hi - 1, bot_x1, ry1 - d_in_lo),
+            d_out_lo_y,
+            d_out_hi_y,
+            |d| (rx0 + trim_x, ry1 - d - 1, bot_x1, ry1 - d),
+            (rx0 + trim_x, ry1 - d_in_hi_y - 1, bot_x1, ry1 - d_in_lo_y),
+            is_gold,
         )
     {
         matching_sides += 1;
     }
-    if ry1 > ry0 + 2 * trim
-        && rx1 > rx0 + d_in_hi + 1
-        && side_has_silver_bevel(
+    if ry1 > ry0 + 2 * trim_y
+        && rx1 > rx0 + d_in_hi_x + 1
+        && side_has_inner_bevel(
             frame,
-            (rx0 + d_out_lo, ry0 + trim, rx0 + d_out_hi + 1, ry1 - trim),
-            (rx0 + d_in_lo, ry0 + trim, rx0 + d_in_hi + 1, ry1 - trim),
+            d_out_lo_x,
+            d_out_hi_x,
+            |d| (rx0 + d, ry0 + trim_y, rx0 + d + 1, ry1 - trim_y),
+            (
+                rx0 + d_in_lo_x,
+                ry0 + trim_y,
+                rx0 + d_in_hi_x + 1,
+                ry1 - trim_y,
+            ),
+            is_gold,
         )
     {
         matching_sides += 1;
     }
-    let right_y1 = (ry1.saturating_sub(trim)).min(br_y);
-    if right_y1 > ry0 + trim + 4
-        && rx1 > rx0 + d_in_hi + 1
-        && side_has_silver_bevel(
+    let right_y1 = ry1.saturating_sub(trim_y).min(br_y);
+    if right_y1 > ry0 + trim_y + 4
+        && rx1 > rx0 + d_in_hi_x + 1
+        && side_has_inner_bevel(
             frame,
-            (rx1 - d_out_hi - 1, ry0 + trim, rx1 - d_out_lo, right_y1),
-            (rx1 - d_in_hi - 1, ry0 + trim, rx1 - d_in_lo, right_y1),
+            d_out_lo_x,
+            d_out_hi_x,
+            |d| (rx1 - d - 1, ry0 + trim_y, rx1 - d, right_y1),
+            (rx1 - d_in_hi_x - 1, ry0 + trim_y, rx1 - d_in_lo_x, right_y1),
+            is_gold,
         )
     {
         matching_sides += 1;
@@ -6715,22 +6847,18 @@ fn detect_silver_inner_bevel(
     matching_sides >= 3
 }
 
-/// Verifies that an unmatched Ritual slot exhibits both the silver BR deferred medallion and
-/// desaturated interior foreground art, and detects whether a bright silver inner bevel is present.
+/// Checks interior desaturation and silver inner bevel for a slot already confirmed to carry a
+/// `DeferredMedallionKind::Silver` medallion.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-fn detect_deferred_slot_style(
+fn detect_silver_deferred_style_after_medallion(
     frame: &FrameSnapshot,
     grid: &RitualGrid,
     slot: DetectedSlot,
 ) -> Option<DeferredSlotStyle> {
-    if !has_deferred_silver_medallion(frame, grid, slot) {
-        return None;
-    }
-
     let br_cell = grid.cell_rect(slot.col + slot.cols - 1, slot.row + slot.rows - 1);
     let margin_x = (f64::from(br_cell.width) * (5.0 / 70.0)).round().max(2.0) as u32;
     let margin_y = (f64::from(br_cell.height) * (5.0 / 70.0)).round().max(2.0) as u32;
@@ -6786,13 +6914,27 @@ fn detect_deferred_slot_style(
     }
 
     Some(DeferredSlotStyle {
-        has_silver_bevel: detect_silver_inner_bevel(frame, slot.rect, br_cell, br_x, br_y),
+        has_silver_bevel: detect_inner_bevel(frame, slot.rect, grid.cell_w, grid.cell_h, false),
     })
 }
 
+/// Verifies that an unmatched Ritual slot exhibits both the silver BR deferred medallion and
+/// desaturated interior foreground art, and detects whether a bright silver inner bevel is present.
+#[cfg(test)]
+fn detect_deferred_slot_style(
+    frame: &FrameSnapshot,
+    grid: &RitualGrid,
+    slot: DetectedSlot,
+) -> Option<DeferredSlotStyle> {
+    if detect_deferred_medallion(frame, grid, slot) != Some(DeferredMedallionKind::Silver) {
+        return None;
+    }
+    detect_silver_deferred_style_after_medallion(frame, grid, slot)
+}
+
 /// Builds live-coordinate `primary_excl` and 8-connected 1px dilated `sobel_excl` masks for
-/// Ritual-only deferred luminance matching (excluding padding, BR medallion, 1x1 TL stack corner,
-/// and optional `BEVEL_MASK2` silver border).
+/// Ritual-only deferred matching (excluding padding, BR medallion, 1x1 TL stack corner, optional
+/// `BEVEL_MASK2` border, and optional extra exclusions such as long stack digits).
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -6802,7 +6944,8 @@ fn build_deferred_padded_masks(
     tw: u32,
     th: u32,
     slot_size: ItemSlotSize,
-    has_silver_bevel: bool,
+    has_bevel: bool,
+    extra_primary_excl: Option<&[bool]>,
 ) -> (
     [bool; MULTI_CELL_PADDED_MAX_LEN],
     [bool; MULTI_CELL_PADDED_MAX_LEN],
@@ -6821,9 +6964,9 @@ fn build_deferred_padded_masks(
     let cell_w = (tw as f32) / f32::from(slot_size.cols.max(1));
     let cell_h = (th as f32) / f32::from(slot_size.rows.max(1));
     let br_excl_x =
-        (f32::from(slot_size.cols.saturating_sub(1)) * cell_w + cell_w * 0.68).floor() as usize;
+        (f32::from(slot_size.cols.saturating_sub(1)) * cell_w + cell_w * 0.60).floor() as usize;
     let br_excl_y =
-        (f32::from(slot_size.rows.saturating_sub(1)) * cell_h + cell_h * 0.68).floor() as usize;
+        (f32::from(slot_size.rows.saturating_sub(1)) * cell_h + cell_h * 0.62).floor() as usize;
     let tl_excl_x = ((tw as f32) * 0.56).round() as usize;
     let tl_excl_y = ((th as f32) * 0.38).round() as usize;
     let cell_cols_px = inner_w / usize::from(slot_size.cols.max(1));
@@ -6833,6 +6976,7 @@ fn build_deferred_padded_masks(
 
     for py in 0..ph {
         for px in 0..pw {
+            let idx = py * pw + px;
             let outside_inner = px < SHIFT_PAD
                 || px >= SHIFT_PAD + inner_w
                 || py < SHIFT_PAD
@@ -6844,11 +6988,14 @@ fn build_deferred_padded_masks(
                 let ly = py - SHIFT_PAD;
                 let in_br = lx >= br_excl_x && ly >= br_excl_y;
                 let in_tl = is_1x1 && lx < tl_excl_x && ly < tl_excl_y;
-                let in_bevel = has_silver_bevel
-                    && (lx < bx || lx + bx >= inner_w || ly < by || ly + by >= inner_h);
+                let in_bevel =
+                    has_bevel && (lx < bx || lx + bx >= inner_w || ly < by || ly + by >= inner_h);
                 in_br || in_tl || in_bevel
             };
-            primary[py * pw + px] = excl;
+            let extra = extra_primary_excl
+                .and_then(|ex| ex.get(idx).copied())
+                .unwrap_or(false);
+            primary[idx] = excl || extra;
         }
     }
 
@@ -6947,7 +7094,7 @@ fn try_match_deferred_ritual_slot(
     let (padded_gray, padded_sobel) = compute_gray_and_sobel(&padded);
     let (padded_rgba, _) = padded.rgba.as_chunks::<4>();
     let (primary_excl, sobel_excl) =
-        build_deferred_padded_masks(tw, th, slot_size, style.has_silver_bevel);
+        build_deferred_padded_masks(tw, th, slot_size, style.has_silver_bevel, None);
     let p_slice = &primary_excl[..padded_len];
     let s_slice = &sobel_excl[..padded_len];
 
@@ -7234,10 +7381,103 @@ fn enforce_deferred_invariants_on_existing_slot(
     }
 }
 
+/// Attempts full-color masked recovery on a post-DP unmatched Ritual reappeared-deferred slot
+/// carrying a bright gold BR medallion (and optional gold inner bevel). Never called on Stash.
 #[allow(clippy::too_many_arguments)]
+fn try_match_gold_deferred_ritual_slot(
+    norm_1440: &FrameSnapshot,
+    slot: DetectedSlot,
+    slot_tint: SlotTint,
+    has_gold_bevel: bool,
+    templates: &[PreparedIcon],
+    omen_index: &OmenDoppelgangerIndex,
+    match_cfg: &IconMatchConfig,
+) -> SlotMatchOutcome {
+    let slot_size = slot.slot_size();
+    let (tw, th) = normalized_template_dims(slot_size);
+    let padded_w = (tw as usize) + SHIFT_PAD * 2;
+    let padded_h = (th as usize) + SHIFT_PAD * 2;
+    let padded_len = padded_w * padded_h;
+    if padded_len > MULTI_CELL_PADDED_MAX_LEN {
+        return SlotMatchOutcome::Unmatched;
+    }
+
+    let padded = resample_padded_from_frame(norm_1440, slot.rect, tw, th, SHIFT_PAD);
+    let (padded_gray, padded_sobel) = compute_gray_and_sobel(&padded);
+    let (padded_rgba, _) = padded.rgba.as_chunks::<4>();
+    let long_stack = if slot_size == ItemSlotSize::ONE_BY_ONE && tw == 24 && th == 24 {
+        detect_long_stack_mask(padded_rgba, padded_w, padded_h)
+    } else {
+        None
+    };
+    let (primary_excl, sobel_excl) = build_deferred_padded_masks(
+        tw,
+        th,
+        slot_size,
+        has_gold_bevel,
+        long_stack.as_ref().map(AsRef::as_ref),
+    );
+    let p_slice = &primary_excl[..padded_len];
+    let s_slice = &sobel_excl[..padded_len];
+
+    let mut scored: Vec<(usize, PatchScore)> = Vec::new();
+    let mut best_idx = None::<usize>;
+    let mut best = PatchScore {
+        score: f32::NEG_INFINITY,
+        gray_ncc: f32::NEG_INFINITY,
+        color_l1: f32::INFINITY,
+        primary_active_count: 0,
+        ox: 0,
+        oy: 0,
+    };
+
+    for (idx, tmpl) in templates.iter().enumerate() {
+        if tmpl.slot_size != slot_size || tmpl.width != tw || tmpl.height != th {
+            continue;
+        }
+        let Some(ps) = tmpl.best_score_across_shifts_with_masks(
+            padded_w,
+            &padded_gray,
+            &padded_sobel,
+            padded_rgba,
+            Some(p_slice),
+            Some(s_slice),
+        ) else {
+            continue;
+        };
+        scored.push((idx, ps));
+        if ps.score > best.score {
+            best = ps;
+            best_idx = Some(idx);
+        }
+    }
+
+    let thresholds = if slot_size == ItemSlotSize::ONE_BY_ONE {
+        &match_cfg.one_by_one
+    } else {
+        &match_cfg.multi_cell
+    };
+
+    match_scored_patch_outcome(
+        padded_w,
+        padded_rgba,
+        slot_size,
+        templates,
+        &scored,
+        best_idx,
+        best,
+        thresholds,
+        slot_tint,
+        Some(omen_index),
+        Some(p_slice),
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn apply_deferred_ritual_fallback(
     norm_1440: &FrameSnapshot,
     grid: &RitualGrid,
+    analysis: &RitualGridAnalysis,
     candidates: &[SlotCandidate],
     tmpl_counts: &[usize; 8],
     templates: &[PreparedIcon],
@@ -7250,84 +7490,154 @@ fn apply_deferred_ritual_fallback(
 
     for slot_item in tiled {
         let slot = slot_item.slot;
+        let Some(medallion_kind) = detect_deferred_medallion(norm_1440, grid, slot) else {
+            continue;
+        };
+
+        let is_1x1 = slot.slot_size() == ItemSlotSize::ONE_BY_ONE;
         let already_classified =
             slot_item.icon_match.is_some() || !slot_item.ambiguous_omen_ids.is_empty();
 
-        if already_classified {
-            if detect_deferred_slot_style(norm_1440, grid, slot).is_none() {
-                continue;
-            }
-            let twin_veto: &[bool] = if let Some(v) = precomputed_twin_veto {
-                v
-            } else {
-                owned_twin_veto
-                    .get_or_insert_with(|| {
-                        compute_deferred_greyscale_twin_veto(templates, omen_index)
-                    })
-                    .as_slice()
-            };
-            enforce_deferred_invariants_on_existing_slot(
-                slot_item, templates, omen_index, twin_veto,
-            );
-            continue;
-        }
+        match medallion_kind {
+            DeferredMedallionKind::Silver => {
+                let Some(style) =
+                    detect_silver_deferred_style_after_medallion(norm_1440, grid, slot)
+                else {
+                    continue;
+                };
 
-        let has_templates =
-            slot_size_index(slot.cols, slot.rows).is_some_and(|si| tmpl_counts[si] > 0);
-        if !has_templates {
-            continue;
-        }
-        let was_match_candidate = candidates.iter().any(|c| {
-            c.should_match
-                && c.col == slot.col
-                && c.row == slot.row
-                && c.w == slot.cols
-                && c.h == slot.rows
-        });
-        if !was_match_candidate {
-            continue;
-        }
+                if already_classified {
+                    let twin_veto: &[bool] = if let Some(v) = precomputed_twin_veto {
+                        v
+                    } else {
+                        owned_twin_veto
+                            .get_or_insert_with(|| {
+                                compute_deferred_greyscale_twin_veto(templates, omen_index)
+                            })
+                            .as_slice()
+                    };
+                    enforce_deferred_invariants_on_existing_slot(
+                        slot_item, templates, omen_index, twin_veto,
+                    );
+                    continue;
+                }
 
-        let Some(style) = detect_deferred_slot_style(norm_1440, grid, slot) else {
-            continue;
-        };
+                let has_templates =
+                    slot_size_index(slot.cols, slot.rows).is_some_and(|si| tmpl_counts[si] > 0);
+                if !has_templates {
+                    continue;
+                }
+                let was_match_candidate = candidates.iter().any(|c| {
+                    c.should_match
+                        && c.col == slot.col
+                        && c.row == slot.row
+                        && c.w == slot.cols
+                        && c.h == slot.rows
+                });
+                if !was_match_candidate {
+                    continue;
+                }
 
-        let twin_veto: &[bool] = if let Some(v) = precomputed_twin_veto {
-            v
-        } else {
-            owned_twin_veto
-                .get_or_insert_with(|| compute_deferred_greyscale_twin_veto(templates, omen_index))
-                .as_slice()
-        };
+                let twin_veto: &[bool] = if let Some(v) = precomputed_twin_veto {
+                    v
+                } else {
+                    owned_twin_veto
+                        .get_or_insert_with(|| {
+                            compute_deferred_greyscale_twin_veto(templates, omen_index)
+                        })
+                        .as_slice()
+                };
 
-        let (outcome, winner_is_stackable) = try_match_deferred_ritual_slot(
-            norm_1440, slot, style, templates, omen_index, twin_veto, match_cfg,
-        );
-        let is_1x1 = slot.slot_size() == ItemSlotSize::ONE_BY_ONE;
-        match outcome {
-            SlotMatchOutcome::Matched(m) => {
-                slot_item.icon_match = Some(m);
-                slot_item.is_deferred = true;
-                if is_1x1 && slot_item.stack == StackRead::NoDigits && winner_is_stackable {
-                    slot_item.stack = StackRead::Uncertain;
+                let (outcome, winner_is_stackable) = try_match_deferred_ritual_slot(
+                    norm_1440, slot, style, templates, omen_index, twin_veto, match_cfg,
+                );
+                match outcome {
+                    SlotMatchOutcome::Matched(m) => {
+                        slot_item.icon_match = Some(m);
+                        slot_item.is_deferred = true;
+                        if is_1x1 && slot_item.stack == StackRead::NoDigits && winner_is_stackable {
+                            slot_item.stack = StackRead::Uncertain;
+                        }
+                    }
+                    SlotMatchOutcome::AmbiguousOmens(indices) => {
+                        let mut ids: Vec<String> = indices
+                            .iter()
+                            .filter_map(|&ti| templates.get(ti).map(|t| t.canonical_id.clone()))
+                            .collect();
+                        ids.sort_unstable();
+                        ids.dedup();
+                        if ids.len() >= 2 {
+                            slot_item.ambiguous_omen_ids = ids;
+                            slot_item.is_deferred = true;
+                            if is_1x1 && slot_item.stack == StackRead::NoDigits {
+                                slot_item.stack = StackRead::Uncertain;
+                            }
+                        }
+                    }
+                    SlotMatchOutcome::Unmatched => {}
                 }
             }
-            SlotMatchOutcome::AmbiguousOmens(indices) => {
-                let mut ids: Vec<String> = indices
-                    .iter()
-                    .filter_map(|&ti| templates.get(ti).map(|t| t.canonical_id.clone()))
-                    .collect();
-                ids.sort_unstable();
-                ids.dedup();
-                if ids.len() >= 2 {
-                    slot_item.ambiguous_omen_ids = ids;
-                    slot_item.is_deferred = true;
-                    if is_1x1 && slot_item.stack == StackRead::NoDigits {
-                        slot_item.stack = StackRead::Uncertain;
+            DeferredMedallionKind::Gold => {
+                // Always re-run masked full-color matching authoritatively on confirmed Gold
+                // reappeared-deferred slots so an unmasked primary pass cannot let the bright gold
+                // BR medallion fake a match or bias Stage-2 Omen chroma tie-breaking.
+                let has_templates =
+                    slot_size_index(slot.cols, slot.rows).is_some_and(|si| tmpl_counts[si] > 0);
+                if !has_templates {
+                    continue;
+                }
+                let was_match_candidate = candidates.iter().any(|c| {
+                    c.should_match
+                        && c.col == slot.col
+                        && c.row == slot.row
+                        && c.w == slot.cols
+                        && c.h == slot.rows
+                });
+                if !was_match_candidate {
+                    continue;
+                }
+
+                let has_gold_bevel =
+                    detect_inner_bevel(norm_1440, slot.rect, grid.cell_w, grid.cell_h, true);
+                let slot_tint = if is_1x1 {
+                    analysis.tints[usize::from(slot.col)][usize::from(slot.row)]
+                } else {
+                    SlotTint::Unknown
+                };
+                let outcome = try_match_gold_deferred_ritual_slot(
+                    norm_1440,
+                    slot,
+                    slot_tint,
+                    has_gold_bevel,
+                    templates,
+                    omen_index,
+                    match_cfg,
+                );
+                match outcome {
+                    SlotMatchOutcome::Matched(m) => {
+                        slot_item.icon_match = Some(m);
+                        slot_item.ambiguous_omen_ids.clear();
+                    }
+                    SlotMatchOutcome::AmbiguousOmens(indices) => {
+                        let mut ids: Vec<String> = indices
+                            .iter()
+                            .filter_map(|&ti| templates.get(ti).map(|t| t.canonical_id.clone()))
+                            .collect();
+                        ids.sort_unstable();
+                        ids.dedup();
+                        slot_item.icon_match = None;
+                        if ids.len() >= 2 {
+                            slot_item.ambiguous_omen_ids = ids;
+                        } else {
+                            slot_item.ambiguous_omen_ids.clear();
+                        }
+                    }
+                    SlotMatchOutcome::Unmatched => {
+                        slot_item.icon_match = None;
+                        slot_item.ambiguous_omen_ids.clear();
                     }
                 }
             }
-            SlotMatchOutcome::Unmatched => {}
         }
     }
 }
@@ -7514,6 +7824,7 @@ fn segment_and_match_ritual_slots_impl(
     apply_deferred_ritual_fallback(
         norm_1440,
         grid,
+        analysis,
         &candidates,
         &tmpl_counts,
         templates,
@@ -13591,8 +13902,9 @@ mod tests {
 
         // (0,1) is a real reappeared-deferred item with silver medallion + silver inner bevel.
         let deferred_slot = make_1x1(0, 1);
-        assert!(
-            has_deferred_silver_medallion(&norm, &grid, deferred_slot),
+        assert_eq!(
+            detect_deferred_medallion(&norm, &grid, deferred_slot),
+            Some(DeferredMedallionKind::Silver),
             "(0,1) must match silver deferred medallion"
         );
         let style = detect_deferred_slot_style(&norm, &grid, deferred_slot)
@@ -13602,19 +13914,25 @@ mod tests {
             "(0,1) reappeared-deferred slot must detect silver inner bevel"
         );
 
-        // Gold medallions at (0,0), (0,2), (0,3), (0,4) must be rejected by silver chroma check.
+        // Gold medallions at (0,0), (0,2), (0,3), (0,4) must classify as Gold (not Silver).
         for row in [0u8, 2, 3, 4] {
+            assert_eq!(
+                detect_deferred_medallion(&norm, &grid, make_1x1(0, row)),
+                Some(DeferredMedallionKind::Gold),
+                "gold medallion at (0,{row}) must classify as Gold"
+            );
             assert!(
-                !has_deferred_silver_medallion(&norm, &grid, make_1x1(0, row)),
-                "gold medallion at (0,{row}) must NOT trigger silver deferred detector"
+                detect_deferred_slot_style(&norm, &grid, make_1x1(0, row)).is_none(),
+                "gold medallion at (0,{row}) must NOT trigger silver deferred style"
             );
         }
 
-        // Non-deferred cells must also return false.
+        // Non-deferred cells must return None.
         for &(c, r) in &[(0u8, 5u8), (1, 0), (2, 0), (3, 1)] {
-            assert!(
-                !has_deferred_silver_medallion(&norm, &grid, make_1x1(c, r)),
-                "non-deferred cell ({c},{r}) must NOT trigger silver deferred detector"
+            assert_eq!(
+                detect_deferred_medallion(&norm, &grid, make_1x1(c, r)),
+                None,
+                "non-deferred cell ({c},{r}) must NOT trigger deferred medallion detector"
             );
         }
     }
@@ -14775,5 +15093,539 @@ mod tests {
         assert!(tiled_ambig[0].is_deferred);
         assert!(tiled_ambig[0].icon_match.is_none());
         assert_eq!(tiled_ambig[0].ambiguous_omen_ids, Vec::<String>::new());
+    }
+
+    #[test]
+    fn deferred_bevel_detector_is_shift_robust_on_real_fixture() {
+        let raw = load_fixture_jpg("en/ritual_favours_full_col0_sample.jpg");
+        let (_, norm) = normalize_to_1440(&raw);
+        let grid = locate_ritual_grid(&norm).expect("locate grid in full_col0 fixture");
+
+        let shifted_rect = |c: u8, r: u8, dy: i32| -> Rect {
+            let base = grid.cell_rect(c, r);
+            Rect {
+                x: base.x,
+                y: base.y.saturating_add_signed(dy),
+                width: base.width,
+                height: base.height,
+            }
+        };
+
+        // Silver deferred item at (0,1): silver bevel must survive dy = -2..=+2 and reject gold.
+        for dy in -2i32..=2 {
+            let rect = shifted_rect(0, 1, dy);
+            assert!(
+                detect_inner_bevel(&norm, rect, grid.cell_w, grid.cell_h, false),
+                "silver bevel at (0,1) must be detected at dy={dy}"
+            );
+            assert!(
+                !detect_inner_bevel(&norm, rect, grid.cell_w, grid.cell_h, true),
+                "silver bevel at (0,1) must NOT match gold bevel at dy={dy}"
+            );
+        }
+
+        // Gold reappeared-deferred items at (0,0),(0,2),(0,3),(0,4): gold bevel must survive
+        // dy = -1..=+1, and gold (0,0) must reject silver.
+        assert!(
+            !detect_inner_bevel(&norm, grid.cell_rect(0, 0), grid.cell_w, grid.cell_h, false),
+            "gold bevel at (0,0) must NOT match silver bevel"
+        );
+        for row in [0u8, 2, 3, 4] {
+            for dy in -1i32..=1 {
+                let rect = shifted_rect(0, row, dy);
+                assert!(
+                    detect_inner_bevel(&norm, rect, grid.cell_w, grid.cell_h, true),
+                    "gold bevel at (0,{row}) must be detected at dy={dy}"
+                );
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn overlay_gold_deferred_medallion(frame: &mut FrameSnapshot, br_cell: Rect) {
+        let rx = (f64::from(br_cell.x) + f64::from(br_cell.width) * (42.0 / 70.0)).round() as u32;
+        let ry = (f64::from(br_cell.y) + f64::from(br_cell.height) * (44.0 / 70.0)).round() as u32;
+        let rw = (f64::from(br_cell.width) * (24.0 / 70.0)).round().max(1.0) as u32;
+        let rh = (f64::from(br_cell.height) * (24.0 / 70.0)).round().max(1.0) as u32;
+        let fw = frame.width as usize;
+        for y in 0..rh {
+            let py = (((y as f32 + 0.5) / rh as f32) * DEFERRED_MEDALLION_SIDE as f32)
+                .floor()
+                .clamp(0.0, (DEFERRED_MEDALLION_SIDE - 1) as f32) as usize;
+            for x in 0..rw {
+                let px = (((x as f32 + 0.5) / rw as f32) * DEFERRED_MEDALLION_SIDE as f32)
+                    .floor()
+                    .clamp(0.0, (DEFERRED_MEDALLION_SIDE - 1) as f32)
+                    as usize;
+                let base =
+                    f32::from(DEFERRED_MEDALLION_14X14[py * DEFERRED_MEDALLION_SIDE + px]) * 2.20;
+                let r = (base + 18.0).clamp(0.0, 255.0) as u8;
+                let g = (base - 8.0).clamp(0.0, 255.0) as u8;
+                let b = (base * 0.45).clamp(0.0, 255.0) as u8;
+                let fx = (rx + x) as usize;
+                let fy = (ry + y) as usize;
+                if fx < fw && fy < frame.height as usize {
+                    let off = (fy * fw + fx) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[r, g, b, 255]);
+                }
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn stamp_gold_reappeared_item(
+        frame: &mut FrameSnapshot,
+        grid: &RitualGrid,
+        slot: DetectedSlot,
+        src: &FrameSnapshot,
+    ) {
+        let fw = frame.width as usize;
+        let rect = slot.rect;
+        // Fill slot with dark-blue Ritual background.
+        for y in rect.y..(rect.y + rect.height).min(frame.height) {
+            for x in rect.x..(rect.x + rect.width).min(frame.width) {
+                let off = (y as usize * fw + x as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&[8, 12, 22, 255]);
+            }
+        }
+        // Stamp full-color art without dimming.
+        let sw = src.width as usize;
+        let sh = src.height as usize;
+        for y in 0..rect.height as usize {
+            let sy = ((y * sh) / (rect.height as usize).max(1)).min(sh - 1);
+            for x in 0..rect.width as usize {
+                let sx = ((x * sw) / (rect.width as usize).max(1)).min(sw - 1);
+                let s_off = (sy * sw + sx) * 4;
+                if src.rgba[s_off + 3] < 128 {
+                    continue;
+                }
+                let dst_x = rect.x as usize + x;
+                let dst_y = rect.y as usize + y;
+                if dst_x < fw && dst_y < frame.height as usize {
+                    let d_off = (dst_y * fw + dst_x) * 4;
+                    frame.rgba[d_off..d_off + 4].copy_from_slice(&[
+                        src.rgba[s_off],
+                        src.rgba[s_off + 1],
+                        src.rgba[s_off + 2],
+                        255,
+                    ]);
+                }
+            }
+        }
+        // Bright gold inner bevel (dark groove d=1..=2, bright gold d=3..=5: luma ~160, R-G = 25).
+        let rx0 = rect.x;
+        let ry0 = rect.y;
+        let rx1 = rect.x + rect.width;
+        let ry1 = rect.y + rect.height;
+        for y in ry0..ry1.min(frame.height) {
+            for x in rx0..rx1.min(frame.width) {
+                let dx = (x - rx0).min(rx1 - 1 - x);
+                let dy = (y - ry0).min(ry1 - 1 - y);
+                let d = dx.min(dy);
+                let px = if (1..=2).contains(&d) {
+                    Some([14u8, 14, 16, 255])
+                } else if (3..=5).contains(&d) {
+                    Some([185u8, 160, 82, 255])
+                } else {
+                    None
+                };
+                if let Some(color) = px {
+                    let off = (y as usize * fw + x as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&color);
+                }
+            }
+        }
+        let br_cell = grid.cell_rect(slot.col + slot.cols - 1, slot.row + slot.rows - 1);
+        overlay_gold_deferred_medallion(frame, br_cell);
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn synth_tabula_6_socket_2x3(width: u32, height: u32) -> FrameSnapshot {
+        let w = width as usize;
+        let h = height as usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        let wf = width as f32;
+        let hf = height as f32;
+        let sockets = [
+            (0.35f32, 0.25f32),
+            (0.65, 0.25),
+            (0.35, 0.50),
+            (0.65, 0.50),
+            (0.35, 0.75),
+            (0.65, 0.75),
+        ];
+        for y in 0..h {
+            let ny = (y as f32 + 0.5) / hf;
+            for x in 0..w {
+                let nx = (x as f32 + 0.5) / wf;
+                let inside = (0.01..=0.99).contains(&nx) && (0.01..=0.99).contains(&ny);
+                if !inside {
+                    continue;
+                }
+                let off = (y * w + x) * 4;
+                // Subtle-contrast shaded tunic with 6 socket rings so an unmasked bright gold
+                // bevel + blinding gold BR medallion dominates primary NCC/Sobel and fails
+                // primary matching, while masked Gold fallback recovers High cleanly.
+                let fold = ((nx - 0.5).abs() * 22.0) + ((ny - 0.5).abs() * 18.0);
+                let base = (70.0 - fold).clamp(40.0, 74.0);
+                let mut rgb = [base as u8, (base * 0.96) as u8, (base * 0.90) as u8];
+                for &(sx, sy) in &sockets {
+                    let dx = (nx - sx) * wf;
+                    let dy = (ny - sy) * hf;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist <= 6.5 {
+                        rgb = [18, 20, 26];
+                    } else if dist <= 10.5 {
+                        rgb = [104, 102, 96];
+                    }
+                }
+                rgba[off..off + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+        }
+        FrameSnapshot {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn synth_fullframe_crimson_omen_1x1(width: u32, height: u32) -> FrameSnapshot {
+        let img_w = width as usize;
+        let img_h = height as usize;
+        let mut rgba = vec![0u8; img_w * img_h * 4];
+        let wf = width as f32;
+        let hf = height as f32;
+        for row_y in 0..img_h {
+            let ny = (row_y as f32 + 0.5) / hf;
+            for col_x in 0..img_w {
+                let nx = (col_x as f32 + 0.5) / wf;
+                if !(0.04..=0.96).contains(&nx) || !(0.04..=0.96).contains(&ny) {
+                    continue;
+                }
+                let off = (row_y * img_w + col_x) * 4;
+                // Dark crimson Omen talisman body filling the slot border so an unmasked gold
+                // inner bevel + gold BR medallion breaks primary matching, while masked Gold
+                // fallback recovers High confidence cleanly.
+                let pat = ((ny * std::f32::consts::TAU * 2.5).sin() * 0.5 + 0.5)
+                    * ((nx * std::f32::consts::TAU * 2.0).cos() * 0.5 + 0.5);
+                let red = (95.0 + 125.0 * pat).clamp(0.0, 255.0) as u8;
+                let green = (14.0 + 38.0 * pat).clamp(0.0, 255.0) as u8;
+                let blue = (18.0 + 32.0 * pat).clamp(0.0, 255.0) as u8;
+                rgba[off..off + 4].copy_from_slice(&[red, green, blue, 255]);
+            }
+        }
+        FrameSnapshot {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn deferred_gold_reappeared_1x1_and_multicell_recover_full_color() {
+        let omen_red = synth_fullframe_crimson_omen_1x1(70, 70);
+        let orb_blue = synth_vivid_colorful_icon(1, 70, 70);
+        let tabula_2x3 = synth_tabula_6_socket_2x3(140, 210);
+        let rival_2x3 = synth_vivid_multicell_art(140, 210, 1);
+
+        let size_2x3 = ItemSlotSize { cols: 2, rows: 3 };
+        let bank = PreparedIconBank::new(
+            vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "omen-of-crimson-rite".to_owned(),
+                    name: "Omen of Crimson Rite".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: omen_red.clone(),
+                })
+                .expect("omen red")
+                .with_is_stackable(true),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "sapphire-distractor".to_owned(),
+                    name: "Sapphire Distractor".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: orb_blue,
+                })
+                .expect("orb blue"),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "tabula-rasa-6s".to_owned(),
+                    name: "Tabula Rasa".to_owned(),
+                    slot_size: size_2x3,
+                    image: tabula_2x3.clone(),
+                })
+                .expect("tabula 2x3")
+                .with_is_unique(true),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "rival-armour-2x3".to_owned(),
+                    name: "Rival Armour".to_owned(),
+                    slot_size: size_2x3,
+                    image: rival_2x3,
+                })
+                .expect("rival 2x3"),
+            ],
+            true,
+        );
+        let cfg = IconMatchConfig::default();
+
+        let (mut frame, grid, analysis) =
+            make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1), (2, 0, 2, 3)]);
+        let slot_1x1 = analysis.preliminary_slots[0];
+        let slot_2x3 = analysis.preliminary_slots[1];
+        stamp_gold_reappeared_item(&mut frame, &grid, slot_1x1, &omen_red);
+        stamp_gold_reappeared_item(&mut frame, &grid, slot_2x3, &tabula_2x3);
+
+        // Both slots must classify as Gold medallion + Gold bevel (and never Silver).
+        assert_eq!(
+            detect_deferred_medallion(&frame, &grid, slot_1x1),
+            Some(DeferredMedallionKind::Gold)
+        );
+        assert!(detect_inner_bevel(
+            &frame,
+            slot_1x1.rect,
+            grid.cell_w,
+            grid.cell_h,
+            true
+        ));
+        assert_eq!(
+            detect_deferred_medallion(&frame, &grid, slot_2x3),
+            Some(DeferredMedallionKind::Gold)
+        );
+        assert!(detect_inner_bevel(
+            &frame,
+            slot_2x3.rect,
+            grid.cell_w,
+            grid.cell_h,
+            true
+        ));
+
+        // Verify the Gold fallback path itself recovers High confidence even when primary fails.
+        let gold_1x1_out = try_match_gold_deferred_ritual_slot(
+            &frame,
+            slot_1x1,
+            SlotTint::Blue,
+            true,
+            bank.templates(),
+            bank.omen_index(),
+            &cfg,
+        );
+        match gold_1x1_out {
+            SlotMatchOutcome::Matched(m) => {
+                assert_eq!(m.canonical_id, "omen-of-crimson-rite");
+                assert_eq!(m.visual_confidence, VisualConfidence::High);
+            }
+            other => panic!("expected Gold 1x1 High match, got {other:?}"),
+        }
+        let gold_2x3_out = try_match_gold_deferred_ritual_slot(
+            &frame,
+            slot_2x3,
+            SlotTint::Unknown,
+            true,
+            bank.templates(),
+            bank.omen_index(),
+            &cfg,
+        );
+        match gold_2x3_out {
+            SlotMatchOutcome::Matched(m) => {
+                assert_eq!(m.canonical_id, "tabula-rasa-6s");
+                assert_eq!(m.visual_confidence, VisualConfidence::High);
+            }
+            other => panic!("expected Gold 2x3 High match, got {other:?}"),
+        }
+
+        // Primary unmasked pass must fail on both gold-beveled + gold-medallion slots so
+        // `segment_and_match_ritual_slots_with_bank` genuinely exercises the Gold fallback path.
+        assert!(
+            match_slot_icon_in_frame(
+                &frame,
+                slot_1x1.rect,
+                ItemSlotSize::ONE_BY_ONE,
+                bank.templates(),
+                &cfg,
+            )
+            .is_none(),
+            "primary unmasked pass must fail on gold-beveled + gold-medallion 1x1 slot"
+        );
+        assert!(
+            match_slot_icon_in_frame(&frame, slot_2x3.rect, size_2x3, bank.templates(), &cfg,)
+                .is_none(),
+            "primary unmasked pass must fail on gold-beveled + gold-medallion 2x3 slot"
+        );
+
+        // Full pipeline must recover both slots as buyable (`is_deferred == false`), High
+        // confidence, preserving `StackRead::Known(1)` on 1x1 and `NoDigits` on 2x3.
+        let mut cell_stacks = [[StackRead::NoDigits; 10]; 12];
+        cell_stacks[0][0] = StackRead::Known(1);
+        let tiled = segment_and_match_ritual_slots_with_bank(
+            &frame,
+            &grid,
+            &analysis,
+            &bank,
+            &cfg,
+            &cell_stacks,
+        );
+        let rec_1x1 = tiled
+            .iter()
+            .find(|t| t.slot.col == 0 && t.slot.row == 0)
+            .expect("1x1 slot");
+        let m1 = rec_1x1.icon_match.as_ref().expect("1x1 gold match");
+        assert_eq!(m1.canonical_id, "omen-of-crimson-rite");
+        assert_eq!(m1.visual_confidence, VisualConfidence::High);
+        assert!(!rec_1x1.is_deferred);
+        assert_eq!(rec_1x1.stack, StackRead::Known(1));
+
+        let rec_2x3 = tiled
+            .iter()
+            .find(|t| t.slot.col == 2 && t.slot.row == 0)
+            .expect("2x3 slot");
+        let m2 = rec_2x3.icon_match.as_ref().expect("2x3 gold match");
+        assert_eq!(m2.canonical_id, "tabula-rasa-6s");
+        assert_eq!(m2.visual_confidence, VisualConfidence::High);
+        assert!(!rec_2x3.is_deferred);
+        assert_eq!(rec_2x3.stack, StackRead::NoDigits);
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        clippy::too_many_lines
+    )]
+    fn deferred_gold_omen_stage2_ignores_masked_medallion_pixels() {
+        // Build two 1x1 Omen twins that are identical everywhere EXCEPT inside the widened BR
+        // medallion exclusion zone (`x >= 42 && y >= 44` in 70px space -> `x >= 14 && y >= 14`
+        // in 24px template space). Pixels in the `14..16` L-band are inside `PreparedIcon.mask`
+        // (template preparation masks `>= 16`) so `OmenDoppelgangerIndex` sees >= 6 distinguishing
+        // pixels there — all of which MUST be skipped once `build_deferred_padded_masks` masks
+        // the BR medallion!
+        let mut omen_gold_br = synth_omen_twin([150, 148, 146]);
+        // Give the shared body vivid non-grey saturation outside BR so `live_mask_avg_sat >= 22`.
+        for y in 0..70usize {
+            for x in 0..70usize {
+                let off = (y * 70 + x) * 4;
+                if omen_gold_br.rgba[off + 3] < 128 {
+                    continue;
+                }
+                let l = f32::from(omen_gold_br.rgba[off]);
+                omen_gold_br.rgba[off] = (l * 1.10).clamp(0.0, 255.0) as u8;
+                omen_gold_br.rgba[off + 1] = (l * 0.72).clamp(0.0, 255.0) as u8;
+                omen_gold_br.rgba[off + 2] = (l * 0.55).clamp(0.0, 255.0) as u8;
+            }
+        }
+        let mut omen_cyan_br = omen_gold_br.clone();
+
+        // Only diverge inside `x in 42..64, y in 44..64` (all inside widened `x>=14, y>=14` mask).
+        for y in 44..64usize {
+            for x in 42..64usize {
+                let off = (y * 70 + x) * 4;
+                omen_gold_br.rgba[off..off + 4].copy_from_slice(&[235, 200, 60, 255]);
+                omen_cyan_br.rgba[off..off + 4].copy_from_slice(&[25, 205, 235, 255]);
+            }
+        }
+        let distractor = synth_vivid_colorful_icon(1, 70, 70);
+
+        let bank = PreparedIconBank::new(
+            vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "omen-of-br-gold".to_owned(),
+                    name: "Omen of BR Gold".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: omen_gold_br.clone(),
+                })
+                .expect("omen gold br"),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "omen-of-br-cyan".to_owned(),
+                    name: "Omen of BR Cyan".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: omen_cyan_br,
+                })
+                .expect("omen cyan br"),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "distractor-blue".to_owned(),
+                    name: "Distractor Blue".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: distractor,
+                })
+                .expect("distractor"),
+            ],
+            true,
+        );
+
+        let nbrs = bank.omen_index().neighbors_of(0);
+        assert_eq!(nbrs.len(), 1, "twins must be indexed as Omen doppelgangers");
+        let pair = bank.omen_index().pair(nbrs[0].1);
+        assert!(
+            pair.pixels.len() >= OMEN_MIN_INFORMATIVE_PIXELS,
+            "pair must have >= 6 distinguishing pixels in the 14..16 BR band, got {}",
+            pair.pixels.len()
+        );
+
+        let (mut frame, grid, analysis) = make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+        let slot = analysis.preliminary_slots[0];
+        stamp_gold_reappeared_item(&mut frame, &grid, slot, &omen_gold_br);
+
+        let cfg = IconMatchConfig::default();
+        let outcome = try_match_gold_deferred_ritual_slot(
+            &frame,
+            slot,
+            SlotTint::Blue,
+            true,
+            bank.templates(),
+            bank.omen_index(),
+            &cfg,
+        );
+        match outcome {
+            SlotMatchOutcome::AmbiguousOmens(indices) => {
+                let mut ids: Vec<&str> = indices
+                    .iter()
+                    .map(|&i| bank.templates()[i].canonical_id.as_str())
+                    .collect();
+                ids.sort_unstable();
+                assert_eq!(ids, vec!["omen-of-br-cyan", "omen-of-br-gold"]);
+            }
+            other => panic!(
+                "Stage-2 must skip masked BR medallion pixels and return AmbiguousOmens, got {other:?}"
+            ),
+        }
+
+        // Full pipeline must ALSO override any false unmasked primary match with the authoritative
+        // masked Gold outcome (never emitting a single false Omen winner!).
+        let cell_stacks = [[StackRead::NoDigits; 10]; 12];
+        let tiled = segment_and_match_ritual_slots_with_bank(
+            &frame,
+            &grid,
+            &analysis,
+            &bank,
+            &cfg,
+            &cell_stacks,
+        );
+        assert_eq!(tiled.len(), 1);
+        assert!(
+            tiled[0].icon_match.is_none(),
+            "full pipeline must override unmasked primary match on Gold deferred Omen twins, got {:?}",
+            tiled[0].icon_match
+        );
+        assert_eq!(
+            tiled[0].ambiguous_omen_ids,
+            vec!["omen-of-br-cyan", "omen-of-br-gold"]
+        );
+        assert!(!tiled[0].is_deferred);
     }
 }
