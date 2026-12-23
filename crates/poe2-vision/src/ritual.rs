@@ -2181,12 +2181,138 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+/// Minimum pairwise grayscale NCC on shared mask for flagging a non-Omen or outside twin
+/// during Ritual-only deferred-item greyscale matching.
+const DEFERRED_GREYSCALE_TWIN_NCC: f32 = 0.72;
+
+/// Computes the grayscale NCC between two same-dimension templates on their shared interior mask,
+/// returning `None` if overlap is `< 24` pixels, `< 45%` of `min(mask_a, mask_b)`, or either
+/// template has luma std `< 4.0` on the intersection.
+#[allow(clippy::cast_precision_loss)]
+fn masked_greyscale_intersection_ncc(tmpl_a: &PreparedIcon, tmpl_b: &PreparedIcon) -> Option<f32> {
+    if tmpl_a.width != tmpl_b.width || tmpl_a.height != tmpl_b.height {
+        return None;
+    }
+    let len = (tmpl_a.width as usize) * (tmpl_a.height as usize);
+    let mut inter_count = 0usize;
+    let mut sum_a = 0.0f32;
+    let mut sum_b = 0.0f32;
+    for px_idx in 0..len {
+        if tmpl_a.mask[px_idx] && tmpl_b.mask[px_idx] {
+            let ga = 0.299 * tmpl_a.rgb[px_idx][0]
+                + 0.587 * tmpl_a.rgb[px_idx][1]
+                + 0.114 * tmpl_a.rgb[px_idx][2];
+            let gb = 0.299 * tmpl_b.rgb[px_idx][0]
+                + 0.587 * tmpl_b.rgb[px_idx][1]
+                + 0.114 * tmpl_b.rgb[px_idx][2];
+            sum_a += ga;
+            sum_b += gb;
+            inter_count += 1;
+        }
+    }
+    let min_mask = tmpl_a.mask_count.min(tmpl_b.mask_count);
+    if inter_count < OMEN_MIN_MASK_INTERSECTION || (inter_count as f32) < 0.45 * min_mask {
+        return None;
+    }
+
+    let count_f = inter_count as f32;
+    let mean_a = sum_a / count_f;
+    let mean_b = sum_b / count_f;
+    let mut var_a = 0.0f32;
+    let mut var_b = 0.0f32;
+    let mut cov = 0.0f32;
+    for px_idx in 0..len {
+        if tmpl_a.mask[px_idx] && tmpl_b.mask[px_idx] {
+            let da = (0.299 * tmpl_a.rgb[px_idx][0]
+                + 0.587 * tmpl_a.rgb[px_idx][1]
+                + 0.114 * tmpl_a.rgb[px_idx][2])
+                - mean_a;
+            let db = (0.299 * tmpl_b.rgb[px_idx][0]
+                + 0.587 * tmpl_b.rgb[px_idx][1]
+                + 0.114 * tmpl_b.rgb[px_idx][2])
+                - mean_b;
+            var_a += da * da;
+            var_b += db * db;
+            cov += da * db;
+        }
+    }
+    if (var_a / count_f).sqrt() < 4.0 || (var_b / count_f).sqrt() < 4.0 {
+        return None;
+    }
+    Some((cov / (var_a * var_b).sqrt()).clamp(-1.0, 1.0))
+}
+
+/// Precomputes per-template greyscale-twin veto flags for Ritual deferred-item luminance matching
+/// using pre-built `(cols, rows)` buckets.
+///
+/// Marks a template vetoed if any other distinct-`canonical_id` template in the same `slot_size`
+/// bucket shares identical art or reaches masked greyscale intersection NCC `>= 0.72`, EXCEPT when
+/// the pair is already covered by `omen_index` (both `1x1` Omens). If an Omen has BOTH an
+/// `omen_index` neighbor (`>= 0.80`) AND an outside twin (`0.72..0.80`), it is vetoed so deferred
+/// fallback returns `Unmatched` rather than an incomplete `AmbiguousOmens` range.
+fn compute_deferred_greyscale_twin_veto_with_buckets(
+    templates: &[PreparedIcon],
+    omen_index: &OmenDoppelgangerIndex,
+    buckets: &[Vec<usize>; ALL_SLOT_SIZES.len()],
+) -> Vec<bool> {
+    let mut veto = vec![false; templates.len()];
+    if templates.len() < 2 {
+        return veto;
+    }
+
+    for bucket in buckets {
+        for pos_a in 0..bucket.len() {
+            let i = bucket[pos_a];
+            let tmpl_i = &templates[i];
+            for &j in &bucket[(pos_a + 1)..] {
+                let tmpl_j = &templates[j];
+                if tmpl_i.canonical_id == tmpl_j.canonical_id {
+                    continue;
+                }
+                let i_covered = tmpl_i.is_omen_template()
+                    && omen_index.neighbors_of(i).iter().any(|&(nbr, _)| nbr == j);
+                let j_covered = tmpl_j.is_omen_template()
+                    && omen_index.neighbors_of(j).iter().any(|&(nbr, _)| nbr == i);
+                if (i_covered && j_covered) || (veto[i] && veto[j]) {
+                    continue;
+                }
+                let is_twin = tmpl_i.has_same_art(tmpl_j)
+                    || masked_greyscale_intersection_ncc(tmpl_i, tmpl_j)
+                        .is_some_and(|ncc| ncc >= DEFERRED_GREYSCALE_TWIN_NCC);
+                if is_twin {
+                    if !i_covered {
+                        veto[i] = true;
+                    }
+                    if !j_covered {
+                        veto[j] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    veto
+}
+
+/// Non-bank convenience wrapper that builds `(cols, rows)` buckets once on demand.
+fn compute_deferred_greyscale_twin_veto(
+    templates: &[PreparedIcon],
+    omen_index: &OmenDoppelgangerIndex,
+) -> Vec<bool> {
+    if templates.len() < 2 {
+        return vec![false; templates.len()];
+    }
+    let mut buckets: [Vec<usize>; ALL_SLOT_SIZES.len()] = std::array::from_fn(|_| Vec::new());
+    for (idx, tmpl) in templates.iter().enumerate() {
+        if let Some(bi) = all_slot_size_index(tmpl.slot_size.cols, tmpl.slot_size.rows) {
+            buckets[bi].push(idx);
+        }
+    }
+    compute_deferred_greyscale_twin_veto_with_buckets(templates, omen_index, &buckets)
+}
+
 impl OmenDoppelgangerIndex {
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        clippy::too_many_lines
-    )]
+    #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn build(templates: &[PreparedIcon]) -> Self {
         let omen_indices: Vec<usize> = templates
             .iter()
@@ -2215,54 +2341,9 @@ impl OmenDoppelgangerIndex {
                     continue;
                 }
 
-                let mut inter_count = 0usize;
-                let mut sum_a = 0.0f32;
-                let mut sum_b = 0.0f32;
-                for px_idx in 0..(width * height) {
-                    if tmpl_a.mask[px_idx] && tmpl_b.mask[px_idx] {
-                        let ga = 0.299 * tmpl_a.rgb[px_idx][0]
-                            + 0.587 * tmpl_a.rgb[px_idx][1]
-                            + 0.114 * tmpl_a.rgb[px_idx][2];
-                        let gb = 0.299 * tmpl_b.rgb[px_idx][0]
-                            + 0.587 * tmpl_b.rgb[px_idx][1]
-                            + 0.114 * tmpl_b.rgb[px_idx][2];
-                        sum_a += ga;
-                        sum_b += gb;
-                        inter_count += 1;
-                    }
-                }
-                let min_mask = tmpl_a.mask_count.min(tmpl_b.mask_count);
-                if inter_count < OMEN_MIN_MASK_INTERSECTION
-                    || (inter_count as f32) < 0.45 * min_mask
-                {
+                let Some(gray_ncc) = masked_greyscale_intersection_ncc(tmpl_a, tmpl_b) else {
                     continue;
-                }
-
-                let count_f = inter_count as f32;
-                let mean_a = sum_a / count_f;
-                let mean_b = sum_b / count_f;
-                let mut var_a = 0.0f32;
-                let mut var_b = 0.0f32;
-                let mut cov = 0.0f32;
-                for px_idx in 0..(width * height) {
-                    if tmpl_a.mask[px_idx] && tmpl_b.mask[px_idx] {
-                        let da = (0.299 * tmpl_a.rgb[px_idx][0]
-                            + 0.587 * tmpl_a.rgb[px_idx][1]
-                            + 0.114 * tmpl_a.rgb[px_idx][2])
-                            - mean_a;
-                        let db = (0.299 * tmpl_b.rgb[px_idx][0]
-                            + 0.587 * tmpl_b.rgb[px_idx][1]
-                            + 0.114 * tmpl_b.rgb[px_idx][2])
-                            - mean_b;
-                        var_a += da * da;
-                        var_b += db * db;
-                        cov += da * db;
-                    }
-                }
-                if (var_a / count_f).sqrt() < 4.0 || (var_b / count_f).sqrt() < 4.0 {
-                    continue;
-                }
-                let gray_ncc = (cov / (var_a * var_b).sqrt()).clamp(-1.0, 1.0);
+                };
                 if gray_ncc < OMEN_DOPPELGANGER_MIN_GRAY_NCC {
                     continue;
                 }
@@ -3199,6 +3280,155 @@ impl PreparedIcon {
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_precision_loss,
+        clippy::similar_names
+    )]
+    fn score_padded_shift_luma_only(
+        &self,
+        padded_w: usize,
+        padded_gray: &[f32],
+        padded_sobel: &[f32],
+        padded_rgba: &[[u8; 4]],
+        ox: usize,
+        oy: usize,
+        primary_excl: &[bool],
+        sobel_excl: &[bool],
+    ) -> Option<DeferredPatchScore> {
+        let mut count = 0usize;
+        let mut sum_lg = 0.0f32;
+        let mut sum_tg = 0.0f32;
+        let mut sobel_count = 0usize;
+        let mut sum_ls = 0.0f32;
+        let mut sum_ts = 0.0f32;
+
+        for ap in &self.active_pixels {
+            let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+            if !primary_excl.get(pi).copied().unwrap_or(false) {
+                count += 1;
+                sum_lg += padded_gray[pi];
+                sum_tg += ap.gray_norm;
+            }
+            if self.sobel_active && !sobel_excl.get(pi).copied().unwrap_or(false) {
+                sobel_count += 1;
+                sum_ls += padded_sobel[pi];
+                sum_ts += ap.sobel_norm;
+            }
+        }
+        if count < 12 || count * 2 < self.active_pixels.len() {
+            return None;
+        }
+        if self.sobel_active && sobel_count < 12 {
+            return None;
+        }
+
+        let cnt_f = count as f32;
+        let mean_lg = sum_lg / cnt_f;
+        let mean_tg = sum_tg / cnt_f;
+        let scnt_f = sobel_count as f32;
+        let mean_ls = if sobel_count > 0 {
+            sum_ls / scnt_f
+        } else {
+            0.0
+        };
+        let mean_ts = if sobel_count > 0 {
+            sum_ts / scnt_f
+        } else {
+            0.0
+        };
+
+        let mut var_lg = 0.0f32;
+        let mut var_tg = 0.0f32;
+        let mut dot_g = 0.0f32;
+        let mut var_ls = 0.0f32;
+        let mut var_ts = 0.0f32;
+        let mut dot_s = 0.0f32;
+
+        for ap in &self.active_pixels {
+            let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+            if !primary_excl.get(pi).copied().unwrap_or(false) {
+                let dlg = padded_gray[pi] - mean_lg;
+                let dtg = ap.gray_norm - mean_tg;
+                var_lg += dlg * dlg;
+                var_tg += dtg * dtg;
+                dot_g += dlg * dtg;
+            }
+            if self.sobel_active && !sobel_excl.get(pi).copied().unwrap_or(false) {
+                let dls = padded_sobel[pi] - mean_ls;
+                let dts = ap.sobel_norm - mean_ts;
+                var_ls += dls * dls;
+                var_ts += dts * dts;
+                dot_s += dls * dts;
+            }
+        }
+
+        if (var_lg / cnt_f).sqrt() < 4.0 || var_tg <= 1e-6 {
+            return None;
+        }
+        let gray_ncc = (dot_g / (var_lg * var_tg).sqrt()).clamp(-1.0, 1.0);
+        let sobel_ncc = if self.sobel_active {
+            if (var_ls / scnt_f).sqrt() < 4.0 || var_ts <= 1e-6 {
+                0.0
+            } else {
+                (dot_s / (var_ls * var_ts).sqrt()).clamp(-1.0, 1.0)
+            }
+        } else {
+            gray_ncc
+        };
+
+        if self.slot_size != ItemSlotSize::ONE_BY_ONE
+            && !self.has_live_multi_cell_support(
+                padded_w,
+                padded_gray,
+                padded_rgba,
+                ox,
+                oy,
+                Some(primary_excl),
+            )
+        {
+            return None;
+        }
+
+        Some(DeferredPatchScore {
+            score: 0.70 * gray_ncc + 0.30 * sobel_ncc,
+            gray_ncc,
+            ox,
+            oy,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn best_luma_score_across_shifts(
+        &self,
+        padded_w: usize,
+        padded_gray: &[f32],
+        padded_sobel: &[f32],
+        padded_rgba: &[[u8; 4]],
+        primary_excl: &[bool],
+        sobel_excl: &[bool],
+    ) -> Option<DeferredPatchScore> {
+        let mut best: Option<DeferredPatchScore> = None;
+        for oy in 0..=(SHIFT_PAD * 2) {
+            for ox in 0..=(SHIFT_PAD * 2) {
+                if let Some(ps) = self.score_padded_shift_luma_only(
+                    padded_w,
+                    padded_gray,
+                    padded_sobel,
+                    padded_rgba,
+                    ox,
+                    oy,
+                    primary_excl,
+                    sobel_excl,
+                ) && best.is_none_or(|cur| ps.score > cur.score)
+                {
+                    best = Some(ps);
+                }
+            }
+        }
+        best
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn best_score_across_shifts_with_masks(
         &self,
@@ -3231,13 +3461,23 @@ impl PreparedIcon {
     }
 }
 
-/// Pre-indexed bank of [`PreparedIcon`] templates caching `(cols, rows)` buckets and the
-/// `OmenDoppelgangerIndex` once on construction for zero-rebuild scanning across Ritual and Stash.
+#[derive(Debug, Clone, Copy)]
+struct DeferredPatchScore {
+    score: f32,
+    gray_ncc: f32,
+    ox: usize,
+    oy: usize,
+}
+
+/// Pre-indexed bank of [`PreparedIcon`] templates caching `(cols, rows)` buckets, the
+/// `OmenDoppelgangerIndex`, and the deferred greyscale-twin veto table once on construction for
+/// zero-rebuild scanning across Ritual and Stash.
 #[derive(Debug, Clone)]
 pub struct PreparedIconBank {
     templates: Vec<PreparedIcon>,
     omens_complete: bool,
     omen_index: OmenDoppelgangerIndex,
+    greyscale_twin_veto: Vec<bool>,
     buckets: [Vec<usize>; ALL_SLOT_SIZES.len()],
 }
 
@@ -3248,8 +3488,8 @@ impl Default for PreparedIconBank {
 }
 
 impl PreparedIconBank {
-    /// Constructs a [`PreparedIconBank`] from prepared templates, building `(cols, rows)` buckets
-    /// and the `OmenDoppelgangerIndex` once.
+    /// Constructs a [`PreparedIconBank`] from prepared templates, building `(cols, rows)` buckets,
+    /// the `OmenDoppelgangerIndex`, and the deferred greyscale-twin veto table once.
     #[must_use]
     pub fn new(templates: Vec<PreparedIcon>, omens_complete: bool) -> Self {
         let omen_index = OmenDoppelgangerIndex::build(&templates);
@@ -3259,10 +3499,13 @@ impl PreparedIconBank {
                 buckets[bi].push(idx);
             }
         }
+        let greyscale_twin_veto =
+            compute_deferred_greyscale_twin_veto_with_buckets(&templates, &omen_index, &buckets);
         Self {
             templates,
             omens_complete,
             omen_index,
+            greyscale_twin_veto,
             buckets,
         }
     }
@@ -3335,6 +3578,11 @@ impl PreparedIconBank {
     #[inline]
     pub(crate) fn omen_index(&self) -> &OmenDoppelgangerIndex {
         &self.omen_index
+    }
+
+    #[inline]
+    pub(crate) fn greyscale_twin_veto(&self) -> &[bool] {
+        &self.greyscale_twin_veto
     }
 
     /// Shortlists candidate global template indices for `slot_size` using the compact `8x8`
@@ -5700,6 +5948,8 @@ pub struct TiledRitualSlot {
     /// not safely pick a single winner (empty for clean matches and regular unmatched slots).
     pub ambiguous_omen_ids: Vec<String>,
     pub stack: StackRead,
+    /// `true` when this slot was recovered by the post-DP Ritual-only deferred-item fallback.
+    pub is_deferred: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -6150,6 +6400,7 @@ fn solve_profile_dp(
                 icon_match: opt.icon_match.clone(),
                 ambiguous_omen_ids,
                 stack,
+                is_deferred: false,
             });
         }
         cur_pos = usize::from(p.prev_pos);
@@ -6158,6 +6409,927 @@ fn solve_profile_dp(
 
     tiled.sort_unstable_by_key(|t| (t.slot.row, t.slot.col));
     tiled
+}
+
+// ============================================================================
+// 5. Post-DP Ritual-Only Deferred-Item Fallback (Silver Medallion + Dimmed Luma)
+// ============================================================================
+
+const DEFERRED_MEDALLION_SIDE: usize = 14;
+const DEFERRED_MEDALLION_LEN: usize = DEFERRED_MEDALLION_SIDE * DEFERRED_MEDALLION_SIDE;
+
+/// 14x14 reference luma patch of the desaturated silver Ritual deferred-item BR medallion
+/// (`x=42..66, y=44..68` in a 70px `norm_1440` cell from `ritual_favours_full_col0_sample.jpg (0,1)`).
+const DEFERRED_MEDALLION_14X14: [u8; DEFERRED_MEDALLION_LEN] = [
+    27, 23, 32, 45, 35, 44, 82, 87, 48, 12, 8, 23, 55, 45, 22, 21, 25, 37, 43, 85, 88, 83, 99, 58,
+    28, 24, 49, 43, 19, 21, 39, 53, 50, 92, 70, 52, 105, 96, 88, 56, 46, 42, 25, 25, 79, 101, 75,
+    70, 102, 100, 80, 70, 104, 102, 67, 35, 33, 61, 95, 81, 105, 59, 63, 78, 46, 91, 89, 72, 91,
+    44, 46, 82, 74, 69, 101, 97, 94, 90, 90, 96, 83, 42, 93, 62, 43, 89, 48, 73, 91, 109, 68, 46,
+    114, 86, 90, 36, 77, 82, 44, 91, 40, 66, 102, 92, 75, 64, 92, 92, 108, 36, 70, 90, 43, 89, 35,
+    65, 91, 41, 67, 88, 53, 60, 98, 36, 67, 96, 30, 84, 47, 70, 79, 64, 63, 82, 83, 61, 92, 44, 74,
+    88, 12, 71, 69, 70, 66, 65, 95, 93, 88, 43, 87, 54, 90, 74, 9, 36, 87, 83, 47, 22, 86, 114, 51,
+    32, 82, 85, 81, 53, 11, 15, 55, 101, 63, 24, 58, 92, 31, 43, 89, 83, 43, 48, 49, 45, 48, 80,
+    100, 72, 71, 91, 51, 84, 87, 49, 33, 52,
+];
+
+const DEFERRED_MEDALLION_MIN_NCC: f32 = 0.65;
+const DEFERRED_MEDALLION_MAX_ABS_RG: f32 = 10.0;
+const DEFERRED_MEDALLION_MIN_MEAN_LUMA: f32 = 40.0;
+const DEFERRED_MEDALLION_MIN_MAX_LUMA: f32 = 80.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredSlotStyle {
+    has_silver_bevel: bool,
+}
+
+/// Box-averages `frame` over `[x0..x0+rw, y0..y0+rh]` into `14x14` luma and returns its
+/// normalized cross-correlation against the centered `DEFERRED_MEDALLION_14X14` reference.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn sample_medallion_roi_ncc(
+    frame: &FrameSnapshot,
+    x0: u32,
+    y0: u32,
+    rw: u32,
+    rh: u32,
+    ref_centered: &[f32; DEFERRED_MEDALLION_LEN],
+    ref_norm: f32,
+) -> Option<f32> {
+    let fw = frame.width as usize;
+    let fh = frame.height as usize;
+    let scale_x = f64::from(rw) / (DEFERRED_MEDALLION_SIDE as f64);
+    let scale_y = f64::from(rh) / (DEFERRED_MEDALLION_SIDE as f64);
+    let mut patch = [0.0f32; DEFERRED_MEDALLION_LEN];
+    let mut sum_p = 0.0f32;
+
+    for py in 0..DEFERRED_MEDALLION_SIDE {
+        let fy0 = f64::from(y0) + (py as f64) * scale_y;
+        let fy1 = f64::from(y0) + ((py + 1) as f64) * scale_y;
+        let sy0 = (fy0.floor() as usize).min(fh - 1);
+        let sy1 = (fy1.ceil() as usize).clamp(sy0 + 1, fh);
+        for px in 0..DEFERRED_MEDALLION_SIDE {
+            let fx0 = f64::from(x0) + (px as f64) * scale_x;
+            let fx1 = f64::from(x0) + ((px + 1) as f64) * scale_x;
+            let sx0 = (fx0.floor() as usize).min(fw - 1);
+            let sx1 = (fx1.ceil() as usize).clamp(sx0 + 1, fw);
+
+            let mut l_sum = 0.0f32;
+            let cnt = ((sy1 - sy0) * (sx1 - sx0)) as f32;
+            for ry in sy0..sy1 {
+                for rx in sx0..sx1 {
+                    l_sum += pixel_luma(frame_px(frame, rx as u32, ry as u32));
+                }
+            }
+            let val = l_sum / cnt;
+            patch[py * DEFERRED_MEDALLION_SIDE + px] = val;
+            sum_p += val;
+        }
+    }
+
+    let mean_p = sum_p / (DEFERRED_MEDALLION_LEN as f32);
+    let mut var_p = 0.0f32;
+    let mut dot = 0.0f32;
+    for i in 0..DEFERRED_MEDALLION_LEN {
+        let d = patch[i] - mean_p;
+        var_p += d * d;
+        dot += d * ref_centered[i];
+    }
+    if (var_p / (DEFERRED_MEDALLION_LEN as f32)).sqrt() < 4.0 {
+        return None;
+    }
+    Some((dot / (var_p.sqrt() * ref_norm)).clamp(-1.0, 1.0))
+}
+
+/// Detects the desaturated silver bottom-right deferred-item medallion inside `slot`'s
+/// bottom-right cell, rejecting gold medallions and non-deferred items.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn has_deferred_silver_medallion(
+    frame: &FrameSnapshot,
+    grid: &RitualGrid,
+    slot: DetectedSlot,
+) -> bool {
+    if !frame.is_valid() || slot.cols == 0 || slot.rows == 0 {
+        return false;
+    }
+    let br_cell = grid.cell_rect(slot.col + slot.cols - 1, slot.row + slot.rows - 1);
+    let base_x = (f64::from(br_cell.x) + f64::from(br_cell.width) * (42.0 / 70.0)).round() as i32;
+    let base_y = (f64::from(br_cell.y) + f64::from(br_cell.height) * (44.0 / 70.0)).round() as i32;
+    let rw = (f64::from(br_cell.width) * (24.0 / 70.0)).round().max(1.0) as u32;
+    let rh = (f64::from(br_cell.height) * (24.0 / 70.0)).round().max(1.0) as u32;
+
+    let ref_mean: f32 = DEFERRED_MEDALLION_14X14
+        .iter()
+        .map(|&v| f32::from(v))
+        .sum::<f32>()
+        / (DEFERRED_MEDALLION_LEN as f32);
+    let mut ref_centered = [0.0f32; DEFERRED_MEDALLION_LEN];
+    let mut ref_var = 0.0f32;
+    for (i, &v) in DEFERRED_MEDALLION_14X14.iter().enumerate() {
+        let d = f32::from(v) - ref_mean;
+        ref_centered[i] = d;
+        ref_var += d * d;
+    }
+    let ref_norm = ref_var.sqrt();
+    if ref_norm <= 1e-6 {
+        return false;
+    }
+
+    let mut best_ncc = f32::NEG_INFINITY;
+    let mut best_origin = None::<(u32, u32)>;
+
+    for dy in -2i32..=2 {
+        let cand_y = base_y + dy;
+        if cand_y < 0 {
+            continue;
+        }
+        let y0 = cand_y as u32;
+        if y0.saturating_add(rh) > frame.height {
+            continue;
+        }
+        for dx in -2i32..=2 {
+            let cand_x = base_x + dx;
+            if cand_x < 0 {
+                continue;
+            }
+            let x0 = cand_x as u32;
+            if x0.saturating_add(rw) > frame.width {
+                continue;
+            }
+            if let Some(ncc) =
+                sample_medallion_roi_ncc(frame, x0, y0, rw, rh, &ref_centered, ref_norm)
+                && ncc > best_ncc
+            {
+                best_ncc = ncc;
+                best_origin = Some((x0, y0));
+            }
+        }
+    }
+
+    let Some((bx, by)) = best_origin else {
+        return false;
+    };
+    if best_ncc < DEFERRED_MEDALLION_MIN_NCC {
+        return false;
+    }
+
+    let mut abs_rg_sum = 0.0f32;
+    let mut luma_sum = 0.0f32;
+    let mut max_luma = 0.0f32;
+    let count = (rw * rh) as f32;
+    for ry in by..(by + rh) {
+        for rx in bx..(bx + rw) {
+            let p = frame_px(frame, rx, ry);
+            abs_rg_sum += f32::from(p[0].abs_diff(p[1]));
+            let l = pixel_luma(p);
+            luma_sum += l;
+            if l > max_luma {
+                max_luma = l;
+            }
+        }
+    }
+
+    (abs_rg_sum / count) <= DEFERRED_MEDALLION_MAX_ABS_RG
+        && (luma_sum / count) >= DEFERRED_MEDALLION_MIN_MEAN_LUMA
+        && max_luma >= DEFERRED_MEDALLION_MIN_MAX_LUMA
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn rect_luma_and_rg(
+    frame: &FrameSnapshot,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+) -> Option<(f32, f32)> {
+    let x1 = x1.min(frame.width);
+    let y1 = y1.min(frame.height);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let mut luma_sum = 0.0f32;
+    let mut rg_sum = 0.0f32;
+    let mut cnt = 0u32;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let p = frame_px(frame, x, y);
+            luma_sum += pixel_luma(p);
+            rg_sum += f32::from(p[0].abs_diff(p[1]));
+            cnt += 1;
+        }
+    }
+    (cnt > 0).then(|| (luma_sum / (cnt as f32), rg_sum / (cnt as f32)))
+}
+
+fn side_has_silver_bevel(
+    frame: &FrameSnapshot,
+    outer: (u32, u32, u32, u32),
+    inner: (u32, u32, u32, u32),
+) -> bool {
+    let Some((outer_luma, outer_rg)) = rect_luma_and_rg(frame, outer.0, outer.1, outer.2, outer.3)
+    else {
+        return false;
+    };
+    let Some((inner_luma, _)) = rect_luma_and_rg(frame, inner.0, inner.1, inner.2, inner.3) else {
+        return false;
+    };
+    outer_rg <= 12.0 && outer_luma >= 40.0 && (outer_luma - inner_luma) >= 18.0
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn detect_silver_inner_bevel(
+    frame: &FrameSnapshot,
+    slot_rect: Rect,
+    br_cell: Rect,
+    br_x: u32,
+    br_y: u32,
+) -> bool {
+    let rx0 = slot_rect.x;
+    let ry0 = slot_rect.y;
+    let rx1 = slot_rect.x.saturating_add(slot_rect.width).min(frame.width);
+    let ry1 = slot_rect
+        .y
+        .saturating_add(slot_rect.height)
+        .min(frame.height);
+
+    let scale = f64::midpoint(f64::from(br_cell.width), f64::from(br_cell.height)) / 70.0;
+    let d_out_lo = (1.0 * scale).round().max(1.0) as u32;
+    let d_out_hi = (4.0 * scale).round().max(f64::from(d_out_lo)) as u32;
+    let d_in_lo = (7.0 * scale).round().max(f64::from(d_out_hi + 1)) as u32;
+    let d_in_hi = (9.0 * scale).round().max(f64::from(d_in_lo)) as u32;
+    let trim = d_in_hi + 1;
+
+    let mut matching_sides = 0u32;
+    if rx1 > rx0 + 2 * trim
+        && ry1 > ry0 + d_in_hi + 1
+        && side_has_silver_bevel(
+            frame,
+            (rx0 + trim, ry0 + d_out_lo, rx1 - trim, ry0 + d_out_hi + 1),
+            (rx0 + trim, ry0 + d_in_lo, rx1 - trim, ry0 + d_in_hi + 1),
+        )
+    {
+        matching_sides += 1;
+    }
+    let bot_x1 = (rx1.saturating_sub(trim)).min(br_x);
+    if bot_x1 > rx0 + trim + 4
+        && ry1 > ry0 + d_in_hi + 1
+        && side_has_silver_bevel(
+            frame,
+            (rx0 + trim, ry1 - d_out_hi - 1, bot_x1, ry1 - d_out_lo),
+            (rx0 + trim, ry1 - d_in_hi - 1, bot_x1, ry1 - d_in_lo),
+        )
+    {
+        matching_sides += 1;
+    }
+    if ry1 > ry0 + 2 * trim
+        && rx1 > rx0 + d_in_hi + 1
+        && side_has_silver_bevel(
+            frame,
+            (rx0 + d_out_lo, ry0 + trim, rx0 + d_out_hi + 1, ry1 - trim),
+            (rx0 + d_in_lo, ry0 + trim, rx0 + d_in_hi + 1, ry1 - trim),
+        )
+    {
+        matching_sides += 1;
+    }
+    let right_y1 = (ry1.saturating_sub(trim)).min(br_y);
+    if right_y1 > ry0 + trim + 4
+        && rx1 > rx0 + d_in_hi + 1
+        && side_has_silver_bevel(
+            frame,
+            (rx1 - d_out_hi - 1, ry0 + trim, rx1 - d_out_lo, right_y1),
+            (rx1 - d_in_hi - 1, ry0 + trim, rx1 - d_in_lo, right_y1),
+        )
+    {
+        matching_sides += 1;
+    }
+    matching_sides >= 3
+}
+
+/// Verifies that an unmatched Ritual slot exhibits both the silver BR deferred medallion and
+/// desaturated interior foreground art, and detects whether a bright silver inner bevel is present.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn detect_deferred_slot_style(
+    frame: &FrameSnapshot,
+    grid: &RitualGrid,
+    slot: DetectedSlot,
+) -> Option<DeferredSlotStyle> {
+    if !has_deferred_silver_medallion(frame, grid, slot) {
+        return None;
+    }
+
+    let br_cell = grid.cell_rect(slot.col + slot.cols - 1, slot.row + slot.rows - 1);
+    let margin_x = (f64::from(br_cell.width) * (5.0 / 70.0)).round().max(2.0) as u32;
+    let margin_y = (f64::from(br_cell.height) * (5.0 / 70.0)).round().max(2.0) as u32;
+    let rx0 = slot.rect.x;
+    let ry0 = slot.rect.y;
+    let rx1 = slot.rect.x.saturating_add(slot.rect.width).min(frame.width);
+    let ry1 = slot
+        .rect
+        .y
+        .saturating_add(slot.rect.height)
+        .min(frame.height);
+    let left = rx0.saturating_add(margin_x);
+    let top = ry0.saturating_add(margin_y);
+    let right = rx1.saturating_sub(margin_x);
+    let bottom = ry1.saturating_sub(margin_y);
+    if right <= left || bottom <= top {
+        return None;
+    }
+
+    let is_1x1 = slot.cols == 1 && slot.rows == 1;
+    let tl_x = rx0.saturating_add((f64::from(slot.rect.width) * 0.56).round() as u32);
+    let tl_y = ry0.saturating_add((f64::from(slot.rect.height) * 0.38).round() as u32);
+    let br_x = br_cell
+        .x
+        .saturating_add((f64::from(br_cell.width) * (40.0 / 70.0)).floor() as u32);
+    let br_y = br_cell
+        .y
+        .saturating_add((f64::from(br_cell.height) * (42.0 / 70.0)).floor() as u32);
+
+    let mut fg_count = 0u32;
+    let mut desat_count = 0u32;
+    for y in top..bottom {
+        for x in left..right {
+            if (is_1x1 && x < tl_x && y < tl_y) || (x >= br_x && y >= br_y) {
+                continue;
+            }
+            let p = frame_px(frame, x, y);
+            if pixel_luma(p) < 24.0 {
+                continue;
+            }
+            fg_count += 1;
+            let r = i32::from(p[0]);
+            let g = i32::from(p[1]);
+            let b = i32::from(p[2]);
+            let b_diff = b - r.max(g);
+            if (r - g).abs() <= 8 && (-6..=24).contains(&b_diff) {
+                desat_count += 1;
+            }
+        }
+    }
+    if fg_count < 24 || desat_count * 10 < fg_count * 9 {
+        return None;
+    }
+
+    Some(DeferredSlotStyle {
+        has_silver_bevel: detect_silver_inner_bevel(frame, slot.rect, br_cell, br_x, br_y),
+    })
+}
+
+/// Builds live-coordinate `primary_excl` and 8-connected 1px dilated `sobel_excl` masks for
+/// Ritual-only deferred luminance matching (excluding padding, BR medallion, 1x1 TL stack corner,
+/// and optional `BEVEL_MASK2` silver border).
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn build_deferred_padded_masks(
+    tw: u32,
+    th: u32,
+    slot_size: ItemSlotSize,
+    has_silver_bevel: bool,
+) -> (
+    [bool; MULTI_CELL_PADDED_MAX_LEN],
+    [bool; MULTI_CELL_PADDED_MAX_LEN],
+) {
+    let mut primary = [false; MULTI_CELL_PADDED_MAX_LEN];
+    let mut sobel = [false; MULTI_CELL_PADDED_MAX_LEN];
+    let inner_w = tw as usize;
+    let inner_h = th as usize;
+    let pw = inner_w + SHIFT_PAD * 2;
+    let ph = inner_h + SHIFT_PAD * 2;
+    if pw * ph > MULTI_CELL_PADDED_MAX_LEN {
+        return (primary, sobel);
+    }
+
+    let is_1x1 = slot_size == ItemSlotSize::ONE_BY_ONE;
+    let cell_w = (tw as f32) / f32::from(slot_size.cols.max(1));
+    let cell_h = (th as f32) / f32::from(slot_size.rows.max(1));
+    let br_excl_x =
+        (f32::from(slot_size.cols.saturating_sub(1)) * cell_w + cell_w * 0.68).floor() as usize;
+    let br_excl_y =
+        (f32::from(slot_size.rows.saturating_sub(1)) * cell_h + cell_h * 0.68).floor() as usize;
+    let tl_excl_x = ((tw as f32) * 0.56).round() as usize;
+    let tl_excl_y = ((th as f32) * 0.38).round() as usize;
+    let cell_cols_px = inner_w / usize::from(slot_size.cols.max(1));
+    let cell_rows_px = inner_h / usize::from(slot_size.rows.max(1));
+    let bx = ((2 * cell_cols_px) / 24).max(2);
+    let by = ((2 * cell_rows_px) / 24).max(2);
+
+    for py in 0..ph {
+        for px in 0..pw {
+            let outside_inner = px < SHIFT_PAD
+                || px >= SHIFT_PAD + inner_w
+                || py < SHIFT_PAD
+                || py >= SHIFT_PAD + inner_h;
+            let excl = if outside_inner {
+                true
+            } else {
+                let lx = px - SHIFT_PAD;
+                let ly = py - SHIFT_PAD;
+                let in_br = lx >= br_excl_x && ly >= br_excl_y;
+                let in_tl = is_1x1 && lx < tl_excl_x && ly < tl_excl_y;
+                let in_bevel = has_silver_bevel
+                    && (lx < bx || lx + bx >= inner_w || ly < by || ly + by >= inner_h);
+                in_br || in_tl || in_bevel
+            };
+            primary[py * pw + px] = excl;
+        }
+    }
+
+    for py in 0..ph {
+        let row_lo = py.saturating_sub(1);
+        let row_hi = (py + 1).min(ph - 1);
+        for px in 0..pw {
+            if !primary[py * pw + px] {
+                continue;
+            }
+            let col_lo = px.saturating_sub(1);
+            let col_hi = (px + 1).min(pw - 1);
+            for ny in row_lo..=row_hi {
+                for nx in col_lo..=col_hi {
+                    sobel[ny * pw + nx] = true;
+                }
+            }
+        }
+    }
+
+    (primary, sobel)
+}
+
+/// Confirms deferred dimming via OLS linear regression `Y_live = a * Y_template + b` over the
+/// winner's unmasked active pixels (`0.35 <= a <= 0.70`, `-12.0 <= b <= 18.0`).
+#[allow(clippy::cast_precision_loss)]
+fn confirm_deferred_dimming_ols(
+    winner: &PreparedIcon,
+    padded_w: usize,
+    padded_gray: &[f32],
+    ox: usize,
+    oy: usize,
+    primary_excl: &[bool],
+) -> bool {
+    let mut count = 0usize;
+    let mut sum_t = 0.0f32;
+    let mut sum_l = 0.0f32;
+    for ap in &winner.active_pixels {
+        let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+        if primary_excl.get(pi).copied().unwrap_or(false) {
+            continue;
+        }
+        let y_tmpl = 0.299 * ap.rgb[0] + 0.587 * ap.rgb[1] + 0.114 * ap.rgb[2];
+        sum_t += y_tmpl;
+        sum_l += padded_gray[pi];
+        count += 1;
+    }
+    if count < 12 {
+        return false;
+    }
+    let cnt_f = count as f32;
+    let mean_t = sum_t / cnt_f;
+    let mean_l = sum_l / cnt_f;
+    let mut var_t = 0.0f32;
+    let mut cov = 0.0f32;
+    for ap in &winner.active_pixels {
+        let pi = (oy + usize::from(ap.y)) * padded_w + (ox + usize::from(ap.x));
+        if primary_excl.get(pi).copied().unwrap_or(false) {
+            continue;
+        }
+        let dt = (0.299 * ap.rgb[0] + 0.587 * ap.rgb[1] + 0.114 * ap.rgb[2]) - mean_t;
+        let dl = padded_gray[pi] - mean_l;
+        var_t += dt * dt;
+        cov += dt * dl;
+    }
+    if var_t <= 1e-4 {
+        return false;
+    }
+    let slope = cov / var_t;
+    let intercept = mean_l - slope * mean_t;
+    (0.35..=0.70).contains(&slope) && (-12.0..=18.0).contains(&intercept)
+}
+
+/// Attempts luminance-only recovery on a post-DP unmatched Ritual deferred slot (never called on
+/// Stash). Returns `(outcome, winner_is_stackable)`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn try_match_deferred_ritual_slot(
+    norm_1440: &FrameSnapshot,
+    slot: DetectedSlot,
+    style: DeferredSlotStyle,
+    templates: &[PreparedIcon],
+    omen_index: &OmenDoppelgangerIndex,
+    greyscale_twin_veto: &[bool],
+    match_cfg: &IconMatchConfig,
+) -> (SlotMatchOutcome, bool) {
+    let slot_size = slot.slot_size();
+    let (tw, th) = normalized_template_dims(slot_size);
+    let padded_w = (tw as usize) + SHIFT_PAD * 2;
+    let padded_h = (th as usize) + SHIFT_PAD * 2;
+    let padded_len = padded_w * padded_h;
+    if padded_len > MULTI_CELL_PADDED_MAX_LEN {
+        return (SlotMatchOutcome::Unmatched, false);
+    }
+
+    let padded = resample_padded_from_frame(norm_1440, slot.rect, tw, th, SHIFT_PAD);
+    let (padded_gray, padded_sobel) = compute_gray_and_sobel(&padded);
+    let (padded_rgba, _) = padded.rgba.as_chunks::<4>();
+    let (primary_excl, sobel_excl) =
+        build_deferred_padded_masks(tw, th, slot_size, style.has_silver_bevel);
+    let p_slice = &primary_excl[..padded_len];
+    let s_slice = &sobel_excl[..padded_len];
+
+    let mut scored: Vec<(usize, DeferredPatchScore)> = Vec::new();
+    let mut best_idx = None::<usize>;
+    let mut best = DeferredPatchScore {
+        score: f32::NEG_INFINITY,
+        gray_ncc: f32::NEG_INFINITY,
+        ox: 0,
+        oy: 0,
+    };
+
+    for (idx, tmpl) in templates.iter().enumerate() {
+        if tmpl.slot_size != slot_size || tmpl.width != tw || tmpl.height != th {
+            continue;
+        }
+        let Some(ps) = tmpl.best_luma_score_across_shifts(
+            padded_w,
+            &padded_gray,
+            &padded_sobel,
+            padded_rgba,
+            p_slice,
+            s_slice,
+        ) else {
+            continue;
+        };
+        scored.push((idx, ps));
+        if ps.score > best.score {
+            best = ps;
+            best_idx = Some(idx);
+        }
+    }
+
+    let Some(idx) = best_idx else {
+        return (SlotMatchOutcome::Unmatched, false);
+    };
+    let winner = &templates[idx];
+
+    let (min_score, min_gray_ncc, min_margin) = if slot_size == ItemSlotSize::ONE_BY_ONE {
+        (
+            0.72_f32.max(match_cfg.one_by_one.min_score),
+            0.72_f32.max(match_cfg.one_by_one.min_gray_ncc),
+            0.10_f32.max(match_cfg.one_by_one.min_runner_up_margin),
+        )
+    } else {
+        (
+            0.76_f32.max(match_cfg.multi_cell.min_score),
+            0.74_f32.max(match_cfg.multi_cell.min_gray_ncc),
+            0.12_f32.max(match_cfg.multi_cell.min_runner_up_margin),
+        )
+    };
+
+    if best.score < min_score || best.gray_ncc < min_gray_ncc {
+        return (SlotMatchOutcome::Unmatched, false);
+    }
+
+    if !confirm_deferred_dimming_ols(winner, padded_w, &padded_gray, best.ox, best.oy, p_slice) {
+        return (SlotMatchOutcome::Unmatched, false);
+    }
+
+    if greyscale_twin_veto.get(idx).copied().unwrap_or(false) {
+        return (SlotMatchOutcome::Unmatched, false);
+    }
+
+    let distinct_omen_neighbors: Vec<usize> =
+        if slot_size == ItemSlotSize::ONE_BY_ONE && winner.is_omen_template() {
+            omen_index
+                .neighbors_of(idx)
+                .iter()
+                .filter_map(|&(nbr, _)| {
+                    (templates[nbr].canonical_id != winner.canonical_id).then_some(nbr)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    if !distinct_omen_neighbors.is_empty() {
+        if winner.icon_ambiguous
+            || distinct_omen_neighbors
+                .iter()
+                .any(|&nbr| templates[nbr].icon_ambiguous)
+        {
+            return (SlotMatchOutcome::Unmatched, false);
+        }
+        let mut outside_second = f32::NEG_INFINITY;
+        for &(other_idx, other_ps) in &scored {
+            let other_id = templates[other_idx].canonical_id.as_str();
+            if other_id == winner.canonical_id
+                || distinct_omen_neighbors
+                    .iter()
+                    .any(|&nbr| templates[nbr].canonical_id == other_id)
+            {
+                continue;
+            }
+            outside_second = outside_second.max(other_ps.score);
+        }
+        let outside_margin = if outside_second.is_finite() {
+            best.score - outside_second
+        } else {
+            1.0
+        };
+        if outside_margin < min_margin {
+            return (SlotMatchOutcome::Unmatched, false);
+        }
+        let mut ambig = Vec::with_capacity(distinct_omen_neighbors.len() + 1);
+        ambig.push(idx);
+        for nbr in distinct_omen_neighbors {
+            if !ambig.contains(&nbr) {
+                ambig.push(nbr);
+            }
+        }
+        return (SlotMatchOutcome::AmbiguousOmens(ambig), true);
+    }
+
+    if winner.icon_ambiguous {
+        return (SlotMatchOutcome::Unmatched, false);
+    }
+
+    let mut second_score = f32::NEG_INFINITY;
+    for &(other_idx, other_ps) in &scored {
+        if templates[other_idx].canonical_id != winner.canonical_id {
+            second_score = second_score.max(other_ps.score);
+        }
+    }
+    let margin = if second_score.is_finite() {
+        best.score - second_score
+    } else {
+        1.0
+    };
+    if margin < min_margin {
+        return (SlotMatchOutcome::Unmatched, false);
+    }
+
+    (
+        SlotMatchOutcome::Matched(IconMatch {
+            canonical_id: winner.canonical_id.clone(),
+            name: winner.name.clone(),
+            score: best.score,
+            runner_up_margin: margin,
+            effective_margin: margin,
+            visual_confidence: VisualConfidence::Medium,
+            icon_ambiguous: false,
+        }),
+        winner.is_stackable,
+    )
+}
+
+/// Enforces all deferred-slot safety invariants on a slot that already received a match or
+/// `AmbiguousOmens` from the primary pass (e.g. naturally grey deferred items).
+#[allow(clippy::too_many_lines)]
+fn enforce_deferred_invariants_on_existing_slot(
+    slot_item: &mut TiledRitualSlot,
+    templates: &[PreparedIcon],
+    omen_index: &OmenDoppelgangerIndex,
+    twin_veto: &[bool],
+) {
+    let slot_size = slot_item.slot.slot_size();
+    let is_1x1 = slot_size == ItemSlotSize::ONE_BY_ONE;
+    slot_item.is_deferred = true;
+
+    if let Some(mut matched) = slot_item.icon_match.take() {
+        let matched_indices: Vec<usize> = templates
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, tmpl)| {
+                (tmpl.slot_size == slot_size && tmpl.canonical_id == matched.canonical_id)
+                    .then_some(idx)
+            })
+            .collect();
+        if matched_indices.is_empty()
+            || matched_indices
+                .iter()
+                .any(|&idx| twin_veto.get(idx).copied().unwrap_or(false))
+        {
+            return;
+        }
+
+        let distinct_omen_neighbors: Vec<usize> = if is_1x1 {
+            let mut nbrs = Vec::new();
+            for &idx in &matched_indices {
+                if !templates[idx].is_omen_template() {
+                    continue;
+                }
+                for &(nbr, _) in omen_index.neighbors_of(idx) {
+                    if templates[nbr].canonical_id != matched.canonical_id && !nbrs.contains(&nbr) {
+                        nbrs.push(nbr);
+                    }
+                }
+            }
+            nbrs
+        } else {
+            Vec::new()
+        };
+
+        let any_matched_ambig = matched.icon_ambiguous
+            || matched_indices
+                .iter()
+                .any(|&idx| templates[idx].icon_ambiguous);
+
+        if !distinct_omen_neighbors.is_empty() {
+            let any_nbr_ambig = distinct_omen_neighbors
+                .iter()
+                .any(|&nbr| templates[nbr].icon_ambiguous);
+            if any_matched_ambig || any_nbr_ambig {
+                return;
+            }
+            let mut ids = Vec::with_capacity(distinct_omen_neighbors.len() + 1);
+            ids.push(matched.canonical_id);
+            for nbr in distinct_omen_neighbors {
+                ids.push(templates[nbr].canonical_id.clone());
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.len() >= 2 {
+                slot_item.ambiguous_omen_ids = ids;
+                if is_1x1 && slot_item.stack == StackRead::NoDigits {
+                    slot_item.stack = StackRead::Uncertain;
+                }
+            }
+            return;
+        }
+
+        if any_matched_ambig {
+            return;
+        }
+
+        matched.visual_confidence = VisualConfidence::Medium;
+        slot_item.icon_match = Some(matched);
+        if is_1x1
+            && slot_item.stack == StackRead::NoDigits
+            && matched_indices
+                .iter()
+                .any(|&idx| templates[idx].is_stackable)
+        {
+            slot_item.stack = StackRead::Uncertain;
+        }
+        return;
+    }
+
+    if !slot_item.ambiguous_omen_ids.is_empty() {
+        let mut expanded_indices: Vec<usize> = Vec::new();
+        for (idx, tmpl) in templates.iter().enumerate() {
+            if tmpl.slot_size == slot_size
+                && slot_item
+                    .ambiguous_omen_ids
+                    .iter()
+                    .any(|cid| cid == &tmpl.canonical_id)
+            {
+                expanded_indices.push(idx);
+                for &(nb, _) in omen_index.neighbors_of(idx) {
+                    if templates.get(nb).is_some_and(|t| t.slot_size == slot_size) {
+                        expanded_indices.push(nb);
+                    }
+                }
+            }
+        }
+        expanded_indices.sort_unstable();
+        expanded_indices.dedup();
+
+        let has_unsafe = expanded_indices.is_empty()
+            || expanded_indices.iter().any(|&idx| {
+                templates[idx].icon_ambiguous || twin_veto.get(idx).copied().unwrap_or(false)
+            });
+        let mut expanded_ids: Vec<String> = if has_unsafe {
+            Vec::new()
+        } else {
+            expanded_indices
+                .iter()
+                .map(|&idx| templates[idx].canonical_id.clone())
+                .collect()
+        };
+        expanded_ids.sort_unstable();
+        expanded_ids.dedup();
+
+        if expanded_ids.len() < 2 {
+            slot_item.ambiguous_omen_ids.clear();
+        } else {
+            slot_item.ambiguous_omen_ids = expanded_ids;
+            if is_1x1 && slot_item.stack == StackRead::NoDigits {
+                slot_item.stack = StackRead::Uncertain;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_deferred_ritual_fallback(
+    norm_1440: &FrameSnapshot,
+    grid: &RitualGrid,
+    candidates: &[SlotCandidate],
+    tmpl_counts: &[usize; 8],
+    templates: &[PreparedIcon],
+    omen_index: &OmenDoppelgangerIndex,
+    precomputed_twin_veto: Option<&[bool]>,
+    match_cfg: &IconMatchConfig,
+    tiled: &mut [TiledRitualSlot],
+) {
+    let mut owned_twin_veto: Option<Vec<bool>> = None;
+
+    for slot_item in tiled {
+        let slot = slot_item.slot;
+        let already_classified =
+            slot_item.icon_match.is_some() || !slot_item.ambiguous_omen_ids.is_empty();
+
+        if already_classified {
+            if detect_deferred_slot_style(norm_1440, grid, slot).is_none() {
+                continue;
+            }
+            let twin_veto: &[bool] = if let Some(v) = precomputed_twin_veto {
+                v
+            } else {
+                owned_twin_veto
+                    .get_or_insert_with(|| {
+                        compute_deferred_greyscale_twin_veto(templates, omen_index)
+                    })
+                    .as_slice()
+            };
+            enforce_deferred_invariants_on_existing_slot(
+                slot_item, templates, omen_index, twin_veto,
+            );
+            continue;
+        }
+
+        let has_templates =
+            slot_size_index(slot.cols, slot.rows).is_some_and(|si| tmpl_counts[si] > 0);
+        if !has_templates {
+            continue;
+        }
+        let was_match_candidate = candidates.iter().any(|c| {
+            c.should_match
+                && c.col == slot.col
+                && c.row == slot.row
+                && c.w == slot.cols
+                && c.h == slot.rows
+        });
+        if !was_match_candidate {
+            continue;
+        }
+
+        let Some(style) = detect_deferred_slot_style(norm_1440, grid, slot) else {
+            continue;
+        };
+
+        let twin_veto: &[bool] = if let Some(v) = precomputed_twin_veto {
+            v
+        } else {
+            owned_twin_veto
+                .get_or_insert_with(|| compute_deferred_greyscale_twin_veto(templates, omen_index))
+                .as_slice()
+        };
+
+        let (outcome, winner_is_stackable) = try_match_deferred_ritual_slot(
+            norm_1440, slot, style, templates, omen_index, twin_veto, match_cfg,
+        );
+        let is_1x1 = slot.slot_size() == ItemSlotSize::ONE_BY_ONE;
+        match outcome {
+            SlotMatchOutcome::Matched(m) => {
+                slot_item.icon_match = Some(m);
+                slot_item.is_deferred = true;
+                if is_1x1 && slot_item.stack == StackRead::NoDigits && winner_is_stackable {
+                    slot_item.stack = StackRead::Uncertain;
+                }
+            }
+            SlotMatchOutcome::AmbiguousOmens(indices) => {
+                let mut ids: Vec<String> = indices
+                    .iter()
+                    .filter_map(|&ti| templates.get(ti).map(|t| t.canonical_id.clone()))
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.len() >= 2 {
+                    slot_item.ambiguous_omen_ids = ids;
+                    slot_item.is_deferred = true;
+                    if is_1x1 && slot_item.stack == StackRead::NoDigits {
+                        slot_item.stack = StackRead::Uncertain;
+                    }
+                }
+            }
+            SlotMatchOutcome::Unmatched => {}
+        }
+    }
 }
 
 /// Runs template-guided candidate matching and exact 10-bit profile DP tiling using a pre-indexed
@@ -6177,6 +7349,7 @@ pub fn segment_and_match_ritual_slots_with_bank(
         analysis,
         bank.templates(),
         Some(bank.omen_index()),
+        Some(bank.greyscale_twin_veto()),
         match_cfg,
         cell_stacks,
     )
@@ -6203,18 +7376,20 @@ pub fn segment_and_match_ritual_slots_with_analysis(
         analysis,
         templates,
         None,
+        None,
         match_cfg,
         cell_stacks,
     )
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn segment_and_match_ritual_slots_impl(
     norm_1440: &FrameSnapshot,
     grid: &RitualGrid,
     analysis: &RitualGridAnalysis,
     templates: &[PreparedIcon],
     precomputed_omen_index: Option<&OmenDoppelgangerIndex>,
+    precomputed_twin_veto: Option<&[bool]>,
     match_cfg: &IconMatchConfig,
     cell_stacks: &[[StackRead; 10]; 12],
 ) -> Vec<TiledRitualSlot> {
@@ -6335,7 +7510,19 @@ fn segment_and_match_ritual_slots_impl(
         }
     }
 
-    solve_profile_dp(&active, &dp_options, templates, cell_stacks)
+    let mut tiled = solve_profile_dp(&active, &dp_options, templates, cell_stacks);
+    apply_deferred_ritual_fallback(
+        norm_1440,
+        grid,
+        &candidates,
+        &tmpl_counts,
+        templates,
+        omen_index,
+        precomputed_twin_veto,
+        match_cfg,
+        &mut tiled,
+    );
+    tiled
 }
 
 /// Segments and matches all occupied non-occluded Ritual grid slots using template-guided
@@ -12208,5 +13395,1385 @@ mod tests {
         let matched = dense_out.expect("2x2 winner with >= 32 primary pixels must pass");
         assert_eq!(matched.canonical_id, "dense-2x2-winner");
         assert_eq!(matched.visual_confidence, VisualConfidence::High);
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn overlay_silver_deferred_medallion(frame: &mut FrameSnapshot, br_cell: Rect) {
+        let rx = (f64::from(br_cell.x) + f64::from(br_cell.width) * (42.0 / 70.0)).round() as u32;
+        let ry = (f64::from(br_cell.y) + f64::from(br_cell.height) * (44.0 / 70.0)).round() as u32;
+        let rw = (f64::from(br_cell.width) * (24.0 / 70.0)).round().max(1.0) as u32;
+        let rh = (f64::from(br_cell.height) * (24.0 / 70.0)).round().max(1.0) as u32;
+        let fw = frame.width as usize;
+        for y in 0..rh {
+            let py = (((y as f32 + 0.5) / rh as f32) * DEFERRED_MEDALLION_SIDE as f32)
+                .floor()
+                .clamp(0.0, (DEFERRED_MEDALLION_SIDE - 1) as f32) as usize;
+            for x in 0..rw {
+                let px = (((x as f32 + 0.5) / rw as f32) * DEFERRED_MEDALLION_SIDE as f32)
+                    .floor()
+                    .clamp(0.0, (DEFERRED_MEDALLION_SIDE - 1) as f32)
+                    as usize;
+                let v = DEFERRED_MEDALLION_14X14[py * DEFERRED_MEDALLION_SIDE + px];
+                let fx = (rx + x) as usize;
+                let fy = (ry + y) as usize;
+                if fx < fw && fy < frame.height as usize {
+                    let off = (fy * fw + fx) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[v, v, v.saturating_add(2), 255]);
+                }
+            }
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn stamp_deferred_item(
+        frame: &mut FrameSnapshot,
+        grid: &RitualGrid,
+        slot: DetectedSlot,
+        src: &FrameSnapshot,
+        dim_factor: f32,
+        with_silver_bevel: bool,
+        with_medallion: bool,
+    ) {
+        let fw = frame.width as usize;
+        let rect = slot.rect;
+        // Fill slot with dark-blue deferred Ritual background.
+        for y in rect.y..(rect.y + rect.height).min(frame.height) {
+            for x in rect.x..(rect.x + rect.width).min(frame.width) {
+                let off = (y as usize * fw + x as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&[8, 12, 22, 255]);
+            }
+        }
+        // Stamp dimmed + desaturated art (preserving luminance pattern with slight cool cast).
+        let sw = src.width as usize;
+        let sh = src.height as usize;
+        for y in 0..rect.height as usize {
+            let sy = ((y * sh) / (rect.height as usize).max(1)).min(sh - 1);
+            for x in 0..rect.width as usize {
+                let sx = ((x * sw) / (rect.width as usize).max(1)).min(sw - 1);
+                let s_off = (sy * sw + sx) * 4;
+                let alpha = src.rgba[s_off + 3];
+                if alpha < 128 {
+                    continue;
+                }
+                let luma = pixel_luma([
+                    src.rgba[s_off],
+                    src.rgba[s_off + 1],
+                    src.rgba[s_off + 2],
+                    alpha,
+                ]);
+                let dim = (luma * dim_factor).clamp(0.0, 255.0) as u8;
+                let dst_x = rect.x as usize + x;
+                let dst_y = rect.y as usize + y;
+                if dst_x < fw && dst_y < frame.height as usize {
+                    let d_off = (dst_y * fw + dst_x) * 4;
+                    frame.rgba[d_off..d_off + 4].copy_from_slice(&[
+                        dim,
+                        dim,
+                        dim.saturating_add(4),
+                        255,
+                    ]);
+                }
+            }
+        }
+        // Optional silver inner bevel (d = 1..=4 px on all 4 sides).
+        if with_silver_bevel {
+            let rx0 = rect.x;
+            let ry0 = rect.y;
+            let rx1 = rect.x + rect.width;
+            let ry1 = rect.y + rect.height;
+            for y in ry0..ry1.min(frame.height) {
+                for x in rx0..rx1.min(frame.width) {
+                    let dx = (x - rx0).min(rx1 - 1 - x);
+                    let dy = (y - ry0).min(ry1 - 1 - y);
+                    let d = dx.min(dy);
+                    if (1..=4).contains(&d) {
+                        let off = (y as usize * fw + x as usize) * 4;
+                        frame.rgba[off..off + 4].copy_from_slice(&[88, 88, 92, 255]);
+                    }
+                }
+            }
+        }
+        if with_medallion {
+            let br_cell = grid.cell_rect(slot.col + slot.cols - 1, slot.row + slot.rows - 1);
+            overlay_silver_deferred_medallion(frame, br_cell);
+        }
+    }
+
+    fn make_synthetic_ritual_grid_and_analysis(
+        slots: &[(u8, u8, u8, u8)],
+    ) -> (FrameSnapshot, RitualGrid, RitualGridAnalysis) {
+        let cell = 70u32;
+        let ox = 400u32;
+        let oy = 350u32;
+        let grid = RitualGrid {
+            bounds: Rect {
+                x: ox,
+                y: oy,
+                width: cell * u32::from(RITUAL_GRID_COLS),
+                height: cell * u32::from(RITUAL_GRID_ROWS),
+            },
+            origin_x: f64::from(ox),
+            origin_y: f64::from(oy),
+            cell_w: f64::from(cell),
+            cell_h: f64::from(cell),
+            confidence: 1.0,
+        };
+        let fw = 1600u32;
+        let fh = 1200u32;
+        let frame = FrameSnapshot {
+            width: fw,
+            height: fh,
+            rgba: [8u8, 8, 10, 255].repeat((fw * fh) as usize),
+        };
+        let mut occupied = [[false; 10]; 12];
+        let occluded = [[false; 10]; 12];
+        let tints = [[SlotTint::Blue; 10]; 12];
+        let sprite_free_corner = [[false; 10]; 12];
+        let mut seams = SeamTable {
+            vert: [[1.0; 10]; 11],
+            horiz: [[1.0; 9]; 12],
+        };
+        let mut preliminary_slots = Vec::new();
+        for &(c, r, w, h) in slots {
+            for dc in 0..w {
+                for dr in 0..h {
+                    occupied[usize::from(c + dc)][usize::from(r + dr)] = true;
+                    if dc + 1 < w {
+                        seams.vert[usize::from(c + dc)][usize::from(r + dr)] = 0.05;
+                    }
+                    if dr + 1 < h {
+                        seams.horiz[usize::from(c + dc)][usize::from(r + dr)] = 0.05;
+                    }
+                }
+            }
+            preliminary_slots.push(DetectedSlot {
+                col: c,
+                row: r,
+                cols: w,
+                rows: h,
+                rect: grid.span_rect(c, r, w, h),
+                occluded: false,
+            });
+        }
+        let analysis = RitualGridAnalysis {
+            occupied,
+            occluded,
+            tints,
+            sprite_free_corner,
+            seams,
+            preliminary_slots,
+        };
+        (frame, grid, analysis)
+    }
+
+    #[test]
+    fn deferred_medallion_and_bevel_detector_on_real_full_col0_fixture() {
+        let raw = load_fixture_jpg("en/ritual_favours_full_col0_sample.jpg");
+        let (_, norm) = normalize_to_1440(&raw);
+        let grid = locate_ritual_grid(&norm).expect("locate grid in full_col0 fixture");
+
+        let make_1x1 = |c: u8, r: u8| DetectedSlot {
+            col: c,
+            row: r,
+            cols: 1,
+            rows: 1,
+            rect: grid.cell_rect(c, r),
+            occluded: false,
+        };
+
+        // (0,1) is a real reappeared-deferred item with silver medallion + silver inner bevel.
+        let deferred_slot = make_1x1(0, 1);
+        assert!(
+            has_deferred_silver_medallion(&norm, &grid, deferred_slot),
+            "(0,1) must match silver deferred medallion"
+        );
+        let style = detect_deferred_slot_style(&norm, &grid, deferred_slot)
+            .expect("(0,1) must pass full deferred style check");
+        assert!(
+            style.has_silver_bevel,
+            "(0,1) reappeared-deferred slot must detect silver inner bevel"
+        );
+
+        // Gold medallions at (0,0), (0,2), (0,3), (0,4) must be rejected by silver chroma check.
+        for row in [0u8, 2, 3, 4] {
+            assert!(
+                !has_deferred_silver_medallion(&norm, &grid, make_1x1(0, row)),
+                "gold medallion at (0,{row}) must NOT trigger silver deferred detector"
+            );
+        }
+
+        // Non-deferred cells must also return false.
+        for &(c, r) in &[(0u8, 5u8), (1, 0), (2, 0), (3, 1)] {
+            assert!(
+                !has_deferred_silver_medallion(&norm, &grid, make_1x1(c, r)),
+                "non-deferred cell ({c},{r}) must NOT trigger silver deferred detector"
+            );
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn synth_vivid_colorful_icon(kind: u8, w: u32, h: u32) -> FrameSnapshot {
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let cx = (w as f32) * 0.5;
+        let cy = (h as f32) * 0.5;
+        let rx = (w as f32) * 0.44;
+        let ry = (h as f32) * 0.44;
+        for y in 0..h {
+            for x in 0..w {
+                let dx = ((x as f32) - cx) / rx;
+                let dy = ((y as f32) - cy) / ry;
+                let d = (dx * dx + dy * dy).sqrt();
+                if d > 1.0 {
+                    continue;
+                }
+                // Distinct orthogonal luminance patterns per kind so greyscale NCC between kinds is ~0.
+                let px = match kind {
+                    // Vivid crimson/gold horizontal ribbed crest.
+                    0 => {
+                        let pat = ((dy * std::f32::consts::PI * 3.0).sin() * 0.5 + 0.5)
+                            * if dx > 0.0 { 1.0 } else { 0.55 };
+                        [
+                            (195.0 + 60.0 * pat).min(255.0) as u8,
+                            (60.0 + 165.0 * pat).min(255.0) as u8,
+                            10u8,
+                            255,
+                        ]
+                    }
+                    // Vivid sapphire/cyan vertical pillar sigil.
+                    1 => {
+                        let pat = ((dx * std::f32::consts::PI * 3.0).cos() * 0.5 + 0.5)
+                            * if dy < 0.0 { 1.0 } else { 0.50 };
+                        [
+                            12u8,
+                            (70.0 + 150.0 * pat).min(255.0) as u8,
+                            (190.0 + 65.0 * pat).min(255.0) as u8,
+                            255,
+                        ]
+                    }
+                    // Vivid scarlet/magenta diagonal checker relic.
+                    _ => {
+                        let pat = ((((dx + dy) * std::f32::consts::PI * 2.5).sin())
+                            * (((dx - dy) * std::f32::consts::PI * 2.5).cos()))
+                            * 0.5
+                            + 0.5;
+                        [
+                            (200.0 + 55.0 * pat).min(255.0) as u8,
+                            (35.0 + 145.0 * pat).min(255.0) as u8,
+                            (150.0 + 95.0 * pat).min(255.0) as u8,
+                            255,
+                        ]
+                    }
+                };
+                let off = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                rgba[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        FrameSnapshot {
+            width: w,
+            height: h,
+            rgba,
+        }
+    }
+
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn synth_vivid_multicell_art(width: u32, height: u32, variant: u8) -> FrameSnapshot {
+        let w = width as usize;
+        let h = height as usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        let wf = width as f32;
+        let hf = height as f32;
+        for y in 0..h {
+            let ny = (y as f32 + 0.5) / hf;
+            for x in 0..w {
+                let nx = (x as f32 + 0.5) / wf;
+                let off = (y * w + x) * 4;
+                let inside = if variant == 0 {
+                    (0.10..=0.90).contains(&nx) && (0.10..=0.90).contains(&ny)
+                } else {
+                    (0.12..=0.88).contains(&nx) && (0.12..=0.88).contains(&ny)
+                };
+                if !inside {
+                    rgba[off..off + 4].copy_from_slice(&[8, 9, 11, 0]);
+                    continue;
+                }
+                if variant == 0 {
+                    // Horizontal gold/crimson bands + right-half bright emblem.
+                    let pat = ((ny * std::f32::consts::TAU * 3.0).sin() * 0.5 + 0.5)
+                        * if nx > 0.45 { 1.0 } else { 0.45 };
+                    rgba[off..off + 4].copy_from_slice(&[
+                        (190.0 + 65.0 * pat).min(255.0) as u8,
+                        (65.0 + 160.0 * pat).min(255.0) as u8,
+                        10,
+                        255,
+                    ]);
+                } else {
+                    // Orthogonal vertical sapphire stripes + top-half bright crest.
+                    let pat = ((nx * std::f32::consts::TAU * 3.0).cos() * 0.5 + 0.5)
+                        * if ny < 0.50 { 1.0 } else { 0.40 };
+                    rgba[off..off + 4].copy_from_slice(&[
+                        14,
+                        (70.0 + 150.0 * pat).min(255.0) as u8,
+                        (190.0 + 65.0 * pat).min(255.0) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        FrameSnapshot {
+            width,
+            height,
+            rgba,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn deferred_fallback_recovers_1x1_with_and_without_silver_bevel_and_stack_policy() {
+        let vivid_gold = synth_vivid_colorful_icon(0, 70, 70);
+        let vivid_blue = synth_vivid_colorful_icon(1, 70, 70);
+        let vivid_purple = synth_vivid_colorful_icon(2, 70, 70);
+
+        let tmpl_stackable = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "vivid-gold-orb".to_owned(),
+            name: "Vivid Gold Orb".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: vivid_gold.clone(),
+        })
+        .expect("prepare gold")
+        .with_is_stackable(true);
+        let tmpl_unique = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "vivid-purple-ring".to_owned(),
+            name: "Vivid Purple Ring".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: vivid_purple.clone(),
+        })
+        .expect("prepare purple")
+        .with_is_unique(true)
+        .with_is_stackable(false);
+        let tmpl_distractor = PreparedIcon::prepare(&IconTemplate {
+            canonical_id: "vivid-blue-orb".to_owned(),
+            name: "Vivid Blue Orb".to_owned(),
+            slot_size: ItemSlotSize::ONE_BY_ONE,
+            image: vivid_blue,
+        })
+        .expect("prepare blue")
+        .with_is_stackable(true);
+
+        let bank = PreparedIconBank::new(vec![tmpl_stackable, tmpl_unique, tmpl_distractor], true);
+        let cfg = IconMatchConfig::default();
+
+        // (0,0): bevel-free stackable deferred; (2,0): silver-beveled unique deferred.
+        let (mut frame, grid, analysis) =
+            make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1), (2, 0, 1, 1)]);
+        let slot_no_bevel = analysis.preliminary_slots[0];
+        let slot_bevel = analysis.preliminary_slots[1];
+        stamp_deferred_item(
+            &mut frame,
+            &grid,
+            slot_no_bevel,
+            &vivid_gold,
+            0.52,
+            false,
+            true,
+        );
+        stamp_deferred_item(
+            &mut frame,
+            &grid,
+            slot_bevel,
+            &vivid_purple,
+            0.52,
+            true,
+            true,
+        );
+
+        // Verify bevel detector distinguishes both styles accurately.
+        assert_eq!(
+            detect_deferred_slot_style(&frame, &grid, slot_no_bevel),
+            Some(DeferredSlotStyle {
+                has_silver_bevel: false
+            })
+        );
+        assert_eq!(
+            detect_deferred_slot_style(&frame, &grid, slot_bevel),
+            Some(DeferredSlotStyle {
+                has_silver_bevel: true
+            })
+        );
+
+        // Primary RGB matcher must fail on both dimmed desaturated deferred slots.
+        assert!(
+            match_slot_icon_in_frame(
+                &frame,
+                slot_no_bevel.rect,
+                ItemSlotSize::ONE_BY_ONE,
+                bank.templates(),
+                &cfg,
+            )
+            .is_none(),
+            "primary RGB pass must fail on dimmed desaturated bevel-free deferred slot"
+        );
+        assert!(
+            match_slot_icon_in_frame(
+                &frame,
+                slot_bevel.rect,
+                ItemSlotSize::ONE_BY_ONE,
+                bank.templates(),
+                &cfg,
+            )
+            .is_none(),
+            "primary RGB pass must fail on dimmed desaturated beveled deferred slot"
+        );
+
+        let cell_stacks = [[StackRead::NoDigits; 10]; 12];
+        let tiled = segment_and_match_ritual_slots_with_bank(
+            &frame,
+            &grid,
+            &analysis,
+            &bank,
+            &cfg,
+            &cell_stacks,
+        );
+        assert_eq!(tiled.len(), 2);
+
+        let rec_stackable = tiled
+            .iter()
+            .find(|t| t.slot.col == 0 && t.slot.row == 0)
+            .expect("slot (0,0)");
+        let m0 = rec_stackable
+            .icon_match
+            .as_ref()
+            .expect("bevel-free deferred 1x1 must recover");
+        assert_eq!(m0.canonical_id, "vivid-gold-orb");
+        assert_eq!(m0.visual_confidence, VisualConfidence::Medium);
+        assert!(rec_stackable.is_deferred);
+        assert_eq!(
+            rec_stackable.stack,
+            StackRead::Uncertain,
+            "stackable deferred 1x1 with NoDigits must downgrade to Uncertain"
+        );
+
+        let rec_unique = tiled
+            .iter()
+            .find(|t| t.slot.col == 2 && t.slot.row == 0)
+            .expect("slot (2,0)");
+        let m1 = rec_unique
+            .icon_match
+            .as_ref()
+            .expect("beveled deferred 1x1 must recover");
+        assert_eq!(m1.canonical_id, "vivid-purple-ring");
+        assert_eq!(m1.visual_confidence, VisualConfidence::Medium);
+        assert!(rec_unique.is_deferred);
+        assert_eq!(
+            rec_unique.stack,
+            StackRead::NoDigits,
+            "unique deferred 1x1 must keep NoDigits"
+        );
+    }
+
+    #[test]
+    fn deferred_fallback_recovers_multicell_2x1_and_2x2() {
+        let size_2x1 = ItemSlotSize { cols: 2, rows: 1 };
+        let size_2x2 = ItemSlotSize { cols: 2, rows: 2 };
+        let art_2x1 = synth_vivid_multicell_art(140, 70, 0);
+        let art_2x1_rival = synth_vivid_multicell_art(140, 70, 1);
+        let art_2x2 = synth_vivid_multicell_art(140, 140, 0);
+        let art_2x2_rival = synth_vivid_multicell_art(140, 140, 1);
+
+        let templates = vec![
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "deferred-belt-2x1".to_owned(),
+                name: "Deferred Belt".to_owned(),
+                slot_size: size_2x1,
+                image: art_2x1.clone(),
+            })
+            .expect("2x1 target"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "rival-belt-2x1".to_owned(),
+                name: "Rival Belt".to_owned(),
+                slot_size: size_2x1,
+                image: art_2x1_rival,
+            })
+            .expect("2x1 rival"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "deferred-helm-2x2".to_owned(),
+                name: "Deferred Helm".to_owned(),
+                slot_size: size_2x2,
+                image: art_2x2.clone(),
+            })
+            .expect("2x2 target"),
+            PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "rival-helm-2x2".to_owned(),
+                name: "Rival Helm".to_owned(),
+                slot_size: size_2x2,
+                image: art_2x2_rival,
+            })
+            .expect("2x2 rival"),
+        ];
+        let bank = PreparedIconBank::new(templates, true);
+        let cfg = IconMatchConfig::default();
+
+        let (mut frame, grid, analysis) =
+            make_synthetic_ritual_grid_and_analysis(&[(0, 0, 2, 1), (3, 0, 2, 2)]);
+        let s_2x1 = analysis.preliminary_slots[0];
+        let s_2x2 = analysis.preliminary_slots[1];
+        stamp_deferred_item(&mut frame, &grid, s_2x1, &art_2x1, 0.52, false, true);
+        stamp_deferred_item(&mut frame, &grid, s_2x2, &art_2x2, 0.52, true, true);
+
+        let cell_stacks = [[StackRead::NoDigits; 10]; 12];
+        let tiled = segment_and_match_ritual_slots_with_bank(
+            &frame,
+            &grid,
+            &analysis,
+            &bank,
+            &cfg,
+            &cell_stacks,
+        );
+        let r_2x1 = tiled
+            .iter()
+            .find(|t| t.slot.col == 0 && t.slot.row == 0)
+            .expect("2x1 slot");
+        assert!(r_2x1.is_deferred);
+        assert_eq!(
+            r_2x1.icon_match.as_ref().map(|m| m.canonical_id.as_str()),
+            Some("deferred-belt-2x1")
+        );
+        assert_eq!(
+            r_2x1.icon_match.as_ref().map(|m| m.visual_confidence),
+            Some(VisualConfidence::Medium)
+        );
+
+        let r_2x2 = tiled
+            .iter()
+            .find(|t| t.slot.col == 3 && t.slot.row == 0)
+            .expect("2x2 slot");
+        assert!(r_2x2.is_deferred);
+        assert_eq!(
+            r_2x2.icon_match.as_ref().map(|m| m.canonical_id.as_str()),
+            Some("deferred-helm-2x2")
+        );
+        assert_eq!(
+            r_2x2.icon_match.as_ref().map(|m| m.visual_confidence),
+            Some(VisualConfidence::Medium)
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn deferred_fallback_safety_negative_cases() {
+        let cfg = IconMatchConfig::default();
+        let cell_stacks = [[StackRead::NoDigits; 10]; 12];
+
+        // Helper to tint an Omen twin into a vivid bright crimson/gold palette so primary RGB pass
+        // always fails when dimmed+desaturated, while preserving high arch contrast (no 255 clip).
+        let vivid_omen_twin = |core_rgb: [u8; 3]| -> FrameSnapshot {
+            let mut img = synth_omen_twin(core_rgb);
+            for y in 0..70usize {
+                for x in 0..70usize {
+                    let off = (y * 70 + x) * 4;
+                    if img.rgba[off + 3] < 128 {
+                        continue;
+                    }
+                    let dist = ((x as f32 - 35.0).powi(2) + (y as f32 - 35.0).powi(2)).sqrt();
+                    if dist >= 13.0 {
+                        let base = f32::from(img.rgba[off]);
+                        img.rgba[off] = (base * 1.20 + 35.0).clamp(0.0, 255.0) as u8;
+                        img.rgba[off + 1] = (base * 0.85).clamp(0.0, 255.0) as u8;
+                        img.rgba[off + 2] = 10;
+                    }
+                }
+            }
+            img
+        };
+
+        // 1. Unpriced grey item WITHOUT medallion -> rejected by medallion gate.
+        {
+            let art = synth_vivid_colorful_icon(0, 70, 70);
+            let bank = PreparedIconBank::new(
+                vec![
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "gold-orb".to_owned(),
+                        name: "Gold Orb".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: art.clone(),
+                    })
+                    .expect("prep"),
+                ],
+                true,
+            );
+            let (mut frame, grid, analysis) =
+                make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+            stamp_deferred_item(
+                &mut frame,
+                &grid,
+                analysis.preliminary_slots[0],
+                &art,
+                0.52,
+                false,
+                false,
+            );
+            let tiled = segment_and_match_ritual_slots_with_bank(
+                &frame,
+                &grid,
+                &analysis,
+                &bank,
+                &cfg,
+                &cell_stacks,
+            );
+            assert!(tiled[0].icon_match.is_none());
+            assert!(!tiled[0].is_deferred);
+        }
+
+        // 2. Deferred 1x1 Omen with omen_index doppelganger -> returns AmbiguousOmens (NOT single Omen!).
+        {
+            let omen_red_img = vivid_omen_twin([250, 115, 15]);
+            let omen_cyan_img = vivid_omen_twin([20, 185, 250]);
+            let distractor = synth_vivid_colorful_icon(1, 70, 70);
+            let bank = PreparedIconBank::new(
+                vec![
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "omen-of-erasure".to_owned(),
+                        name: "Omen of Erasure".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: omen_red_img.clone(),
+                    })
+                    .expect("omen a")
+                    .with_is_stackable(true),
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "omen-of-exaltation".to_owned(),
+                        name: "Omen of Exaltation".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: omen_cyan_img,
+                    })
+                    .expect("omen b")
+                    .with_is_stackable(true),
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "distractor-orb".to_owned(),
+                        name: "Distractor Orb".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: distractor,
+                    })
+                    .expect("distractor"),
+                ],
+                true,
+            );
+            assert!(
+                !bank.greyscale_twin_veto()[0] && !bank.greyscale_twin_veto()[1],
+                "pure omen_index doppelganger pair must NOT be vetoed"
+            );
+            let (mut frame, grid, analysis) =
+                make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+            stamp_deferred_item(
+                &mut frame,
+                &grid,
+                analysis.preliminary_slots[0],
+                &omen_red_img,
+                0.52,
+                false,
+                true,
+            );
+            let tiled = segment_and_match_ritual_slots_with_bank(
+                &frame,
+                &grid,
+                &analysis,
+                &bank,
+                &cfg,
+                &cell_stacks,
+            );
+            assert!(
+                tiled[0].icon_match.is_none(),
+                "deferred doppelganger Omen must never emit single Omen match"
+            );
+            assert_eq!(
+                tiled[0].ambiguous_omen_ids,
+                vec![
+                    "omen-of-erasure".to_owned(),
+                    "omen-of-exaltation".to_owned()
+                ]
+            );
+            assert!(tiled[0].is_deferred);
+            assert_eq!(tiled[0].stack, StackRead::Uncertain);
+        }
+
+        // 3. Deferred 1x1 Omen with BOTH an omen_index neighbor (>=0.80) AND an outside 0.72..0.80
+        //    twin -> vetoed to Unmatched rather than emitting an incomplete AmbiguousOmens range.
+        {
+            let omen_red_img = vivid_omen_twin([250, 115, 15]);
+            let omen_cyan_img = vivid_omen_twin([20, 185, 250]);
+            // Perturb luminance on a small bottom-left patch so masked gray NCC vs omen_a falls in 0.72..0.80.
+            let mut omen_outside_img = omen_red_img.clone();
+            for y in 44..54usize {
+                for x in 20..30usize {
+                    let off = (y * 70 + x) * 4;
+                    if omen_outside_img.rgba[off + 3] == 255 {
+                        omen_outside_img.rgba[off] = 220;
+                        omen_outside_img.rgba[off + 1] = 210;
+                        omen_outside_img.rgba[off + 2] = 40;
+                    }
+                }
+            }
+            let t_a = PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-alpha".to_owned(),
+                name: "Omen of Alpha".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: omen_red_img.clone(),
+            })
+            .expect("a");
+            let t_b = PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-beta".to_owned(),
+                name: "Omen of Beta".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: omen_cyan_img,
+            })
+            .expect("b");
+            let t_out = PreparedIcon::prepare(&IconTemplate {
+                canonical_id: "omen-of-outside".to_owned(),
+                name: "Omen of Outside".to_owned(),
+                slot_size: ItemSlotSize::ONE_BY_ONE,
+                image: omen_outside_img,
+            })
+            .expect("outside");
+            let ncc_out = masked_greyscale_intersection_ncc(&t_a, &t_out).expect("ncc");
+            assert!(
+                (DEFERRED_GREYSCALE_TWIN_NCC..OMEN_DOPPELGANGER_MIN_GRAY_NCC).contains(&ncc_out),
+                "expected outside Omen twin NCC in 0.72..0.80, got {ncc_out}"
+            );
+            let bank = PreparedIconBank::new(vec![t_a, t_b, t_out], true);
+            assert!(
+                bank.greyscale_twin_veto()[0],
+                "Omen with both omen_index neighbor and 0.72..0.80 outside twin must be vetoed"
+            );
+
+            let (mut frame, grid, analysis) =
+                make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+            stamp_deferred_item(
+                &mut frame,
+                &grid,
+                analysis.preliminary_slots[0],
+                &omen_red_img,
+                0.52,
+                false,
+                true,
+            );
+            let tiled = segment_and_match_ritual_slots_with_bank(
+                &frame,
+                &grid,
+                &analysis,
+                &bank,
+                &cfg,
+                &cell_stacks,
+            );
+            assert!(tiled[0].icon_match.is_none());
+            assert_eq!(tiled[0].ambiguous_omen_ids, Vec::<String>::new());
+            assert!(!tiled[0].is_deferred);
+        }
+
+        // 4. Deferred non-Omen color-twin pair (gray NCC >= 0.72) -> vetoed (Unmatched).
+        {
+            let rune_a = synth_vivid_colorful_icon(0, 70, 70);
+            let mut rune_b = rune_a.clone();
+            // Same luminance pattern with swapped vivid hue so gray NCC ~= 0.90+, non-Omen color twin.
+            for px in rune_b.rgba.as_chunks_mut::<4>().0 {
+                if px[3] >= 128 {
+                    let l = pixel_luma(*px);
+                    px[0] = 12;
+                    px[1] = (l * 1.15).clamp(40.0, 255.0) as u8;
+                    px[2] = (l * 1.40).clamp(80.0, 255.0) as u8;
+                }
+            }
+            let bank = PreparedIconBank::new(
+                vec![
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "fire-rune".to_owned(),
+                        name: "Fire Rune".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: rune_a.clone(),
+                    })
+                    .expect("rune a"),
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "cold-rune".to_owned(),
+                        name: "Cold Rune".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: rune_b,
+                    })
+                    .expect("rune b"),
+                ],
+                true,
+            );
+            assert!(
+                bank.greyscale_twin_veto()[0] && bank.greyscale_twin_veto()[1],
+                "non-Omen color-twin pair must be vetoed for deferred matching"
+            );
+            let (mut frame, grid, analysis) =
+                make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+            stamp_deferred_item(
+                &mut frame,
+                &grid,
+                analysis.preliminary_slots[0],
+                &rune_a,
+                0.52,
+                false,
+                true,
+            );
+            let tiled = segment_and_match_ritual_slots_with_bank(
+                &frame,
+                &grid,
+                &analysis,
+                &bank,
+                &cfg,
+                &cell_stacks,
+            );
+            assert!(tiled[0].icon_match.is_none());
+            assert!(!tiled[0].is_deferred);
+        }
+
+        // 5. Deferred icon_ambiguous template -> vetoed (Unmatched).
+        {
+            let art = synth_vivid_colorful_icon(0, 70, 70);
+            let bank = PreparedIconBank::new(
+                vec![
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "shared-tier-orb".to_owned(),
+                        name: "Shared Tier Orb".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: art.clone(),
+                    })
+                    .expect("prep")
+                    .with_icon_ambiguous(true),
+                ],
+                true,
+            );
+            let (mut frame, grid, analysis) =
+                make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+            stamp_deferred_item(
+                &mut frame,
+                &grid,
+                analysis.preliminary_slots[0],
+                &art,
+                0.52,
+                false,
+                true,
+            );
+            let tiled = segment_and_match_ritual_slots_with_bank(
+                &frame,
+                &grid,
+                &analysis,
+                &bank,
+                &cfg,
+                &cell_stacks,
+            );
+            assert!(tiled[0].icon_match.is_none());
+            assert!(!tiled[0].is_deferred);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn deferred_primary_matched_grey_item_enforces_deferred_invariants() {
+        let cfg = IconMatchConfig::default();
+        let cell_stacks = [[StackRead::NoDigits; 10]; 12];
+
+        // Naturally neutral-grey 1x1 icon (low saturation, mid luma ~70..175) so a 0.52x dimmed
+        // deferred live slot still keeps color_l1 <= 0.28 and matches as High in the primary pass.
+        let mut grey_art = vec![0u8; 70 * 70 * 4];
+        for y in 0..70usize {
+            for x in 0..70usize {
+                let dx = (x as f32 - 35.0) / 30.0;
+                let dy = (y as f32 - 35.0) / 30.0;
+                if dx * dx + dy * dy > 1.0 {
+                    continue;
+                }
+                let pat = ((dy * std::f32::consts::PI * 3.0).sin() * 0.5 + 0.5)
+                    * if dx > 0.0 { 1.0 } else { 0.45 };
+                let v = (55.0 + 115.0 * pat).clamp(40.0, 185.0) as u8;
+                let off = (y * 70 + x) * 4;
+                grey_art[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let grey_img = FrameSnapshot {
+            width: 70,
+            height: 70,
+            rgba: grey_art,
+        };
+        let distractor = synth_vivid_colorful_icon(1, 70, 70);
+
+        let bank = PreparedIconBank::new(
+            vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "natural-grey-currency".to_owned(),
+                    name: "Natural Grey Currency".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: grey_img.clone(),
+                })
+                .expect("grey")
+                .with_is_stackable(true),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "blue-distractor".to_owned(),
+                    name: "Blue Distractor".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: distractor,
+                })
+                .expect("distractor"),
+            ],
+            true,
+        );
+
+        let (mut frame, grid, analysis) = make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+        let slot = analysis.preliminary_slots[0];
+        stamp_deferred_item(&mut frame, &grid, slot, &grey_img, 0.52, false, true);
+
+        // Confirm the primary RGB pass actually matches this naturally-grey deferred item as High.
+        let primary = match_slot_icon_in_frame(
+            &frame,
+            slot.rect,
+            ItemSlotSize::ONE_BY_ONE,
+            bank.templates(),
+            &cfg,
+        )
+        .expect("naturally grey item should match in primary pass");
+        assert_eq!(primary.canonical_id, "natural-grey-currency");
+        assert_eq!(primary.visual_confidence, VisualConfidence::High);
+
+        // Post-DP deferred invariant enforcement must mark is_deferred, downgrade to Medium,
+        // and mark stackable NoDigits as Uncertain.
+        let tiled = segment_and_match_ritual_slots_with_bank(
+            &frame,
+            &grid,
+            &analysis,
+            &bank,
+            &cfg,
+            &cell_stacks,
+        );
+        assert!(tiled[0].is_deferred);
+        let m = tiled[0].icon_match.as_ref().expect("kept as Medium");
+        assert_eq!(m.canonical_id, "natural-grey-currency");
+        assert_eq!(m.visual_confidence, VisualConfidence::Medium);
+        assert_eq!(tiled[0].stack, StackRead::Uncertain);
+
+        // If the primary-matched deferred template is icon_ambiguous, deferred enforcement drops it.
+        let ambig_bank = PreparedIconBank::new(
+            vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "natural-grey-tiered".to_owned(),
+                    name: "Natural Grey Tiered".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: grey_img,
+                })
+                .expect("grey ambig")
+                .with_icon_ambiguous(true),
+            ],
+            true,
+        );
+        let tiled_ambig = segment_and_match_ritual_slots_with_bank(
+            &frame,
+            &grid,
+            &analysis,
+            &ambig_bank,
+            &cfg,
+            &cell_stacks,
+        );
+        assert!(tiled_ambig[0].is_deferred);
+        assert!(tiled_ambig[0].icon_match.is_none());
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn deferred_ambiguous_omens_rejects_icon_ambiguous_members() {
+        let cfg = IconMatchConfig::default();
+        let cell_stacks = [[StackRead::NoDigits; 10]; 12];
+
+        let vivid_omen = |core_rgb: [u8; 3]| -> FrameSnapshot {
+            let mut img = synth_omen_twin(core_rgb);
+            for y in 0..70usize {
+                for x in 0..70usize {
+                    let off = (y * 70 + x) * 4;
+                    if img.rgba[off + 3] < 128 {
+                        continue;
+                    }
+                    let dist = ((x as f32 - 35.0).powi(2) + (y as f32 - 35.0).powi(2)).sqrt();
+                    if dist >= 13.0 {
+                        let base = f32::from(img.rgba[off]);
+                        img.rgba[off] = (base * 1.20 + 35.0).clamp(0.0, 255.0) as u8;
+                        img.rgba[off + 1] = (base * 0.85).clamp(0.0, 255.0) as u8;
+                        img.rgba[off + 2] = 10;
+                    }
+                }
+            }
+            img
+        };
+
+        let omen_red = vivid_omen([250, 115, 15]);
+        let omen_cyan = vivid_omen([20, 185, 250]);
+
+        // Both Omens marked icon_ambiguous -> deferred AmbiguousOmens must reject to Unmatched.
+        let bank_both = PreparedIconBank::new(
+            vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "omen-of-ambig-a".to_owned(),
+                    name: "Omen of Ambig A".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: omen_red.clone(),
+                })
+                .expect("a")
+                .with_icon_ambiguous(true),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "omen-of-ambig-b".to_owned(),
+                    name: "Omen of Ambig B".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: omen_cyan.clone(),
+                })
+                .expect("b")
+                .with_icon_ambiguous(true),
+            ],
+            true,
+        );
+        let (mut frame, grid, analysis) = make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+        stamp_deferred_item(
+            &mut frame,
+            &grid,
+            analysis.preliminary_slots[0],
+            &omen_red,
+            0.52,
+            false,
+            true,
+        );
+        let tiled = segment_and_match_ritual_slots_with_bank(
+            &frame,
+            &grid,
+            &analysis,
+            &bank_both,
+            &cfg,
+            &cell_stacks,
+        );
+        assert!(tiled[0].icon_match.is_none());
+        assert_eq!(tiled[0].ambiguous_omen_ids, Vec::<String>::new());
+
+        // Only neighbor marked icon_ambiguous -> must also reject to Unmatched.
+        let bank_nbr_only = PreparedIconBank::new(
+            vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "omen-of-clean-a".to_owned(),
+                    name: "Omen of Clean A".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: omen_red,
+                })
+                .expect("clean a"),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "omen-of-ambig-nbr".to_owned(),
+                    name: "Omen of Ambig Nbr".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: omen_cyan,
+                })
+                .expect("ambig nbr")
+                .with_icon_ambiguous(true),
+            ],
+            true,
+        );
+        let tiled_nbr = segment_and_match_ritual_slots_with_bank(
+            &frame,
+            &grid,
+            &analysis,
+            &bank_nbr_only,
+            &cfg,
+            &cell_stacks,
+        );
+        assert!(tiled_nbr[0].icon_match.is_none());
+        assert_eq!(tiled_nbr[0].ambiguous_omen_ids, Vec::<String>::new());
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn deferred_duplicate_canonical_id_does_not_poison_margin_or_emit_singleton_ambiguous_omens() {
+        let cfg = IconMatchConfig::default();
+        let cell_stacks = [[StackRead::NoDigits; 10]; 12];
+
+        // (a) Duplicate identical non-Omen template loaded twice with the SAME canonical_id
+        //     must NOT zero out the runner-up margin.
+        {
+            let gold = synth_vivid_colorful_icon(0, 70, 70);
+            let distractor = synth_vivid_colorful_icon(1, 70, 70);
+            let make_gold = || {
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "dup-gold-orb".to_owned(),
+                    name: "Dup Gold Orb".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: gold.clone(),
+                })
+                .expect("gold")
+                .with_is_stackable(true)
+            };
+            let bank = PreparedIconBank::new(
+                vec![
+                    make_gold(),
+                    make_gold(),
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "blue-rival".to_owned(),
+                        name: "Blue Rival".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: distractor,
+                    })
+                    .expect("rival"),
+                ],
+                true,
+            );
+            let (mut frame, grid, analysis) =
+                make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+            stamp_deferred_item(
+                &mut frame,
+                &grid,
+                analysis.preliminary_slots[0],
+                &gold,
+                0.52,
+                false,
+                true,
+            );
+            let tiled = segment_and_match_ritual_slots_with_bank(
+                &frame,
+                &grid,
+                &analysis,
+                &bank,
+                &cfg,
+                &cell_stacks,
+            );
+            let m = tiled[0]
+                .icon_match
+                .as_ref()
+                .expect("duplicate canonical_id template must still match");
+            assert_eq!(m.canonical_id, "dup-gold-orb");
+            assert_eq!(m.visual_confidence, VisualConfidence::Medium);
+            assert!(tiled[0].is_deferred);
+        }
+
+        // (b) Two Omen templates with the SAME canonical_id (distinct art variants) must NOT
+        //     produce a 1-element AmbiguousOmens.
+        {
+            let vivid_omen = |core_rgb: [u8; 3]| -> FrameSnapshot {
+                let mut img = synth_omen_twin(core_rgb);
+                for y in 0..70usize {
+                    for x in 0..70usize {
+                        let off = (y * 70 + x) * 4;
+                        if img.rgba[off + 3] < 128 {
+                            continue;
+                        }
+                        let dist = ((x as f32 - 35.0).powi(2) + (y as f32 - 35.0).powi(2)).sqrt();
+                        if dist >= 13.0 {
+                            let base = f32::from(img.rgba[off]);
+                            img.rgba[off] = (base * 1.20 + 35.0).clamp(0.0, 255.0) as u8;
+                            img.rgba[off + 1] = (base * 0.85).clamp(0.0, 255.0) as u8;
+                            img.rgba[off + 2] = 10;
+                        }
+                    }
+                }
+                img
+            };
+            let omen_v1 = vivid_omen([250, 115, 15]);
+            let omen_v2 = vivid_omen([20, 185, 250]);
+            let distractor = synth_vivid_colorful_icon(1, 70, 70);
+            let bank = PreparedIconBank::new(
+                vec![
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "omen-of-same-id".to_owned(),
+                        name: "Omen of Same ID".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: omen_v1.clone(),
+                    })
+                    .expect("v1")
+                    .with_is_stackable(true),
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "omen-of-same-id".to_owned(),
+                        name: "Omen of Same ID".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: omen_v2,
+                    })
+                    .expect("v2")
+                    .with_is_stackable(true),
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "blue-distractor".to_owned(),
+                        name: "Blue Distractor".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: distractor,
+                    })
+                    .expect("dist"),
+                ],
+                true,
+            );
+            let (mut frame, grid, analysis) =
+                make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+            stamp_deferred_item(
+                &mut frame,
+                &grid,
+                analysis.preliminary_slots[0],
+                &omen_v1,
+                0.52,
+                false,
+                true,
+            );
+            let tiled = segment_and_match_ritual_slots_with_bank(
+                &frame,
+                &grid,
+                &analysis,
+                &bank,
+                &cfg,
+                &cell_stacks,
+            );
+            assert_eq!(
+                tiled[0].ambiguous_omen_ids,
+                Vec::<String>::new(),
+                "same-ID Omen variants must never emit a 1-element AmbiguousOmens"
+            );
+            let m = tiled[0]
+                .icon_match
+                .as_ref()
+                .expect("same-ID Omen variants must resolve as single deferred match");
+            assert_eq!(m.canonical_id, "omen-of-same-id");
+            assert_eq!(m.visual_confidence, VisualConfidence::Medium);
+            assert!(tiled[0].is_deferred);
+            assert_eq!(tiled[0].stack, StackRead::Uncertain);
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn deferred_primary_ambiguous_omens_expands_direct_neighbors_and_checks_ambiguity() {
+        // A & B have muted grey colors (primary pass emits AmbiguousOmens([A, B])), while C has
+        // identical greyscale luminance profile (NCC == 1.0) with vivid red/orange tint (dropped
+        // by primary pass RGB-score filter).
+        let omen_a = synth_omen_twin([145, 143, 149]);
+        let omen_b = synth_omen_twin([143, 147, 149]);
+        let mut omen_c = omen_a.clone();
+        for px in omen_c.rgba.as_chunks_mut::<4>().0 {
+            if px[3] == 0 {
+                continue;
+            }
+            let luma =
+                0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]);
+            px[0] = (luma * 1.55).clamp(0.0, 255.0) as u8;
+            px[1] = (luma * 0.80).clamp(0.0, 255.0) as u8;
+            px[2] = (luma * 0.10).clamp(0.0, 255.0) as u8;
+        }
+        let distractor = synth_vivid_colorful_icon(1, 70, 70);
+
+        let build_bank = |c_ambiguous: bool| {
+            PreparedIconBank::new(
+                vec![
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "omen-of-a".to_owned(),
+                        name: "Omen of A".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: omen_a.clone(),
+                    })
+                    .expect("a")
+                    .with_is_stackable(true),
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "omen-of-b".to_owned(),
+                        name: "Omen of B".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: omen_b.clone(),
+                    })
+                    .expect("b")
+                    .with_is_stackable(true),
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "omen-of-c".to_owned(),
+                        name: "Omen of C".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: omen_c.clone(),
+                    })
+                    .expect("c")
+                    .with_is_stackable(true)
+                    .with_icon_ambiguous(c_ambiguous),
+                    PreparedIcon::prepare(&IconTemplate {
+                        canonical_id: "blue-distractor".to_owned(),
+                        name: "Blue Distractor".to_owned(),
+                        slot_size: ItemSlotSize::ONE_BY_ONE,
+                        image: distractor.clone(),
+                    })
+                    .expect("dist"),
+                ],
+                true,
+            )
+        };
+
+        let (mut frame, grid, analysis) = make_synthetic_ritual_grid_and_analysis(&[(0, 0, 1, 1)]);
+        stamp_deferred_item(
+            &mut frame,
+            &grid,
+            analysis.preliminary_slots[0],
+            &omen_a,
+            0.52,
+            false,
+            true,
+        );
+        let cfg = IconMatchConfig::default();
+        let cell_stacks = [[StackRead::NoDigits; 10]; 12];
+
+        // 1. Clean C must be expanded into the deferred AmbiguousOmens group [A, B, C].
+        let bank_clean = build_bank(false);
+        let tiled_clean = segment_and_match_ritual_slots_with_bank(
+            &frame,
+            &grid,
+            &analysis,
+            &bank_clean,
+            &cfg,
+            &cell_stacks,
+        );
+        assert!(tiled_clean[0].is_deferred);
+        assert!(tiled_clean[0].icon_match.is_none());
+        assert_eq!(
+            tiled_clean[0].ambiguous_omen_ids,
+            vec!["omen-of-a", "omen-of-b", "omen-of-c"]
+        );
+        assert_eq!(tiled_clean[0].stack, StackRead::Uncertain);
+
+        // 2. When expanded neighbor C has `icon_ambiguous == true`, the whole group must drop to
+        // Unmatched instead of emitting an incomplete [A, B] price range.
+        let bank_ambig = build_bank(true);
+        let tiled_ambig = segment_and_match_ritual_slots_with_bank(
+            &frame,
+            &grid,
+            &analysis,
+            &bank_ambig,
+            &cfg,
+            &cell_stacks,
+        );
+        assert!(tiled_ambig[0].is_deferred);
+        assert!(tiled_ambig[0].icon_match.is_none());
+        assert_eq!(tiled_ambig[0].ambiguous_omen_ids, Vec::<String>::new());
     }
 }

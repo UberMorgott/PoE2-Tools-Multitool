@@ -247,7 +247,8 @@ impl RitualModule {
             let slot_size = tiled.slot.slot_size();
             let mut icon_match = tiled.icon_match;
             let mut tier_resolved = false;
-            if slot_size == ItemSlotSize::ONE_BY_ONE
+            if !tiled.is_deferred
+                && slot_size == ItemSlotSize::ONE_BY_ONE
                 && tiled.ambiguous_omen_ids.is_empty()
                 && let Some(ref m) = icon_match
                 && (m.icon_ambiguous || prices.is_icon_ambiguous(&m.canonical_id))
@@ -2526,5 +2527,371 @@ mod tests {
             PriceConfidence::Solid
         );
         assert_eq!(acc_complete.best_known.as_ref().map(|b| b.0), Some(0));
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn deferred_match_never_wins_best_never_promotes_tier_and_shows_uncertain_stack() {
+        use std::collections::HashMap;
+
+        use poe2_vision::ritual::PreparedIconBank;
+
+        const MEDALLION_14X14: [u8; 196] = [
+            27, 23, 32, 45, 35, 44, 82, 87, 48, 12, 8, 23, 55, 45, 22, 21, 25, 37, 43, 85, 88, 83,
+            99, 58, 28, 24, 49, 43, 19, 21, 39, 53, 50, 92, 70, 52, 105, 96, 88, 56, 46, 42, 25,
+            25, 79, 101, 75, 70, 102, 100, 80, 70, 104, 102, 67, 35, 33, 61, 95, 81, 105, 59, 63,
+            78, 46, 91, 89, 72, 91, 44, 46, 82, 74, 69, 101, 97, 94, 90, 90, 96, 83, 42, 93, 62,
+            43, 89, 48, 73, 91, 109, 68, 46, 114, 86, 90, 36, 77, 82, 44, 91, 40, 66, 102, 92, 75,
+            64, 92, 92, 108, 36, 70, 90, 43, 89, 35, 65, 91, 41, 67, 88, 53, 60, 98, 36, 67, 96,
+            30, 84, 47, 70, 79, 64, 63, 82, 83, 61, 92, 44, 74, 88, 12, 71, 69, 70, 66, 65, 95, 93,
+            88, 43, 87, 54, 90, 74, 9, 36, 87, 83, 47, 22, 86, 114, 51, 32, 82, 85, 81, 53, 11, 15,
+            55, 101, 63, 24, 58, 92, 31, 43, 89, 83, 43, 48, 49, 45, 48, 80, 100, 72, 71, 91, 51,
+            84, 87, 49, 33, 52,
+        ];
+
+        let synth_orb = |kind: u8| -> FrameSnapshot {
+            let (w, h) = (70usize, 70usize);
+            let mut rgba = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let dx = (x as f32 - 35.0) / 29.0;
+                    let dy = (y as f32 - 35.0) / 29.0;
+                    let d = (dx * dx + dy * dy).sqrt();
+                    if d > 1.0 {
+                        continue;
+                    }
+                    let px = match kind {
+                        0 => {
+                            let pat = ((dy * std::f32::consts::PI * 3.0).sin() * 0.5 + 0.5)
+                                * if dx > 0.0 { 1.0 } else { 0.55 };
+                            [
+                                (195.0 + 60.0 * pat).min(255.0) as u8,
+                                (60.0 + 165.0 * pat).min(255.0) as u8,
+                                10u8,
+                                255,
+                            ]
+                        }
+                        1 => {
+                            let pat = ((dx * std::f32::consts::PI * 3.0).cos() * 0.5 + 0.5)
+                                * if dy < 0.0 { 1.0 } else { 0.50 };
+                            [
+                                12u8,
+                                (70.0 + 150.0 * pat).min(255.0) as u8,
+                                (190.0 + 65.0 * pat).min(255.0) as u8,
+                                255,
+                            ]
+                        }
+                        _ => {
+                            let pat = (((dx + dy) * std::f32::consts::PI * 2.5).sin()
+                                * ((dx - dy) * std::f32::consts::PI * 2.5).cos())
+                                * 0.5
+                                + 0.5;
+                            [
+                                (200.0 + 55.0 * pat).min(255.0) as u8,
+                                (35.0 + 145.0 * pat).min(255.0) as u8,
+                                (150.0 + 95.0 * pat).min(255.0) as u8,
+                                255,
+                            ]
+                        }
+                    };
+                    let off = (y * w + x) * 4;
+                    rgba[off..off + 4].copy_from_slice(&px);
+                }
+            }
+            FrameSnapshot {
+                width: w as u32,
+                height: h as u32,
+                rgba,
+            }
+        };
+
+        let stamp_cell = |frame: &mut FrameSnapshot,
+                          rect: Rect,
+                          img: &FrameSnapshot,
+                          deferred: bool| {
+            let fw = frame.width as usize;
+            // Keep a 2px margin so real Ritual UI gridlines between adjacent cells remain intact.
+            let pad = 2u32;
+            for y in (rect.y + pad)..(rect.y + rect.height).saturating_sub(pad).min(frame.height) {
+                for x in (rect.x + pad)..(rect.x + rect.width).saturating_sub(pad).min(frame.width)
+                {
+                    let off = (y as usize * fw + x as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[8, 12, 22, 255]);
+                }
+            }
+            for y in pad..(rect.height.saturating_sub(pad)) {
+                let sy = (((y as usize) * img.height as usize) / (rect.height as usize).max(1))
+                    .min(img.height as usize - 1);
+                for x in pad..(rect.width.saturating_sub(pad)) {
+                    let sx = (((x as usize) * img.width as usize) / (rect.width as usize).max(1))
+                        .min(img.width as usize - 1);
+                    let soff = (sy * img.width as usize + sx) * 4;
+                    if img.rgba[soff + 3] < 128 {
+                        continue;
+                    }
+                    let doff =
+                        ((rect.y as usize + y as usize) * fw + (rect.x as usize + x as usize)) * 4;
+                    if deferred {
+                        let luma = 0.299 * f32::from(img.rgba[soff])
+                            + 0.587 * f32::from(img.rgba[soff + 1])
+                            + 0.114 * f32::from(img.rgba[soff + 2]);
+                        let l = (luma * 0.52).clamp(0.0, 255.0) as u8;
+                        frame.rgba[doff..doff + 4].copy_from_slice(&[
+                            l,
+                            l,
+                            l.saturating_add(4),
+                            255,
+                        ]);
+                    } else {
+                        frame.rgba[doff..doff + 4].copy_from_slice(&img.rgba[soff..soff + 4]);
+                    }
+                }
+            }
+            if deferred {
+                let rx = (f64::from(rect.x) + f64::from(rect.width) * (42.0 / 70.0)).round() as u32;
+                let ry =
+                    (f64::from(rect.y) + f64::from(rect.height) * (44.0 / 70.0)).round() as u32;
+                let rw = (f64::from(rect.width) * (24.0 / 70.0)).round().max(1.0) as u32;
+                let rh = (f64::from(rect.height) * (24.0 / 70.0)).round().max(1.0) as u32;
+                for y in 0..rh {
+                    let py = (((y as f32 + 0.5) / rh as f32) * 14.0)
+                        .floor()
+                        .clamp(0.0, 13.0) as usize;
+                    for x in 0..rw {
+                        let px = (((x as f32 + 0.5) / rw as f32) * 14.0)
+                            .floor()
+                            .clamp(0.0, 13.0) as usize;
+                        let v = MEDALLION_14X14[py * 14 + px];
+                        let doff = ((ry + y) as usize * fw + (rx + x) as usize) * 4;
+                        frame.rgba[doff..doff + 4].copy_from_slice(&[
+                            v,
+                            v,
+                            v.saturating_add(2),
+                            255,
+                        ]);
+                    }
+                }
+            }
+        };
+
+        // Load real 1440p Ritual frame so locate_ritual_grid succeeds end-to-end.
+        let raw = load_image_snapshot(&fixture_path("en/ritual_favours_sample.jpg"));
+        let (_, mut frame) = normalize_to_1440(&raw);
+        let grid = locate_ritual_grid(&frame).expect("locate grid");
+
+        let img_expensive = synth_orb(0);
+        let img_normal = synth_orb(1);
+        let img_tiered = synth_orb(2);
+
+        // Stamp into 3 occupied 1x1 cells: (2,0) deferred 500 Ex stackable, (2,5) normal 40 Ex,
+        // (2,7) deferred price-book-ambiguous tiered currency ("exalted").
+        let rect_deferred = grid.cell_rect(2, 0);
+        let rect_normal = grid.cell_rect(2, 5);
+        let rect_tiered = grid.cell_rect(2, 7);
+        stamp_cell(&mut frame, rect_deferred, &img_expensive, true);
+        stamp_cell(&mut frame, rect_normal, &img_normal, false);
+        stamp_cell(&mut frame, rect_tiered, &img_tiered, true);
+
+        let bank = PreparedIconBank::new(
+            vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "expensive-deferred-orb".to_owned(),
+                    name: "Expensive Deferred Orb".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: img_expensive,
+                })
+                .expect("expensive")
+                .with_is_stackable(true),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "normal-solid-orb".to_owned(),
+                    name: "Normal Solid Orb".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: img_normal,
+                })
+                .expect("normal")
+                .with_is_stackable(false),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "exalted".to_owned(),
+                    name: "Exalted Orb".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: img_tiered,
+                })
+                .expect("exalted")
+                .with_is_stackable(true),
+            ],
+            true,
+        );
+
+        let s1 = ItemSlotSize::ONE_BY_ONE;
+        let icons = vec![
+            catalog_entry(
+                "expensive-deferred-orb",
+                "Expensive Deferred Orb",
+                s1,
+                "https://assets.poe.ninja/expensive-deferred.webp",
+            ),
+            catalog_entry(
+                "normal-solid-orb",
+                "Normal Solid Orb",
+                s1,
+                "https://assets.poe.ninja/normal-solid.webp",
+            ),
+            catalog_entry(
+                "exalted",
+                "Exalted Orb",
+                s1,
+                "https://assets.poe.ninja/exalted-shared.webp",
+            ),
+            catalog_entry(
+                "greater-exalted-orb",
+                "Greater Exalted Orb",
+                s1,
+                "https://assets.poe.ninja/exalted-shared.webp",
+            ),
+        ];
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        for (id, name, price) in [
+            ("expensive-deferred-orb", "Expensive Deferred Orb", 500.0),
+            ("normal-solid-orb", "Normal Solid Orb", 40.0),
+            ("exalted", "Exalted Orb", 1.0),
+            ("greater-exalted-orb", "Greater Exalted Orb", 25.0),
+        ] {
+            quotes.insert(
+                id.to_owned(),
+                mock_quote(price, 100.0, PriceConfidence::Solid),
+            );
+            names.insert(id.to_owned(), name.to_owned());
+        }
+        let book = LivePriceBook::new("TestLeague", now_unix_secs(), 100.0, quotes, names, icons)
+            .with_scout_available(true);
+        assert!(book.is_icon_ambiguous("exalted"));
+        assert!(!book.is_icon_ambiguous("expensive-deferred-orb"));
+
+        let module = RitualModule::default();
+        let cfg = OverlayScanConfig {
+            language: GameLanguage::En,
+            display_currency: DisplayCurrency::Exalted,
+            show_unknown_badges: true,
+            show_legend: false,
+            min_display_ex: 1.0,
+        };
+        let (annotations, _) =
+            module.analyze_with_prepared_bank(&frame, &book, &bank, &HashMap::new(), cfg);
+
+        let find_near = |target: Rect| {
+            annotations
+                .iter()
+                .find(|a| {
+                    a.rect.x.abs_diff(target.x) <= 4
+                        && a.rect.y.abs_diff(target.y) <= 4
+                        && a.rect.width.abs_diff(target.width) <= 4
+                })
+                .unwrap_or_else(|| {
+                    panic!("missing annotation near {target:?}; got {annotations:?}")
+                })
+        };
+
+        // 1. Deferred 500 Ex stackable: shows "×?", LowVol confidence, NEVER wins *BEST*.
+        let ann_def = find_near(rect_deferred);
+        assert!(
+            ann_def.badge_text.contains("×?"),
+            "deferred stackable must show ×?, got {:?}",
+            ann_def.badge_text
+        );
+        assert_eq!(ann_def.confidence, PriceConfidence::LowVol);
+        assert_eq!(
+            ann_def.highlight_rank, None,
+            "deferred match must never win *BEST*"
+        );
+
+        // 2. Normal 40 Ex solid match wins *BEST* even though deferred is worth 500 Ex.
+        let ann_norm = find_near(rect_normal);
+        assert_eq!(ann_norm.highlight_rank, Some(1));
+        assert_eq!(ann_norm.confidence, PriceConfidence::Solid);
+
+        // 3. Deferred price-book-ambiguous tiered item is NOT promoted by resolve_tiered_1x1_match
+        //    -> emits "?" with shared-icon tooltip instead of pricing as High.
+        let ann_tier = find_near(rect_tiered);
+        assert_eq!(ann_tier.badge_text, "?");
+        assert_eq!(ann_tier.confidence, PriceConfidence::Unknown);
+        assert_eq!(ann_tier.highlight_rank, None);
+        assert!(
+            ann_tier
+                .tooltip_lines
+                .iter()
+                .any(|l| l.contains("Exalted Orb")),
+            "expected deferred tiered item to match Exalted Orb and be blocked by ambiguity guard, got {:?}",
+            ann_tier.tooltip_lines
+        );
+
+        // 4. Naturally-grey deferred stackable (matches High in primary pass) must STILL be
+        //    downgraded by deferred invariants: shows "×?", LowVol, and NEVER wins *BEST*.
+        let mut grey_rgba = vec![0u8; 70 * 70 * 4];
+        for y in 0..70usize {
+            for x in 0..70usize {
+                let dx = (x as f32 - 35.0) / 29.0;
+                let dy = (y as f32 - 35.0) / 29.0;
+                if dx * dx + dy * dy > 1.0 {
+                    continue;
+                }
+                let pat = ((dy * std::f32::consts::PI * 3.0).sin() * 0.5 + 0.5)
+                    * if dx > 0.0 { 1.0 } else { 0.45 };
+                let v = (55.0 + 115.0 * pat).clamp(40.0, 185.0) as u8;
+                let off = (y * 70 + x) * 4;
+                grey_rgba[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let img_grey = FrameSnapshot {
+            width: 70,
+            height: 70,
+            rgba: grey_rgba,
+        };
+        let mut frame_grey = frame;
+        stamp_cell(&mut frame_grey, rect_deferred, &img_grey, true);
+        let bank_grey = PreparedIconBank::new(
+            vec![
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "expensive-deferred-orb".to_owned(),
+                    name: "Expensive Deferred Orb".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: img_grey,
+                })
+                .expect("grey")
+                .with_is_stackable(true),
+                PreparedIcon::prepare(&IconTemplate {
+                    canonical_id: "normal-solid-orb".to_owned(),
+                    name: "Normal Solid Orb".to_owned(),
+                    slot_size: ItemSlotSize::ONE_BY_ONE,
+                    image: synth_orb(1),
+                })
+                .expect("normal")
+                .with_is_stackable(false),
+            ],
+            true,
+        );
+        let (anns_grey, _) =
+            module.analyze_with_prepared_bank(&frame_grey, &book, &bank_grey, &HashMap::new(), cfg);
+        let ann_grey_def = anns_grey
+            .iter()
+            .find(|a| {
+                a.rect.x.abs_diff(rect_deferred.x) <= 4 && a.rect.y.abs_diff(rect_deferred.y) <= 4
+            })
+            .expect("missing grey deferred annotation");
+        assert!(
+            ann_grey_def.badge_text.contains("×?"),
+            "primary-matched grey deferred stackable must show ×?, got {:?}",
+            ann_grey_def.badge_text
+        );
+        assert_eq!(ann_grey_def.confidence, PriceConfidence::LowVol);
+        assert_eq!(
+            ann_grey_def.highlight_rank, None,
+            "primary-matched grey deferred match must never win *BEST*"
+        );
     }
 }
