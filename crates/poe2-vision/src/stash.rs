@@ -952,11 +952,11 @@ fn detect_stash_12_or_24(
         y += 6;
     }
 
-    let seeds_24 = collect_non_overlapping_seeds(peaks_24, 60, 5);
+    let seeds_24 = collect_non_overlapping_seeds(peaks_24, 29, 5);
     let seeds_12 = collect_non_overlapping_seeds(peaks_12, 60, 5);
 
     let mut out: Vec<DetectedPanelInternal> = Vec::new();
-    let mut cands_24: Vec<(usize, bool, f64, DetectedPanelInternal)> = Vec::new();
+    let mut cands_24: Vec<(usize, bool, bool, f64, DetectedPanelInternal)> = Vec::new();
     for (sx, sy) in seeds_24 {
         if let Some((ox24, oy24, cw24, ch24, gs24)) = refine_regular_grid(
             maps,
@@ -982,10 +982,13 @@ fn detect_stash_12_or_24(
                 let has_above = has_continuing_row(maps, ox24, oy24, 24, 24, cw24, ch24, false);
                 let has_below = has_continuing_row(maps, ox24, oy24, 24, 24, cw24, ch24, true);
                 let outer_rows = usize::from(has_above) + usize::from(has_below);
+                let missing_cols =
+                    !all_cols_have_grid_support(maps, ox24, oy24, 24, 24, cw24, ch24, 2.0);
                 let rect_client = view.to_client_rect(ref_bounds);
                 cands_24.push((
                     outer_rows,
                     has_above,
+                    missing_cols,
                     gs24.score,
                     DetectedPanelInternal {
                         panel: DetectedPanel {
@@ -1007,14 +1010,17 @@ fn detect_stash_12_or_24(
             }
         }
     }
-    // Prefer candidates with no continuing grid rows outside their top/bottom edges so a
-    // row-shifted interior seed cannot suppress the true outer grid boundary.
+    // Prefer candidates with no continuing grid rows outside their top/bottom edges and full
+    // per-column internal horizontal grid support so a row- or column-shifted interior seed
+    // cannot suppress the true outer grid boundary (while keeping fully-filled opaque columns
+    // detectable via soft ranking rather than hard rejection).
     cands_24.sort_unstable_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.3.total_cmp(&a.3))
     });
-    for (_, _, _, cand) in cands_24 {
+    for (_, _, _, _, cand) in cands_24 {
         if out
             .iter()
             .all(|p| !rects_overlap_significantly(p.ref_bounds, cand.ref_bounds))
@@ -1023,7 +1029,7 @@ fn detect_stash_12_or_24(
         }
     }
 
-    let mut cands_12: Vec<(usize, bool, f64, DetectedPanelInternal)> = Vec::new();
+    let mut cands_12: Vec<(usize, bool, bool, f64, DetectedPanelInternal)> = Vec::new();
     for (sx, sy) in seeds_12 {
         if let Some((ox12, oy12, cw12, ch12, gs12)) = refine_regular_grid(
             maps,
@@ -1049,10 +1055,13 @@ fn detect_stash_12_or_24(
                 let has_above = has_continuing_row(maps, ox12, oy12, 12, 12, cw12, ch12, false);
                 let has_below = has_continuing_row(maps, ox12, oy12, 12, 12, cw12, ch12, true);
                 let outer_rows = usize::from(has_above) + usize::from(has_below);
+                let missing_cols =
+                    !all_cols_have_grid_support(maps, ox12, oy12, 12, 12, cw12, ch12, 3.0);
                 let rect_client = view.to_client_rect(ref_bounds);
                 cands_12.push((
                     outer_rows,
                     has_above,
+                    missing_cols,
                     gs12.score,
                     DetectedPanelInternal {
                         panel: DetectedPanel {
@@ -1077,9 +1086,10 @@ fn detect_stash_12_or_24(
     cands_12.sort_unstable_by(|a, b| {
         a.0.cmp(&b.0)
             .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| b.2.total_cmp(&a.2))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.3.total_cmp(&a.3))
     });
-    for (_, _, _, cand) in cands_12 {
+    for (_, _, _, _, cand) in cands_12 {
         if out
             .iter()
             .all(|p| !rects_overlap_significantly(p.ref_bounds, cand.ref_bounds))
@@ -5653,6 +5663,167 @@ mod tests {
             "must select true unshifted y={oy}, got {:?}",
             regular[0].rect_client
         );
+    }
+
+    #[test]
+    fn detect_stash_12_prefers_unshifted_grid_over_higher_scoring_col_shifted_candidate() {
+        let mut frame = blank_frame(2560, 1440);
+        let cell = NOMINAL_CELL_PX_1440;
+        let ox = 414u32;
+        let oy = 205u32;
+        let stride = (frame.width as usize) * 4;
+        let gw = (cell * 12.0).round() as u32;
+        let gh = (cell * 12.0).round() as u32;
+
+        // Draw canonical 12x12 War Spoils grid at (414, 205).
+        draw_grid(&mut frame, ox, oy, 12, 12, cell);
+
+        // Fill col 0 with bright item interiors (reducing dark_frac) while leaving its internal
+        // horizontal dividers slightly dimmer so the +1-col shifted candidate at (484, 205) gets
+        // a higher raw GridScore than the true (414, 205) boundary.
+        let col0_right = ox + cell.round() as u32;
+        for r in 0..12u32 {
+            let ry0 = oy + (f64::from(r) * cell).round() as u32 + 6;
+            let ry1 = oy + (f64::from(r + 1) * cell).round() as u32 - 6;
+            for y in ry0..ry1 {
+                for x in (ox + 6)..(col0_right - 6) {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[92, 74, 62, 255]);
+                }
+            }
+        }
+        // Keep col 0's horizontal gridlines dimmer than empty cols (still >= 3.0 per-px).
+        for r in 1..12u32 {
+            let ly = oy + (f64::from(r) * cell).round() as u32;
+            for x in (ox + 1)..col0_right {
+                let off = (ly as usize) * stride + (x as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&[24, 22, 20, 255]);
+            }
+        }
+
+        // Paint a dark right bezel/chrome strip at col 12 (x = 414 + 12*cell .. 414 + 13*cell)
+        // with a vertical outer line + faint top/bottom chrome edges (so `col_last_h >= 1.8`
+        // passes in `score_regular_grid`, while internal rows 1..11 have no horizontal gridlines).
+        let right_x0 = ox + gw;
+        let right_x1 = ox + (13.0 * cell).round() as u32;
+        for y in oy..=(oy + gh) {
+            for x in (right_x0 + 1)..right_x1 {
+                let off = (y as usize) * stride + (x as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&[8, 8, 10, 255]);
+            }
+            let off = (y as usize) * stride + (right_x1 as usize) * 4;
+            frame.rgba[off..off + 4].copy_from_slice(&[58, 54, 50, 255]);
+        }
+        for ly in [oy, oy + gh] {
+            for x in (right_x0 + 1)..=right_x1 {
+                let off = (ly as usize) * stride + (x as usize) * 4;
+                frame.rgba[off..off + 4].copy_from_slice(&[64, 60, 56, 255]);
+            }
+        }
+
+        let maps = compute_grid_maps(&frame);
+        let shifted_ox = f64::from(ox) + cell;
+        let true_gs =
+            score_regular_grid(&maps, f64::from(ox), f64::from(oy), 12, 12, cell, cell, 0)
+                .expect("true (414, 205) score");
+        let shifted_gs =
+            score_regular_grid(&maps, shifted_ox, f64::from(oy), 12, 12, cell, cell, 0)
+                .expect("shifted (484, 205) score");
+        assert!(
+            shifted_gs.score > true_gs.score,
+            "precondition: shifted (484, 205) must outscore true (414, 205) ({:.2} vs {:.2})",
+            shifted_gs.score,
+            true_gs.score
+        );
+        assert!(
+            all_cols_have_grid_support(
+                &maps,
+                f64::from(ox),
+                f64::from(oy),
+                12,
+                12,
+                cell,
+                cell,
+                3.0
+            ),
+            "precondition: true (414, 205) must have full column support"
+        );
+        assert!(
+            !all_cols_have_grid_support(&maps, shifted_ox, f64::from(oy), 12, 12, cell, cell, 3.0),
+            "precondition: shifted (484, 205) must lack internal horizontal support in phantom col 11"
+        );
+
+        let panels = detect_stash_panels(&frame, &[]);
+        let regular: Vec<_> = panels
+            .iter()
+            .filter(|p| p.kind == StashPanelKind::RegularStash)
+            .collect();
+        assert_eq!(regular.len(), 1, "expected 1 RegularStash, got {panels:?}");
+        assert!(
+            (regular[0].rect_client.x as i32 - ox as i32).abs() <= 3,
+            "must select true unshifted x={ox}, got {:?}",
+            regular[0].rect_client
+        );
+    }
+
+    #[test]
+    fn detect_stash_12_does_not_reject_grid_with_fully_opaque_column() {
+        let mut frame = blank_frame(2560, 1440);
+        let cell = NOMINAL_CELL_PX_1440;
+        let ox = 414u32;
+        let oy = 205u32;
+        let stride = (frame.width as usize) * 4;
+        draw_grid(&mut frame, ox, oy, 12, 12, cell);
+
+        // Cover col 0 with three completely solid 1x4 opaque blocks (erasing 9 of 11 internal
+        // horizontal dividers so `all_cols_have_grid_support` is false). The true stash must
+        // still be detected because column support is a soft ranking preference, not a hard drop.
+        let col0_right = ox + cell.round() as u32;
+        for block in 0..3u32 {
+            let by0 = oy + (f64::from(block * 4) * cell).round() as u32 + 2;
+            let by1 = oy + (f64::from((block + 1) * 4) * cell).round() as u32 - 2;
+            for y in by0..by1 {
+                for x in (ox + 2)..(col0_right - 2) {
+                    let off = (y as usize) * stride + (x as usize) * 4;
+                    frame.rgba[off..off + 4].copy_from_slice(&[24, 24, 28, 255]);
+                }
+            }
+        }
+
+        let maps = compute_grid_maps(&frame);
+        assert!(
+            !all_cols_have_grid_support(
+                &maps,
+                f64::from(ox),
+                f64::from(oy),
+                12,
+                12,
+                cell,
+                cell,
+                3.0
+            ),
+            "precondition: fully opaque 3x(1x4) col 0 must fail all_cols_have_grid_support"
+        );
+
+        let panels = detect_stash_panels(&frame, &[]);
+        let regular: Vec<_> = panels
+            .iter()
+            .filter(|p| p.kind == StashPanelKind::RegularStash)
+            .collect();
+        assert_eq!(regular.len(), 1, "expected 1 RegularStash, got {panels:?}");
+        assert!(
+            (regular[0].rect_client.x as i32 - ox as i32).abs() <= 3,
+            "expected x={ox}, got {:?}",
+            regular[0].rect_client
+        );
+    }
+
+    #[test]
+    fn collect_non_overlapping_seeds_quad_radius_preserves_30px_adjacent_peaks() {
+        // 6px coarse search grid over ~35.09px Quad cells can place adjacent +1-col peaks exactly
+        // 30px apart (e.g. 418 vs 448). Using `min_dist = 29` with strict `> min_dist` keeps both.
+        let seeds = collect_non_overlapping_seeds(vec![(12.0, 448, 204), (10.0, 418, 204)], 29, 5);
+        assert_eq!(seeds, vec![(448, 204), (418, 204)]);
     }
 
     #[test]
