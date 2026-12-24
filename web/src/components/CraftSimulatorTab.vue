@@ -844,6 +844,63 @@ const boneSideOmens = computed(() => visibleOmensForSection('bones_side'));
 const boneLichOmens = computed(() => visibleOmensForSection('bones_lich'));
 const boneEchoOmens = computed(() => visibleOmensForSection('bones_echo'));
 
+const benchOmenGroups = computed(() => {
+  const groups: Array<{ id: string; labelRu: string; labelEn: string; omens: OmenDef[] }> = [
+    {
+      id: 'exalt',
+      labelRu: 'Возвыш.',
+      labelEn: 'Exalt',
+      omens: benchOmensRow1.value.filter((o) => o.families.includes('exalt')),
+    },
+    {
+      id: 'annul',
+      labelRu: 'Отмена',
+      labelEn: 'Annul',
+      omens: [
+        ...benchOmensRow1.value.filter((o) => o.families.includes('annul')),
+        ...benchOmensRow2.value.filter((o) => o.families.includes('annul')),
+      ],
+    },
+    {
+      id: 'chaos',
+      labelRu: 'Хаос',
+      labelEn: 'Chaos',
+      omens: benchOmensRow2.value.filter((o) => o.families.includes('chaos')),
+    },
+    {
+      id: 'alch_vaal',
+      labelRu: 'Алх. / Ваал',
+      labelEn: 'Alch / Vaal',
+      omens: benchOmensRow2.value.filter(
+        (o) => o.families.includes('alchemy') || o.families.includes('vaal'),
+      ),
+    },
+    {
+      id: 'essences',
+      labelRu: 'Эссенции',
+      labelEn: 'Essences',
+      omens: essenceOmens.value,
+    },
+    {
+      id: 'abyss',
+      labelRu: 'Бездна',
+      labelEn: 'Abyss',
+      omens: [...boneSideOmens.value, ...boneLichOmens.value, ...boneEchoOmens.value],
+    },
+  ];
+  return groups.filter((g) => g.omens.length > 0);
+});
+
+function omenBadgeText(om: OmenDef): string {
+  return props.lang === 'en' ? om.badgeEn : om.badgeRu;
+}
+
+function omenBadgeClass(om: OmenDef): '' | 'is-prefix' | 'is-suffix' {
+  if (om.badgeEn === 'P' || om.badgeEn === '3P') return 'is-prefix';
+  if (om.badgeEn === 'S' || om.badgeEn === '3S') return 'is-suffix';
+  return '';
+}
+
 const activeOmenDefs = computed<OmenDef[]>(() =>
   OMEN_CATALOG.filter((o) => activeOmens.value.has(o.id)),
 );
@@ -4035,64 +4092,6 @@ defineExpose({
             </span>
           </div>
 
-          <!-- ACTIVE OMENS & HINEKORA'S LOCK STRIP (hidden when idle to save vertical height) -->
-          <div
-            v-if="isLocked || activeOmens.size > 0 || pendingUnveil"
-            class="active-omens-strip"
-            aria-live="polite"
-          >
-            <template v-if="isLocked">
-              <span class="lock-banner">
-                <GameIcon
-                  :icon-file="rightWingSpecialCells.lock.cell.iconFile"
-                  alt="Hinekora's Lock"
-                  :size="18"
-                  kind="currency"
-                />
-                <span>Предвидение Хинекоры активно</span>
-              </span>
-              <button
-                v-for="la in hinekoraLockActions"
-                :key="la.action_id"
-                type="button"
-                class="lock-preview-pill"
-                :disabled="!la.legal || sandboxBusy"
-                :title="la.disabled_reason || 'Бесплатный предпросмотр исхода (0 Ex)'"
-                @click="executeSandboxStep(la.action_id)"
-              >
-                {{ formatLabel(la.name_en, la.name_ru, lang).replace(/^Прядь Хинекоры\s*\+\s*/i, '').replace(/^Hinekora's Lock\s*\+\s*/i, '') }}
-                <span class="lock-free-tag">0 Ex</span>
-              </button>
-              <button
-                v-if="lockResetAction"
-                type="button"
-                class="lock-reset-pill"
-                :disabled="!lockResetAction.legal || sandboxBusy"
-                @click="executeSandboxStep(lockResetAction.action_id)"
-              >
-                Сбросить ({{ formatCompactCellPrice(lockResetAction.cost_ex, activeSandboxDivRate) }})
-              </button>
-            </template>
-
-            <template v-for="om in activeOmenDefs" :key="`pill-${om.id}`">
-              <span class="active-omen-chip">
-                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="16" kind="omen" />
-                <span>{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
-                <button
-                  type="button"
-                  :aria-label="`Снять ${om.shortRu}`"
-                  @click="handleToggleOmen(om.id)"
-                >
-                  ×
-                </button>
-              </span>
-            </template>
-
-            <span v-if="pendingUnveil" class="badge badge-desecrated">
-              Колодец душ открыт — выберите 1 из {{ pendingUnveil.choices.length }}
-            </span>
-          </div>
-
           <!-- Hinekora's Lock Target Chooser (when Lock clicked on Right Wing while unlocked) -->
           <div v-if="lockPickerOpen && !isLocked" class="lock-chooser-card">
             <div class="lock-chooser-hdr">
@@ -4221,20 +4220,25 @@ defineExpose({
                     v-for="om in essenceOmens"
                     :key="om.id"
                     type="button"
-                    class="inline-omen-btn"
+                    class="omen-cell"
                     :class="{ active: activeOmens.has(om.id) }"
                     :disabled="pendingUnveil !== null"
+                    :aria-label="formatLabel(om.nameEn, om.nameRu, lang)"
+                    :aria-pressed="activeOmens.has(om.id)"
                     @mouseenter="onOmenHoverEnter(om, $event)"
                     @mouseleave="onOmenHoverLeave(om)"
                     @focus="onOmenHoverEnter(om, $event)"
                     @blur="onOmenHoverLeave(om)"
                     @click="handleToggleOmen(om.id)"
                   >
-                    <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="18" kind="omen" />
-                    <span>{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
-                    <strong class="inline-omen-px">
+                    <span class="omen-micro-badge" :class="omenBadgeClass(om)">
+                      {{ omenBadgeText(om) }}
+                    </span>
+                    <span class="omen-on-badge" aria-hidden="true">ON</span>
+                    <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="38" kind="omen" />
+                    <span class="orb-price-tag">
                       {{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}
-                    </strong>
+                    </span>
                   </button>
                 </div>
                 <div class="wing-scroll-list" @scroll="clearHoverTooltip">
@@ -4976,28 +4980,29 @@ defineExpose({
                 </div>
                 <div class="wing-scroll-list" @scroll="clearHoverTooltip">
                   <div v-if="boneSideOmens.length" class="wing-section-lbl">Сторона осквернения</div>
-                  <div class="bones-omen-grid">
+                  <div v-if="boneSideOmens.length" class="bones-omen-grid">
                     <button
                       v-for="om in boneSideOmens"
                       :key="om.id"
                       type="button"
-                      class="omen-btn"
+                      class="omen-cell"
                       :class="{ active: activeOmens.has(om.id) }"
                       :disabled="pendingUnveil !== null"
+                      :aria-label="formatLabel(om.nameEn, om.nameRu, lang)"
+                      :aria-pressed="activeOmens.has(om.id)"
                       @mouseenter="onOmenHoverEnter(om, $event)"
                       @mouseleave="onOmenHoverLeave(om)"
                       @focus="onOmenHoverEnter(om, $event)"
                       @blur="onOmenHoverLeave(om)"
                       @click="handleToggleOmen(om.id)"
                     >
-                      <span class="omen-on-badge">ON</span>
-                      <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="24" kind="omen" />
-                      <span class="omen-info">
-                        <span class="omen-name">{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
-                        <span class="omen-sub">
-                          <span>{{ formatLabel(om.subEn, om.subRu, lang) }}</span>
-                          <strong>{{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}</strong>
-                        </span>
+                      <span class="omen-micro-badge" :class="omenBadgeClass(om)">
+                        {{ omenBadgeText(om) }}
+                      </span>
+                      <span class="omen-on-badge" aria-hidden="true">ON</span>
+                      <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="38" kind="omen" />
+                      <span class="orb-price-tag">
+                        {{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}
                       </span>
                     </button>
                   </div>
@@ -5009,23 +5014,24 @@ defineExpose({
                         v-for="om in boneLichOmens"
                         :key="om.id"
                         type="button"
-                        class="omen-btn"
+                        class="omen-cell"
                         :class="{ active: activeOmens.has(om.id) }"
                         :disabled="pendingUnveil !== null"
+                        :aria-label="formatLabel(om.nameEn, om.nameRu, lang)"
+                        :aria-pressed="activeOmens.has(om.id)"
                         @mouseenter="onOmenHoverEnter(om, $event)"
                         @mouseleave="onOmenHoverLeave(om)"
                         @focus="onOmenHoverEnter(om, $event)"
                         @blur="onOmenHoverLeave(om)"
                         @click="handleToggleOmen(om.id)"
                       >
-                        <span class="omen-on-badge">ON</span>
-                        <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="24" kind="omen" />
-                        <span class="omen-info">
-                          <span class="omen-name">{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
-                          <span class="omen-sub">
-                            <span>{{ formatLabel(om.subEn, om.subRu, lang) }}</span>
-                            <strong>{{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}</strong>
-                          </span>
+                        <span class="omen-micro-badge" :class="omenBadgeClass(om)">
+                          {{ omenBadgeText(om) }}
+                        </span>
+                        <span class="omen-on-badge" aria-hidden="true">ON</span>
+                        <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="38" kind="omen" />
+                        <span class="orb-price-tag">
+                          {{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}
                         </span>
                       </button>
                     </div>
@@ -5033,29 +5039,32 @@ defineExpose({
 
                   <template v-if="boneEchoOmens.length">
                     <div class="wing-section-lbl">Колодец душ</div>
-                    <button
-                      v-for="om in boneEchoOmens"
-                      :key="om.id"
-                      type="button"
-                      class="omen-btn"
-                      :class="{ active: activeOmens.has(om.id) }"
-                      :disabled="pendingUnveil !== null"
-                      @mouseenter="onOmenHoverEnter(om, $event)"
-                      @mouseleave="onOmenHoverLeave(om)"
-                      @focus="onOmenHoverEnter(om, $event)"
-                      @blur="onOmenHoverLeave(om)"
-                      @click="handleToggleOmen(om.id)"
-                    >
-                      <span class="omen-on-badge">ON</span>
-                      <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="24" kind="omen" />
-                      <span class="omen-info">
-                        <span class="omen-name">{{ formatLabel(om.nameEn, om.nameRu, lang) }}</span>
-                        <span class="omen-sub">
-                          <span>{{ formatLabel(om.subEn, om.subRu, lang) }}</span>
-                          <strong>{{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}</strong>
+                    <div class="bones-omen-grid">
+                      <button
+                        v-for="om in boneEchoOmens"
+                        :key="om.id"
+                        type="button"
+                        class="omen-cell"
+                        :class="{ active: activeOmens.has(om.id) }"
+                        :disabled="pendingUnveil !== null"
+                        :aria-label="formatLabel(om.nameEn, om.nameRu, lang)"
+                        :aria-pressed="activeOmens.has(om.id)"
+                        @mouseenter="onOmenHoverEnter(om, $event)"
+                        @mouseleave="onOmenHoverLeave(om)"
+                        @focus="onOmenHoverEnter(om, $event)"
+                        @blur="onOmenHoverLeave(om)"
+                        @click="handleToggleOmen(om.id)"
+                      >
+                        <span class="omen-micro-badge" :class="omenBadgeClass(om)">
+                          {{ omenBadgeText(om) }}
                         </span>
-                      </span>
-                    </button>
+                        <span class="omen-on-badge" aria-hidden="true">ON</span>
+                        <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="38" kind="omen" />
+                        <span class="orb-price-tag">
+                          {{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}
+                        </span>
+                      </button>
+                    </div>
                   </template>
                 </div>
               </template>
@@ -5122,62 +5131,105 @@ defineExpose({
             </div>
           </div>
 
-          <!-- 2 PERMANENT OMEN TOGGLE ROWS -->
-          <div class="omens-section" aria-label="Омены — модификаторы следующего крафта">
+          <!-- UNIFIED COMPACT 1x1 POE CELL OMEN STRIP -->
+          <div
+            v-if="benchOmenGroups.length"
+            class="omens-section"
+            aria-label="Омены — модификаторы следующего крафта"
+          >
             <div class="omens-hdr">
               <span>Предзнаменования — модификаторы следующего крафта</span>
               <span>ЛКМ: вкл/выкл · снимаются только потраченные</span>
             </div>
-            <div v-if="benchOmensRow1.length" class="omens-row">
-              <button
-                v-for="om in benchOmensRow1"
-                :key="om.id"
-                type="button"
-                class="omen-btn"
-                :class="{ active: activeOmens.has(om.id) }"
-                :disabled="pendingUnveil !== null"
-                @mouseenter="onOmenHoverEnter(om, $event)"
-                @mouseleave="onOmenHoverLeave(om)"
-                @focus="onOmenHoverEnter(om, $event)"
-                @blur="onOmenHoverLeave(om)"
-                @click="handleToggleOmen(om.id)"
-              >
-                <span class="omen-on-badge">ON</span>
-                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="28" kind="omen" />
-                <span class="omen-info">
-                  <span class="omen-name">{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
-                  <span class="omen-sub">
-                    <span>{{ formatLabel(om.subEn, om.subRu, lang) }}</span>
-                    <strong>{{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}</strong>
-                  </span>
-                </span>
-              </button>
+            <div class="omens-grid-groups">
+              <div v-for="grp in benchOmenGroups" :key="grp.id" class="omens-group">
+                <div class="omens-group-lbl">{{ lang === 'en' ? grp.labelEn : grp.labelRu }}</div>
+                <div class="omens-cell-row">
+                  <button
+                    v-for="om in grp.omens"
+                    :key="om.id"
+                    type="button"
+                    class="omen-cell"
+                    :class="{ active: activeOmens.has(om.id) }"
+                    :disabled="pendingUnveil !== null"
+                    :aria-label="formatLabel(om.nameEn, om.nameRu, lang)"
+                    :aria-pressed="activeOmens.has(om.id)"
+                    @mouseenter="onOmenHoverEnter(om, $event)"
+                    @mouseleave="onOmenHoverLeave(om)"
+                    @focus="onOmenHoverEnter(om, $event)"
+                    @blur="onOmenHoverLeave(om)"
+                    @click="handleToggleOmen(om.id)"
+                  >
+                    <span class="omen-micro-badge" :class="omenBadgeClass(om)">
+                      {{ omenBadgeText(om) }}
+                    </span>
+                    <span class="omen-on-badge" aria-hidden="true">ON</span>
+                    <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="38" kind="omen" />
+                    <span class="orb-price-tag">
+                      {{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}
+                    </span>
+                  </button>
+                </div>
+              </div>
             </div>
-            <div v-if="benchOmensRow2.length" class="omens-row">
+          </div>
+
+          <!-- ACTIVE OMENS & HINEKORA'S LOCK STRIP (placed below omens so toggling never shifts cells under cursor) -->
+          <div
+            v-if="isLocked || activeOmens.size > 0 || pendingUnveil"
+            class="active-omens-strip"
+            aria-live="polite"
+          >
+            <template v-if="isLocked">
+              <span class="lock-banner">
+                <GameIcon
+                  :icon-file="rightWingSpecialCells.lock.cell.iconFile"
+                  alt="Hinekora's Lock"
+                  :size="18"
+                  kind="currency"
+                />
+                <span>Предвидение Хинекоры активно</span>
+              </span>
               <button
-                v-for="om in benchOmensRow2"
-                :key="om.id"
+                v-for="la in hinekoraLockActions"
+                :key="la.action_id"
                 type="button"
-                class="omen-btn"
-                :class="{ active: activeOmens.has(om.id) }"
-                :disabled="pendingUnveil !== null"
-                @mouseenter="onOmenHoverEnter(om, $event)"
-                @mouseleave="onOmenHoverLeave(om)"
-                @focus="onOmenHoverEnter(om, $event)"
-                @blur="onOmenHoverLeave(om)"
-                @click="handleToggleOmen(om.id)"
+                class="lock-preview-pill"
+                :disabled="!la.legal || sandboxBusy"
+                :title="la.disabled_reason || 'Бесплатный предпросмотр исхода (0 Ex)'"
+                @click="executeSandboxStep(la.action_id)"
               >
-                <span class="omen-on-badge">ON</span>
-                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="28" kind="omen" />
-                <span class="omen-info">
-                  <span class="omen-name">{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
-                  <span class="omen-sub">
-                    <span>{{ formatLabel(om.subEn, om.subRu, lang) }}</span>
-                    <strong>{{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}</strong>
-                  </span>
-                </span>
+                {{ formatLabel(la.name_en, la.name_ru, lang).replace(/^Прядь Хинекоры\s*\+\s*/i, '').replace(/^Hinekora's Lock\s*\+\s*/i, '') }}
+                <span class="lock-free-tag">0 Ex</span>
               </button>
-            </div>
+              <button
+                v-if="lockResetAction"
+                type="button"
+                class="lock-reset-pill"
+                :disabled="!lockResetAction.legal || sandboxBusy"
+                @click="executeSandboxStep(lockResetAction.action_id)"
+              >
+                Сбросить ({{ formatCompactCellPrice(lockResetAction.cost_ex, activeSandboxDivRate) }})
+              </button>
+            </template>
+
+            <template v-for="om in activeOmenDefs" :key="`pill-${om.id}`">
+              <span class="active-omen-chip">
+                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="16" kind="omen" />
+                <span>{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
+                <button
+                  type="button"
+                  :aria-label="`Снять ${om.shortRu}`"
+                  @click="handleToggleOmen(om.id)"
+                >
+                  ×
+                </button>
+              </span>
+            </template>
+
+            <span v-if="pendingUnveil" class="badge badge-desecrated">
+              Колодец душ открыт — выберите 1 из {{ pendingUnveil.choices.length }}
+            </span>
           </div>
         </section>
 
@@ -7833,35 +7885,11 @@ defineExpose({
 }
 
 .inline-omen-strip {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
-  flex-shrink: 0;
-}
-
-.inline-omen-btn {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  padding: 4px 6px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-bronze-dim);
-  background: var(--bg-slot);
-  color: var(--text-muted);
-  font-size: 10.5px;
-  cursor: pointer;
-}
-
-.inline-omen-btn.active {
-  border-color: var(--border-bright);
-  background: #241c11;
-  color: var(--border-bright);
-}
-
-.inline-omen-px {
-  margin-left: auto;
-  font-size: 9.5px;
-  color: #d9c7a3;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .cat-tier-pills {
@@ -7887,9 +7915,9 @@ defineExpose({
 }
 
 .bones-omen-grid {
-  display: grid;
-  grid-template-columns: 1fr;
-  gap: 5px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 /* CENTER PEDESTAL (1:1 PoE 2 --poe-cell scale: 2x4 = 126x234 at 1080p) */
@@ -8161,7 +8189,7 @@ defineExpose({
   color: var(--border-bright);
 }
 
-/* PERMANENT OMEN TOGGLE ROWS */
+/* UNIFIED COMPACT 1x1 POE CELL OMEN STRIP */
 .omens-section {
   background: rgba(10, 9, 8, 0.6);
   border: 1px solid var(--border-bronze-dim);
@@ -8169,7 +8197,7 @@ defineExpose({
   padding: 7px 9px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
 }
 
 .omens-hdr {
@@ -8182,95 +8210,135 @@ defineExpose({
   color: var(--text-muted);
 }
 
-.omens-row {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
-  gap: 5px;
+.omens-grid-groups {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 6px 8px;
 }
 
-.omen-btn {
-  position: relative;
+.omens-group {
   display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 4px 7px;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 6px 5px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-bronze-dim);
-  background: var(--bg-slot);
-  cursor: pointer;
-  text-align: left;
-  transition: border-color 110ms, background 110ms;
-  min-height: 42px;
+  background: rgba(14, 12, 10, 0.55);
+  border: 1px solid rgba(74, 57, 36, 0.36);
 }
 
-.omen-info {
-  min-width: 0;
-  flex: 1;
-}
-
-.omen-name {
-  display: block;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text-main);
-  line-height: 1.15;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.omen-sub {
+.omens-group-lbl {
   font-size: 9.5px;
-  color: var(--text-muted);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-dim);
+  line-height: 1.1;
+}
+
+.omens-cell-row {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
-.omen-sub span {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-
-.omen-sub strong {
-  white-space: nowrap;
+.omen-cell {
+  position: relative;
+  width: var(--poe-cell);
+  height: var(--poe-cell);
+  box-sizing: border-box;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-bronze);
+  background: var(--bg-slot);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 2px 10px;
+  cursor: pointer;
+  user-select: none;
   flex-shrink: 0;
-  color: #d9c7a3;
+  transition: border-color 110ms, background 110ms, box-shadow 110ms, opacity 110ms;
 }
 
-.omen-btn:hover:not(:disabled) {
-  border-color: var(--border-gold);
-  background: var(--bg-panel);
+.omen-cell :deep(.game-icon) {
+  width: calc(var(--poe-cell) * 0.72) !important;
+  height: calc(var(--poe-cell) * 0.72) !important;
 }
 
-.omen-btn.active {
+.omen-cell :deep(.game-icon img),
+.omen-cell :deep(.game-icon svg) {
+  width: 100%;
+  height: 100%;
+}
+
+.omen-cell:hover:not(:disabled) {
   border-color: var(--border-bright);
-  background: #241c11;
-  box-shadow: inset 0 0 0 1px rgba(216, 184, 115, 0.45);
+  background: #1f1912;
+  box-shadow: inset 0 0 0 1px rgba(216, 184, 115, 0.35);
 }
 
-.omen-btn:disabled {
-  opacity: 0.4;
+.omen-cell.active {
+  border-color: var(--border-bright);
+  background: #261d11;
+  box-shadow:
+    inset 0 0 0 1px rgba(216, 184, 115, 0.55),
+    0 0 8px rgba(216, 184, 115, 0.2);
+}
+
+.omen-cell:disabled {
+  opacity: 0.35;
+  filter: grayscale(0.7);
   cursor: not-allowed;
+}
+
+.omen-micro-badge {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  z-index: 2;
+  font-family: var(--font-mono, monospace);
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1;
+  padding: 1px 2.5px;
+  letter-spacing: -0.02em;
+  border-radius: 2px;
+  background: rgba(16, 13, 10, 0.92);
+  color: #e2cfa9;
+  border: 1px solid rgba(143, 113, 65, 0.55);
+  pointer-events: none;
+}
+
+.omen-micro-badge.is-prefix {
+  background: rgba(26, 36, 64, 0.92);
+  color: #9bb8ff;
+  border-color: rgba(121, 152, 248, 0.55);
+}
+
+.omen-micro-badge.is-suffix {
+  background: rgba(46, 34, 15, 0.92);
+  color: #f0d07c;
+  border-color: rgba(200, 155, 94, 0.6);
 }
 
 .omen-on-badge {
   position: absolute;
   top: 2px;
-  right: 3px;
-  font-size: 8.5px;
+  right: 2px;
+  z-index: 3;
+  font-size: 8px;
   font-weight: 800;
-  padding: 1px 3px;
+  line-height: 1;
+  padding: 1px 2.5px;
   border-radius: 2px;
   background: var(--border-bright);
   color: #141009;
   display: none;
+  pointer-events: none;
 }
 
-.omen-btn.active .omen-on-badge {
+.omen-cell.active .omen-on-badge {
   display: inline-block;
 }
 
@@ -9247,6 +9315,18 @@ defineExpose({
 
   .bench-stage--orbs {
     gap: 8px;
+  }
+
+  .omen-micro-badge {
+    font-size: 7.5px;
+    padding: 1px 1px;
+    left: 1px;
+  }
+
+  .omen-on-badge {
+    font-size: 7.5px;
+    padding: 1px 1px;
+    right: 1px;
   }
 
   .bench-stage--orbs .pedestal-wrap {
