@@ -772,6 +772,7 @@ let prevGroupTierToModId = new Map<string, string>();
 let preservedRawManualStartItem: CurrentItemInput | null = null;
 let hydrateDepth = 0;
 let suppressNextClassPreset = false;
+let preserveSimulatorAfterClassSwitch = false;
 const isFlipping = ref(false);
 let flipGen = 0;
 let flipCleanupTimer: number | null = null;
@@ -805,6 +806,9 @@ async function switchWorkbenchView(
   next: 'editor' | 'results',
   subTab?: ResultsSubTab,
 ): Promise<void> {
+  if (next === 'editor' || (subTab && subTab !== 'simulator')) {
+    preserveSimulatorAfterClassSwitch = false;
+  }
   if (subTab) {
     resultsTab.value = subTab;
   }
@@ -1149,6 +1153,7 @@ const workbenchStageClass = computed(() => {
     return {
       'wb-stage': true,
       'wb-stage--results': true,
+      'wb-stage--simulator': resultsTab.value === 'simulator',
       'is-flipping': isFlipping.value,
     };
   }
@@ -1387,7 +1392,15 @@ function onStripClassChange(ev: Event): void {
   const nextClass = selectEl.value;
   selectEl.value = props.selectedClassId;
   pendingPresetToLoad.value = null;
+  preserveSimulatorAfterClassSwitch = false;
   emit('select-class', nextClass);
+}
+
+function handleSimClassSelect(classId: string): void {
+  if (!classId || classId === props.selectedClassId) return;
+  pendingPresetToLoad.value = null;
+  preserveSimulatorAfterClassSwitch = true;
+  emit('select-class', classId);
 }
 
 function openContinueTab(): void {
@@ -3095,6 +3108,11 @@ watch(
       (oldCat.item_class_id ?? 'Wand') !== (cat.item_class_id ?? 'Wand');
     if (classChanged) {
       snapshotCatalogIndex(cat);
+      const keepSimulator =
+        preserveSimulatorAfterClassSwitch &&
+        workbenchView.value === 'results' &&
+        resultsTab.value === 'simulator';
+      preserveSimulatorAfterClassSwitch = false;
       if (suppressNextClassPreset) {
         return;
       }
@@ -3112,7 +3130,12 @@ watch(
       manualAffixProv.value = 'Normal';
       manualAffixError.value = '';
       orPickingTarget.value = null;
-      workbenchView.value = 'editor';
+      if (keepSimulator) {
+        workbenchView.value = 'results';
+        resultsTab.value = 'simulator';
+      } else {
+        workbenchView.value = 'editor';
+      }
       persistenceNotice.value = '';
       showMultiBaseDrawer.value = false;
       startingQuality.value = 0;
@@ -3817,6 +3840,7 @@ function loadPreset(g: SavedGoal): void {
     const targetClass = parsed.item_class || 'Wand';
     if (targetClass !== activeClassId.value) {
       pendingPresetToLoad.value = { goal: g, targetClass };
+      preserveSimulatorAfterClassSwitch = false;
       emit('select-class', targetClass);
       return;
     }
@@ -6112,7 +6136,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
       />
 
       <!-- SHARED ITEM COLUMN (Center in Editor Mode, Docked Left Sidebar in Results Mode — NEVER UNMOUNTS!) -->
-      <div class="stage-item-col" :class="{ 'stage-item-col--docked': workbenchView === 'results' }">
+      <div
+        v-show="!(workbenchView === 'results' && resultsTab === 'simulator')"
+        class="stage-item-col"
+        :class="{ 'stage-item-col--docked': workbenchView === 'results' }"
+      >
         <!-- Continue Mode (Ctrl+C / Manual Starting-Base Builder) Card (Editor Mode only) -->
         <section
           v-if="workbenchView === 'editor' && craftMode === 'continue'"
@@ -8867,6 +8895,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             v-if="catalog && (simulatorEverOpened || resultsTab === 'simulator')"
             :active="props.active && workbenchView === 'results' && resultsTab === 'simulator'"
             :catalog="catalog"
+            :item-classes="itemClasses"
+            :selected-class-id="selectedClassId"
             :solve-request="publishedSolveRequest"
             :solve-result="solveResult"
             :active-strategy-kind="selectedStrategyKind"
@@ -8874,6 +8904,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             :div-rate="divRate"
             :solving="solving"
             @update:strategy-kind="(k) => (selectedStrategyKind = k)"
+            @select-class="handleSimClassSelect"
+            @edit-goal="switchWorkbenchView('editor')"
           />
         </div>
       </section>
@@ -9259,6 +9291,11 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   grid-template-columns: 350px minmax(0, 1fr);
 }
 
+.wb-stage--simulator {
+  grid-template-areas: 'results';
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .stage-prefixes {
   grid-area: prefixes;
 }
@@ -9371,6 +9408,23 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   .results-pane-canvas--graph {
     min-height: 460px;
     height: 60vh;
+    overflow: hidden;
+  }
+
+  .wb-stage--simulator {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    height: calc(100vh - 96px);
+    height: calc(100dvh - 96px);
+    min-height: 520px;
+    overflow: hidden;
+  }
+
+  .wb-stage--simulator > .stage-results-pane,
+  .wb-stage--simulator .results-pane-canvas {
+    height: 100%;
+    min-height: 0;
     overflow: hidden;
   }
 }

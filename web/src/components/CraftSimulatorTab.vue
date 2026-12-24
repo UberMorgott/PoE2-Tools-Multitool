@@ -45,6 +45,7 @@ import type {
   CurrentAffixInput,
   CurrentItemInput,
   CustomEntryOfferInput,
+  ItemClassSummaryDto,
   ModLangMode,
   PlanStep,
   Provenance,
@@ -72,6 +73,8 @@ import GameIcon from './GameIcon.vue';
 const props = withDefaults(
   defineProps<{
     catalog: WandCatalogDto;
+    itemClasses?: ItemClassSummaryDto[];
+    selectedClassId?: string;
     solveRequest: SolveRequest | null;
     solveResult: SolveResponse | null;
     activeStrategyKind: StrategyKind;
@@ -81,6 +84,8 @@ const props = withDefaults(
     active?: boolean;
   }>(),
   {
+    itemClasses: () => [],
+    selectedClassId: '',
     solving: false,
     active: true,
   },
@@ -88,6 +93,8 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   (e: 'update:strategyKind', kind: StrategyKind): void;
+  (e: 'select-class', classId: string): void;
+  (e: 'edit-goal'): void;
 }>();
 
 type SimSubMode = 'sandbox' | 'strategy';
@@ -482,6 +489,10 @@ const pedestalRef = ref<HTMLElement | null>(null);
 
 // Hover / Focus / Armed / Drag interaction state
 const hoveredCell = ref<ResolvedBenchCell | null>(null);
+const hoveredOmen = ref<OmenDef | null>(null);
+const hoverTooltipAnchor = ref<HTMLElement | null>(null);
+const hoverTooltipEl = ref<HTMLElement | null>(null);
+const hoverTooltipPos = ref<{ left: number; top: number }>({ left: -9999, top: -9999 });
 const armedCell = ref<ArmedCellState | null>(null);
 const pointerPos = ref({ x: 0, y: 0 });
 const dragState = ref<{
@@ -595,6 +606,120 @@ const sandboxQualityBadge = computed(() => {
 const footprintCols = computed(() => Math.max(1, Math.min(2, props.catalog.slot_cols ?? 1)));
 const footprintRows = computed(() => Math.max(1, Math.min(4, props.catalog.slot_rows ?? 3)));
 const footprintCellCount = computed(() => footprintCols.value * footprintRows.value);
+const footprintCellPx = computed(() => {
+  const cols = footprintCols.value;
+  const rows = footprintRows.value;
+  if (cols === 1 && rows === 1) return 56;
+  if (cols === 2 && rows === 1) return 52;
+  if (cols === 2 && rows === 2) return 46;
+  return 42;
+});
+
+function handleClassSelectChange(ev: Event): void {
+  const selectEl = ev.target as HTMLSelectElement;
+  const nextClass = selectEl.value;
+  const currentClass = props.selectedClassId || props.catalog.item_class_id || '';
+  if (!nextClass || nextClass === currentClass) return;
+  selectEl.value = currentClass;
+  emit('select-class', nextClass);
+}
+
+const hoverTooltipVisible = computed(
+  () =>
+    props.active &&
+    subMode.value === 'sandbox' &&
+    !dragState.value?.dragging &&
+    (hoveredCell.value !== null || hoveredOmen.value !== null),
+);
+
+const hoveredCellAction = computed<SimActionDto | null>(
+  () => hoveredCell.value?.action ?? hoveredCell.value?.displayAction ?? null,
+);
+
+const hoveredCellTargetChip = computed<string | null>(() => {
+  const p = hoveredCell.value?.legal ? hoveredCellAction.value?.preview : undefined;
+  const count = p?.target_affix_indices?.length ?? 0;
+  if (count <= 0) return null;
+  switch (p?.target_kind) {
+    case 'remove':
+      return `Цели снятия: ${count}`;
+    case 'whittle':
+      return 'Заменит мин. iLvl';
+    case 'reroll':
+      return `Кандидаты: ${count}`;
+    case 'fracture':
+      return `Кандидаты: ${count}`;
+    case 'upgrade':
+      return `Улучшит ${count}`;
+    case 'divine':
+      return `Ролл ${count} мод.`;
+    case 'reveal':
+      return 'Раскроет мод';
+    case 'corrupt':
+      return `Кандидаты: ${count}`;
+    default:
+      return `Кандидаты: ${count}`;
+  }
+});
+
+function updateHoverTooltipPos(anchor: HTMLElement | null): void {
+  if (!anchor || typeof window === 'undefined') return;
+  const rect = anchor.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return;
+  const margin = 12;
+  const tipEl = hoverTooltipEl.value;
+  const tipW = tipEl?.offsetWidth || 310;
+  const tipH = tipEl?.offsetHeight || 128;
+  let left = rect.left + rect.width / 2 - tipW / 2;
+  let top = rect.top - tipH - 8;
+  if (top < margin) {
+    top = rect.bottom + 8;
+  }
+  const maxLeft = Math.max(margin, window.innerWidth - tipW - margin);
+  const maxTop = Math.max(margin, window.innerHeight - tipH - margin);
+  hoverTooltipPos.value = {
+    left: Math.round(Math.max(margin, Math.min(left, maxLeft))),
+    top: Math.round(Math.max(margin, Math.min(top, maxTop))),
+  };
+}
+
+function clearHoverTooltip(): void {
+  hoveredCell.value = null;
+  hoveredOmen.value = null;
+  hoverTooltipAnchor.value = null;
+}
+
+function onCellHoverEnter(cell: ResolvedBenchCell, ev: Event): void {
+  if (dragState.value?.dragging) return;
+  hoveredOmen.value = null;
+  hoveredCell.value = cell;
+  const anchor = ev.currentTarget instanceof HTMLElement ? ev.currentTarget : null;
+  hoverTooltipAnchor.value = anchor;
+  void nextTick(() => updateHoverTooltipPos(anchor));
+}
+
+function onCellHoverLeave(cell: ResolvedBenchCell): void {
+  if (hoveredCell.value?.key === cell.key) {
+    hoveredCell.value = null;
+    if (!hoveredOmen.value) hoverTooltipAnchor.value = null;
+  }
+}
+
+function onOmenHoverEnter(om: OmenDef, ev: Event): void {
+  if (dragState.value?.dragging) return;
+  hoveredCell.value = null;
+  hoveredOmen.value = om;
+  const anchor = ev.currentTarget instanceof HTMLElement ? ev.currentTarget : null;
+  hoverTooltipAnchor.value = anchor;
+  void nextTick(() => updateHoverTooltipPos(anchor));
+}
+
+function onOmenHoverLeave(om: OmenDef): void {
+  if (hoveredOmen.value?.id === om.id) {
+    hoveredOmen.value = null;
+    if (!hoveredCell.value) hoverTooltipAnchor.value = null;
+  }
+}
 const maxAugmentSockets = computed(() => Math.max(0, props.catalog.max_augment_sockets ?? 0));
 const displaySockets = computed<SandboxSocketSlot[]>(() =>
   resolveDisplaySockets(currentItem.value, maxAugmentSockets.value),
@@ -1790,12 +1915,15 @@ async function executeSandboxStep(
       }
       pendingUnveil.value = resp.pending_unveil;
       wellPanelCollapsed.value = false;
+      clearHoverTooltip();
       disarmCursor();
       modPickerSlot.value = null;
       triggerPedestalFlash('emerald');
       await refreshSandboxActions();
       return true;
     }
+
+    clearHoverTooltip();
 
     // Completed step (either finishing a Well transaction or normal direct step)
     const wasFinishingWell = pendingUnveil.value !== null && options?.unveilChoiceIndex != null;
@@ -2502,6 +2630,7 @@ function handleCellPointerMove(ev: PointerEvent): void {
     const dy = ev.clientY - ds.startY;
     if (Math.hypot(dx, dy) > 6) {
       ds.dragging = true;
+      clearHoverTooltip();
     }
   }
   if (ds.dragging) {
@@ -2648,6 +2777,8 @@ function handleGlobalKeyDown(ev: KeyboardEvent): void {
   if (!props.active || subMode.value !== 'sandbox') return;
 
   if (ev.key === 'Escape') {
+    const hadTooltip = hoverTooltipVisible.value;
+    clearHoverTooltip();
     if (armedCell.value || dragState.value) {
       disarmCursor(true);
       ev.preventDefault();
@@ -2659,6 +2790,8 @@ function handleGlobalKeyDown(ev: KeyboardEvent): void {
       ev.preventDefault();
     } else if (lockPickerOpen.value) {
       lockPickerOpen.value = false;
+      ev.preventDefault();
+    } else if (hadTooltip) {
       ev.preventDefault();
     }
     return;
@@ -2820,6 +2953,7 @@ function handleGlobalPointerDown(ev: PointerEvent): void {
 function handleGlobalBlur(): void {
   if (!props.active || subMode.value !== 'sandbox') return;
   disarmCursor(true);
+  clearHoverTooltip();
 }
 
 function handleCopyButtonClick(): void {
@@ -3102,8 +3236,9 @@ watch(
 );
 
 watch(
-  () => [props.active, subMode.value] as const,
+  () => [props.active, subMode.value, activeBenchTab.value] as const,
   ([isActive, mode]) => {
+    clearHoverTooltip();
     if (!isActive || mode !== 'sandbox') {
       disarmCursor();
       costPopoverOpen.value = false;
@@ -3112,9 +3247,19 @@ watch(
   },
 );
 
+watch(sandboxActions, () => {
+  clearHoverTooltip();
+});
+
+watch([hoveredCell, hoveredOmen], () => {
+  if (!hoverTooltipVisible.value || !hoverTooltipAnchor.value) return;
+  void nextTick(() => updateHoverTooltipPos(hoverTooltipAnchor.value));
+});
+
 watch(
   () => props.catalog.item_class_id,
   () => {
+    clearHoverTooltip();
     if (stepAbort) {
       stepAbort.abort();
       stepAbort = null;
@@ -3166,6 +3311,7 @@ onMounted(() => {
   window.addEventListener('copy', handleGlobalCopy);
   window.addEventListener('paste', handleGlobalPaste);
   window.addEventListener('blur', handleGlobalBlur);
+  window.addEventListener('resize', clearHoverTooltip);
   window.addEventListener('pointermove', handleGlobalPointerMove);
   window.addEventListener('pointerup', handleGlobalPointerEnd);
   window.addEventListener('pointercancel', handleGlobalPointerEnd);
@@ -3180,6 +3326,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('copy', handleGlobalCopy);
   window.removeEventListener('paste', handleGlobalPaste);
   window.removeEventListener('blur', handleGlobalBlur);
+  window.removeEventListener('resize', clearHoverTooltip);
   window.removeEventListener('pointermove', handleGlobalPointerMove);
   window.removeEventListener('pointerup', handleGlobalPointerEnd);
   window.removeEventListener('pointercancel', handleGlobalPointerEnd);
@@ -3246,7 +3393,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="row-wrap sim-mode-meta">
-        <span class="pill">
+        <span v-if="subMode === 'strategy' || !itemClasses?.length" class="pill">
           Класс:
           <strong>
             {{
@@ -3262,6 +3409,15 @@ onBeforeUnmount(() => {
           Цель: <strong>{{ goalSummaryCount }} мод(ов)</strong>
         </span>
         <span v-else class="pill">Свободный крафт</span>
+        <button
+          type="button"
+          class="bench-btn sim-edit-goal-btn"
+          :disabled="Boolean(solving)"
+          :title="solving ? 'Дождитесь завершения расчёта' : 'Вернуться к редактору цели крафта'"
+          @click="emit('edit-goal')"
+        >
+          Изменить цель
+        </button>
       </div>
     </div>
 
@@ -3269,9 +3425,31 @@ onBeforeUnmount(() => {
     <!-- MODE 1: AUTHENTIC POE 2 CRAFTING BENCH SANDBOX                      -->
     <!-- =================================================================== -->
     <div v-if="subMode === 'sandbox'" class="bench-shell">
-      <!-- TOP BENCH CONTROL BAR -->
+      <!-- PINNED TOP BENCH CONTROL BAR -->
       <header class="bench-topbar">
         <div class="bench-topbar-group">
+          <label
+            v-if="itemClasses?.length"
+            class="ctrl-group"
+            :title="
+              isLocked
+                ? 'Смена класса недоступна при активном предвидении Хинекоры'
+                : 'Класс предмета PoE 2'
+            "
+          >
+            <span class="ctrl-label">Класс</span>
+            <select
+              :value="selectedClassId || catalog.item_class_id"
+              class="ctrl-select ctrl-select--class"
+              :disabled="sandboxBusy || pendingUnveil !== null || isLocked"
+              @change="handleClassSelectChange"
+            >
+              <option v-for="cls in itemClasses" :key="cls.id" :value="cls.id">
+                {{ formatLabel(cls.name_en, cls.name_ru, lang) }}
+              </option>
+            </select>
+          </label>
+
           <label
             class="ctrl-group"
             :title="
@@ -3458,6 +3636,8 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <!-- SCROLLABLE BENCH BODY (keeps topbar pinned) -->
+      <div class="bench-scroll-area" @scroll="clearHoverTooltip">
       <!-- MAIN 2-COLUMN WORKSPACE -->
       <div class="bench-workspace">
         <!-- LEFT / CENTER (~60%): SYMMETRIC CRAFTING BENCH -->
@@ -3538,8 +3718,12 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
-          <!-- ACTIVE OMENS & HINEKORA'S LOCK STRIP -->
-          <div class="active-omens-strip" aria-live="polite">
+          <!-- ACTIVE OMENS & HINEKORA'S LOCK STRIP (hidden when idle to save vertical height) -->
+          <div
+            v-if="isLocked || activeOmens.size > 0 || pendingUnveil"
+            class="active-omens-strip"
+            aria-live="polite"
+          >
             <template v-if="isLocked">
               <span class="lock-banner">
                 <GameIcon
@@ -3587,8 +3771,8 @@ onBeforeUnmount(() => {
               </span>
             </template>
 
-            <span v-if="!isLocked && !activeOmenDefs.length" class="active-omens-empty">
-              Активные предзнаменования: нет · ПКМ по сфере — взять на курсор (Shift+ЛКМ по алтарю — серия)
+            <span v-if="pendingUnveil" class="badge badge-desecrated">
+              Колодец душ открыт — выберите 1 из {{ pendingUnveil.choices.length }}
             </span>
           </div>
 
@@ -3685,10 +3869,10 @@ onBeforeUnmount(() => {
                         },
                       ]"
                       :aria-label="formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang)"
-                      @mouseenter="hoveredCell = entry.cell"
-                      @mouseleave="hoveredCell = null"
-                      @focus="hoveredCell = entry.cell"
-                      @blur="hoveredCell = null"
+                      @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                      @mouseleave="onCellHoverLeave(entry.cell)"
+                      @focus="onCellHoverEnter(entry.cell, $event)"
+                      @blur="onCellHoverLeave(entry.cell)"
                       @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
                       @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
                       @pointermove="handleCellPointerMove"
@@ -3727,6 +3911,10 @@ onBeforeUnmount(() => {
                     class="inline-omen-btn"
                     :class="{ active: activeOmens.has(om.id) }"
                     :disabled="pendingUnveil !== null"
+                    @mouseenter="onOmenHoverEnter(om, $event)"
+                    @mouseleave="onOmenHoverLeave(om)"
+                    @focus="onOmenHoverEnter(om, $event)"
+                    @blur="onOmenHoverLeave(om)"
                     @click="handleToggleOmen(om.id)"
                   >
                     <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="18" kind="omen" />
@@ -3736,7 +3924,7 @@ onBeforeUnmount(() => {
                     </strong>
                   </button>
                 </div>
-                <div class="wing-scroll-list">
+                <div class="wing-scroll-list" @scroll="clearHoverTooltip">
                   <button
                     v-for="entry in essenceAndAlloyEntries.essences"
                     :key="entry.cell.key"
@@ -3746,10 +3934,10 @@ onBeforeUnmount(() => {
                       cellHiddenClass(entry.cell),
                       { armed: armedCell?.key === entry.cell.key },
                     ]"
-                    @mouseenter="hoveredCell = entry.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = entry.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                    @mouseleave="onCellHoverLeave(entry.cell)"
+                    @focus="onCellHoverEnter(entry.cell, $event)"
+                    @blur="onCellHoverLeave(entry.cell)"
                     @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
                     @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -3787,7 +3975,7 @@ onBeforeUnmount(() => {
                   <span>Гнёзда, Руны и Верстак Варрика</span>
                   <span>{{ displaySockets.length }}/{{ displayMaxSockets }}</span>
                 </div>
-                <div class="wing-scroll-list">
+                <div class="wing-scroll-list" @scroll="clearHoverTooltip">
                   <button
                     v-for="entry in runeSocketCells"
                     :key="entry.cell.key"
@@ -3797,10 +3985,10 @@ onBeforeUnmount(() => {
                       cellHiddenClass(entry.cell),
                       { armed: armedCell?.key === entry.cell.key },
                     ]"
-                    @mouseenter="hoveredCell = entry.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = entry.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                    @mouseleave="onCellHoverLeave(entry.cell)"
+                    @focus="onCellHoverEnter(entry.cell, $event)"
+                    @blur="onCellHoverLeave(entry.cell)"
                     @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
                     @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -3837,10 +4025,10 @@ onBeforeUnmount(() => {
                         armed: armedCell?.key === varricBenchCell.cell.key,
                       },
                     ]"
-                    @mouseenter="hoveredCell = varricBenchCell.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = varricBenchCell.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(varricBenchCell.cell, $event)"
+                    @mouseleave="onCellHoverLeave(varricBenchCell.cell)"
+                    @focus="onCellHoverEnter(varricBenchCell.cell, $event)"
+                    @blur="onCellHoverLeave(varricBenchCell.cell)"
                     @contextmenu="handleCellContextMenu(varricBenchCell.cell, varricBenchCell.matcher, $event)"
                     @pointerdown="handleCellPointerDown(varricBenchCell.cell, varricBenchCell.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -3872,7 +4060,7 @@ onBeforeUnmount(() => {
                   <span>Кости Бездны и Колодец</span>
                   <span>3 тира</span>
                 </div>
-                <div class="wing-scroll-list">
+                <div class="wing-scroll-list" @scroll="clearHoverTooltip">
                   <button
                     v-for="entry in boneEntries"
                     :key="entry.cell.key"
@@ -3883,10 +4071,10 @@ onBeforeUnmount(() => {
                       cellHiddenClass(entry.cell),
                       { armed: armedCell?.key === entry.cell.key },
                     ]"
-                    @mouseenter="hoveredCell = entry.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = entry.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                    @mouseleave="onCellHoverLeave(entry.cell)"
+                    @focus="onCellHoverEnter(entry.cell, $event)"
+                    @blur="onCellHoverLeave(entry.cell)"
                     @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
                     @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -3918,10 +4106,10 @@ onBeforeUnmount(() => {
                       cellHiddenClass(putrefactionEntry.cell),
                       { armed: armedCell?.key === putrefactionEntry.cell.key },
                     ]"
-                    @mouseenter="hoveredCell = putrefactionEntry.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = putrefactionEntry.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(putrefactionEntry.cell, $event)"
+                    @mouseleave="onCellHoverLeave(putrefactionEntry.cell)"
+                    @focus="onCellHoverEnter(putrefactionEntry.cell, $event)"
+                    @blur="onCellHoverLeave(putrefactionEntry.cell)"
                     @contextmenu="handleCellContextMenu(putrefactionEntry.cell, putrefactionEntry.matcher, $event)"
                     @pointerdown="handleCellPointerDown(putrefactionEntry.cell, putrefactionEntry.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -3953,10 +4141,10 @@ onBeforeUnmount(() => {
                       cellHiddenClass(wellRevealEntry.cell),
                       { 'well-ready': hasPendingDesecrate && wellRevealEntry.cell.legal },
                     ]"
-                    @mouseenter="hoveredCell = wellRevealEntry.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = wellRevealEntry.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(wellRevealEntry.cell, $event)"
+                    @mouseleave="onCellHoverLeave(wellRevealEntry.cell)"
+                    @focus="onCellHoverEnter(wellRevealEntry.cell, $event)"
+                    @blur="onCellHoverLeave(wellRevealEntry.cell)"
                     @click="handleCellClick(wellRevealEntry.cell, wellRevealEntry.matcher, $event)"
                   >
                     <GameIcon
@@ -3994,7 +4182,7 @@ onBeforeUnmount(() => {
                     </button>
                   </div>
                 </div>
-                <div class="wing-scroll-list">
+                <div class="wing-scroll-list" @scroll="clearHoverTooltip">
                   <button
                     v-for="entry in catalystEntries.slice(0, 7)"
                     :key="entry.cell.key"
@@ -4004,10 +4192,10 @@ onBeforeUnmount(() => {
                       cellHiddenClass(entry.cell),
                       { armed: armedCell?.key === entry.cell.key },
                     ]"
-                    @mouseenter="hoveredCell = entry.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = entry.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                    @mouseleave="onCellHoverLeave(entry.cell)"
+                    @focus="onCellHoverEnter(entry.cell, $event)"
+                    @blur="onCellHoverLeave(entry.cell)"
                     @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
                     @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -4043,6 +4231,11 @@ onBeforeUnmount(() => {
               <div
                 ref="pedestalRef"
                 class="pedestal"
+                :style="{
+                  '--fp-cols': footprintCols,
+                  '--fp-rows': footprintRows,
+                  '--fp-cell': `${footprintCellPx}px`,
+                }"
                 :class="[
                   `rarity-${currentItem.rarity.toLowerCase()}`,
                   {
@@ -4056,8 +4249,6 @@ onBeforeUnmount(() => {
                 aria-label="Алтарь предмета — кликните при взятой сфере или перетащите сферу сюда"
                 @click="handlePedestalClick"
               >
-                <span class="pedestal-badge-top">{{ footprintCols }}×{{ footprintRows }}</span>
-
                 <div
                   class="item-grid-footprint"
                   :class="{ fading: isBaseFading }"
@@ -4077,7 +4268,11 @@ onBeforeUnmount(() => {
                     :alt="sandboxBaseDto.name_en"
                     decoding="async"
                   />
-                  <div v-if="displaySockets.length" class="socket-overlay">
+                  <div
+                    v-if="displaySockets.length"
+                    class="socket-overlay"
+                    :class="{ 'socket-overlay--row': footprintCols > footprintRows }"
+                  >
                     <span
                       v-for="(sock, si) in displaySockets"
                       :key="`sock-${si}`"
@@ -4091,15 +4286,17 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <span class="pedestal-badge-bot">
-                  <span>iLvl {{ selectedIlvl }}</span>
-                  <span v-if="sandboxQualityBadge" class="ped-q-tag">{{ sandboxQualityBadge }}</span>
-                </span>
-
                 <div
                   class="pedestal-flash"
                   :class="pedestalFlash ? `run-${pedestalFlash}` : ''"
                 />
+              </div>
+
+              <div class="pedestal-meta">
+                <span>{{ footprintCols }}×{{ footprintRows }}</span>
+                <span class="ped-meta-sep">·</span>
+                <span>iLvl {{ selectedIlvl }}</span>
+                <span v-if="sandboxQualityBadge" class="ped-q-tag">{{ sandboxQualityBadge }}</span>
               </div>
 
               <div class="pedestal-caption">
@@ -4108,7 +4305,7 @@ onBeforeUnmount(() => {
                   · ЛКМ / Shift+ЛКМ · ПКМ отмена
                 </template>
                 <template v-else>
-                  ЛКМ · перетащите · ПКМ — на курсор
+                  ЛКМ · перетащить · ПКМ на курсор
                 </template>
               </div>
             </div>
@@ -4135,10 +4332,10 @@ onBeforeUnmount(() => {
                       },
                     ]"
                     :aria-label="formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang)"
-                    @mouseenter="hoveredCell = entry.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = entry.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                    @mouseleave="onCellHoverLeave(entry.cell)"
+                    @focus="onCellHoverEnter(entry.cell, $event)"
+                    @blur="onCellHoverLeave(entry.cell)"
                     @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
                     @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -4181,10 +4378,10 @@ onBeforeUnmount(() => {
                       },
                     ]"
                     :aria-label="formatLabel(item.cell.nameEn, item.cell.nameRu, lang)"
-                    @mouseenter="hoveredCell = item.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = item.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(item.cell, $event)"
+                    @mouseleave="onCellHoverLeave(item.cell)"
+                    @focus="onCellHoverEnter(item.cell, $event)"
+                    @blur="onCellHoverLeave(item.cell)"
                     @contextmenu="handleCellContextMenu(item.cell, item.matcher, $event)"
                     @pointerdown="handleCellPointerDown(item.cell, item.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -4211,7 +4408,7 @@ onBeforeUnmount(() => {
                   <span>Сплавы (Verisium Alloys)</span>
                   <span>{{ essenceAndAlloyEntries.alloys.length }}</span>
                 </div>
-                <div class="wing-scroll-list">
+                <div class="wing-scroll-list" @scroll="clearHoverTooltip">
                   <button
                     v-for="entry in essenceAndAlloyEntries.alloys"
                     :key="entry.cell.key"
@@ -4221,10 +4418,10 @@ onBeforeUnmount(() => {
                       cellHiddenClass(entry.cell),
                       { armed: armedCell?.key === entry.cell.key },
                     ]"
-                    @mouseenter="hoveredCell = entry.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = entry.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                    @mouseleave="onCellHoverLeave(entry.cell)"
+                    @focus="onCellHoverEnter(entry.cell, $event)"
+                    @blur="onCellHoverLeave(entry.cell)"
                     @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
                     @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -4279,7 +4476,7 @@ onBeforeUnmount(() => {
                     </button>
                   </div>
                 </div>
-                <div class="wing-scroll-list">
+                <div class="wing-scroll-list" @scroll="clearHoverTooltip">
                   <button
                     v-for="entry in forgemarkEntries"
                     :key="entry.cell.key"
@@ -4290,10 +4487,10 @@ onBeforeUnmount(() => {
                       cellHiddenClass(entry.cell),
                       { armed: armedCell?.key === entry.cell.key },
                     ]"
-                    @mouseenter="hoveredCell = entry.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = entry.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                    @mouseleave="onCellHoverLeave(entry.cell)"
+                    @focus="onCellHoverEnter(entry.cell, $event)"
+                    @blur="onCellHoverLeave(entry.cell)"
                     @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
                     @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -4331,7 +4528,7 @@ onBeforeUnmount(() => {
                   <span>Предзнаменования Бездны</span>
                   <span>ЛКМ: вкл/выкл</span>
                 </div>
-                <div class="wing-scroll-list">
+                <div class="wing-scroll-list" @scroll="clearHoverTooltip">
                   <div v-if="boneSideOmens.length" class="wing-section-lbl">Сторона осквернения</div>
                   <div class="bones-omen-grid">
                     <button
@@ -4341,6 +4538,10 @@ onBeforeUnmount(() => {
                       class="omen-btn"
                       :class="{ active: activeOmens.has(om.id) }"
                       :disabled="pendingUnveil !== null"
+                      @mouseenter="onOmenHoverEnter(om, $event)"
+                      @mouseleave="onOmenHoverLeave(om)"
+                      @focus="onOmenHoverEnter(om, $event)"
+                      @blur="onOmenHoverLeave(om)"
                       @click="handleToggleOmen(om.id)"
                     >
                       <span class="omen-on-badge">ON</span>
@@ -4365,6 +4566,10 @@ onBeforeUnmount(() => {
                         class="omen-btn"
                         :class="{ active: activeOmens.has(om.id) }"
                         :disabled="pendingUnveil !== null"
+                        @mouseenter="onOmenHoverEnter(om, $event)"
+                        @mouseleave="onOmenHoverLeave(om)"
+                        @focus="onOmenHoverEnter(om, $event)"
+                        @blur="onOmenHoverLeave(om)"
                         @click="handleToggleOmen(om.id)"
                       >
                         <span class="omen-on-badge">ON</span>
@@ -4389,6 +4594,10 @@ onBeforeUnmount(() => {
                       class="omen-btn"
                       :class="{ active: activeOmens.has(om.id) }"
                       :disabled="pendingUnveil !== null"
+                      @mouseenter="onOmenHoverEnter(om, $event)"
+                      @mouseleave="onOmenHoverLeave(om)"
+                      @focus="onOmenHoverEnter(om, $event)"
+                      @blur="onOmenHoverLeave(om)"
                       @click="handleToggleOmen(om.id)"
                     >
                       <span class="omen-on-badge">ON</span>
@@ -4422,7 +4631,7 @@ onBeforeUnmount(() => {
                     </button>
                   </div>
                 </div>
-                <div class="wing-scroll-list">
+                <div class="wing-scroll-list" @scroll="clearHoverTooltip">
                   <button
                     v-for="entry in catalystEntries.slice(7)"
                     :key="entry.cell.key"
@@ -4432,10 +4641,10 @@ onBeforeUnmount(() => {
                       cellHiddenClass(entry.cell),
                       { armed: armedCell?.key === entry.cell.key },
                     ]"
-                    @mouseenter="hoveredCell = entry.cell"
-                    @mouseleave="hoveredCell = null"
-                    @focus="hoveredCell = entry.cell"
-                    @blur="hoveredCell = null"
+                    @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                    @mouseleave="onCellHoverLeave(entry.cell)"
+                    @focus="onCellHoverEnter(entry.cell, $event)"
+                    @blur="onCellHoverLeave(entry.cell)"
                     @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
                     @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
                     @pointermove="handleCellPointerMove"
@@ -4481,7 +4690,10 @@ onBeforeUnmount(() => {
                 class="omen-btn"
                 :class="{ active: activeOmens.has(om.id) }"
                 :disabled="pendingUnveil !== null"
-                :title="formatLabel(om.nameEn, om.nameRu, lang)"
+                @mouseenter="onOmenHoverEnter(om, $event)"
+                @mouseleave="onOmenHoverLeave(om)"
+                @focus="onOmenHoverEnter(om, $event)"
+                @blur="onOmenHoverLeave(om)"
                 @click="handleToggleOmen(om.id)"
               >
                 <span class="omen-on-badge">ON</span>
@@ -4503,7 +4715,10 @@ onBeforeUnmount(() => {
                 class="omen-btn"
                 :class="{ active: activeOmens.has(om.id) }"
                 :disabled="pendingUnveil !== null"
-                :title="formatLabel(om.nameEn, om.nameRu, lang)"
+                @mouseenter="onOmenHoverEnter(om, $event)"
+                @mouseleave="onOmenHoverLeave(om)"
+                @focus="onOmenHoverEnter(om, $event)"
+                @blur="onOmenHoverLeave(om)"
                 @click="handleToggleOmen(om.id)"
               >
                 <span class="omen-on-badge">ON</span>
@@ -4518,111 +4733,9 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
-
-          <!-- FIXED LIVE IMPACT PREVIEW BAR -->
-          <div
-            class="preview-bar"
-            :class="{
-              'preview-illegal': activePreviewCell && !activePreviewCell.legal,
-              'preview-foresight': isLocked,
-            }"
-            aria-live="polite"
-          >
-            <template v-if="activePreviewCell">
-              <div class="preview-top">
-                <div class="preview-title-wrap">
-                  <GameIcon
-                    :icon-file="activePreviewCell.iconFile"
-                    :alt="activePreviewCell.nameEn"
-                    :size="24"
-                    :kind="iconKindForFile(activePreviewCell.iconFile, activePreviewAction?.action_id)"
-                  />
-                  <span class="preview-name">
-                    {{ formatLabel(activePreviewCell.nameEn, activePreviewCell.nameRu, lang) }}
-                  </span>
-                  <span v-if="activePreviewCell.activeAppliedOmens.length" class="preview-omen-tag">
-                    + {{ activePreviewCell.activeAppliedOmens.map((id) => getOmenDef(id)?.shortRu ?? id).join(' + ') }}
-                  </span>
-                </div>
-                <span class="preview-cost">
-                  {{
-                    activeSandboxDivRate > 0
-                      ? formatCost(activePreviewCell.costEx, activeSandboxDivRate)
-                      : `${activePreviewCell.costEx.toFixed(1)} Ex`
-                  }}
-                </span>
-              </div>
-
-              <div v-if="!activePreviewCell.legal" class="preview-desc illegal-txt">
-                {{ activePreviewCell.disabledReason || 'Действие недоступно для текущего состояния предмета.' }}
-              </div>
-              <div v-else class="preview-desc">
-                {{
-                  activePreviewAction?.effect_ru || activePreviewAction?.effect_en
-                    ? formatLabel(
-                        activePreviewAction.effect_en || activePreviewAction.effect_ru || '',
-                        activePreviewAction.effect_ru || activePreviewAction.effect_en || '',
-                        lang,
-                      )
-                    : 'Готово к применению на предмет.'
-                }}
-                <span
-                  v-if="activePreviewAction?.detail_ru || activePreviewAction?.detail_en"
-                  class="preview-detail-inline"
-                >
-                  —
-                  {{
-                    formatLabel(
-                      activePreviewAction.detail_en || activePreviewAction.detail_ru || '',
-                      activePreviewAction.detail_ru || activePreviewAction.detail_en || '',
-                      lang,
-                    )
-                  }}
-                </span>
-              </div>
-
-              <div v-if="activePreviewAction?.preview" class="preview-odds">
-                <span v-if="activePreviewAction.preview.min_mod_ilvl" class="odds-chip">
-                  Мин. тир: <strong>ilvl {{ activePreviewAction.preview.min_mod_ilvl }}+</strong>
-                </span>
-                <span v-if="activePreviewAction.preview.add_count_max > 0" class="odds-chip">
-                  Добавит:
-                  <strong>
-                    +{{
-                      activePreviewAction.preview.add_count_min ===
-                      activePreviewAction.preview.add_count_max
-                        ? activePreviewAction.preview.add_count_max
-                        : `${activePreviewAction.preview.add_count_min}–${activePreviewAction.preview.add_count_max}`
-                    }}
-                    {{
-                      activePreviewAction.preview.add_side === 'prefix'
-                        ? 'префикс'
-                        : activePreviewAction.preview.add_side === 'suffix'
-                          ? 'суффикс'
-                          : 'мод'
-                    }}
-                  </strong>
-                </span>
-                <span
-                  v-if="activePreviewAction.preview.target_affix_indices?.length"
-                  class="odds-chip"
-                >
-                  Целевых модов:
-                  <strong>{{ activePreviewAction.preview.target_affix_indices.length }}</strong>
-                </span>
-              </div>
-            </template>
-
-            <template v-else>
-              <div class="preview-idle">
-                Наведите на любую сферу, эссенцию, клеймо или кость, чтобы увидеть точный эффект,
-                стоимость и подсветку затрагиваемых модов на карточке предмета.
-              </div>
-            </template>
-          </div>
         </section>
 
-        <!-- RIGHT (~40%): PINNED AUTHENTIC POE 2 ITEM TOOLTIP CARD -->
+        <!-- RIGHT: PINNED AUTHENTIC POE 2 ITEM TOOLTIP CARD -->
         <aside class="panel item-card-panel" aria-label="Карточка предмета Path of Exile 2">
           <!-- Goal Achieved Banner -->
           <div v-if="sandboxGoalAchieved" class="sim-goal-banner">
@@ -4664,7 +4777,10 @@ onBeforeUnmount(() => {
                   · Гнёзда: <span class="val">{{ displaySockets.length }}/{{ displayMaxSockets }}</span>
                 </template>
               </div>
-              <div class="row-wrap" style="justify-content: center; gap: 5px; margin-top: 2px">
+              <div
+                v-if="sandboxQualityBadge || currentItem.astrid_socketed || displaySockets.includes('Astrid') || isLocked || pendingUnveil"
+                class="row-wrap poe-props-badges"
+              >
                 <span v-if="sandboxQualityBadge" class="badge badge-warn">{{ sandboxQualityBadge }}</span>
                 <span v-if="currentItem.astrid_socketed || displaySockets.includes('Astrid')" class="badge badge-ok">
                   Руна Астрид (+1 сплав/крафт)
@@ -5123,9 +5239,169 @@ onBeforeUnmount(() => {
           </template>
         </div>
       </section>
+      </div>
 
-      <!-- Floating Ghost Icon (Armed Cursor or Active Drag) -->
+      <!-- Floating PoE-Style Hover Tooltip, Drag Ghost & Toasts -->
       <Teleport to="body">
+        <div
+          v-if="hoverTooltipVisible"
+          ref="hoverTooltipEl"
+          class="bench-float-tooltip"
+          :class="{
+            'ftip--illegal': Boolean(hoveredCell && !hoveredCell.legal),
+            'ftip--omen-on': Boolean(hoveredOmen && activeOmens.has(hoveredOmen.id)),
+          }"
+          :style="{ left: `${hoverTooltipPos.left}px`, top: `${hoverTooltipPos.top}px` }"
+          role="tooltip"
+        >
+          <template v-if="hoveredCell">
+            <div class="ftip-hdr">
+              <div class="ftip-title-wrap">
+                <GameIcon
+                  :icon-file="hoveredCell.iconFile"
+                  :alt="hoveredCell.nameEn"
+                  :size="22"
+                  :kind="iconKindForFile(hoveredCell.iconFile, hoveredCellAction?.action_id)"
+                />
+                <span class="ftip-name">
+                  {{ formatLabel(hoveredCell.nameEn, hoveredCell.nameRu, lang) }}
+                </span>
+              </div>
+              <span class="ftip-cost">
+                {{
+                  activeSandboxDivRate > 0
+                    ? formatCost(hoveredCell.costEx, activeSandboxDivRate)
+                    : `${hoveredCell.costEx.toFixed(1)} Ex`
+                }}
+              </span>
+            </div>
+
+            <div class="ftip-status-row">
+              <span
+                class="ftip-status-badge"
+                :class="hoveredCell.legal ? 'is-ok' : 'is-bad'"
+              >
+                {{ hoveredCell.legal ? 'Доступно' : 'Недоступно' }}
+              </span>
+              <span
+                v-for="oid in hoveredCell.activeAppliedOmens"
+                :key="`ft-om-${oid}`"
+                class="ftip-omen-chip"
+              >
+                + {{ getOmenDef(oid)?.shortRu ?? oid }}
+              </span>
+            </div>
+
+            <div v-if="!hoveredCell.legal" class="ftip-desc is-illegal">
+              {{ hoveredCell.disabledReason || 'Действие недоступно для текущего состояния предмета.' }}
+            </div>
+            <div v-else class="ftip-desc">
+              {{
+                hoveredCellAction?.effect_ru || hoveredCellAction?.effect_en
+                  ? formatLabel(
+                      hoveredCellAction.effect_en || hoveredCellAction.effect_ru || '',
+                      hoveredCellAction.effect_ru || hoveredCellAction.effect_en || '',
+                      lang,
+                    )
+                  : 'Готово к применению на предмет.'
+              }}
+              <span
+                v-if="hoveredCellAction?.detail_ru || hoveredCellAction?.detail_en"
+                class="ftip-detail"
+              >
+                —
+                {{
+                  formatLabel(
+                    hoveredCellAction.detail_en || hoveredCellAction.detail_ru || '',
+                    hoveredCellAction.detail_ru || hoveredCellAction.detail_en || '',
+                    lang,
+                  )
+                }}
+              </span>
+            </div>
+
+            <div
+              v-if="
+                hoveredCellAction?.preview &&
+                (hoveredCellAction.preview.min_mod_ilvl ||
+                  hoveredCellAction.preview.add_count_max > 0 ||
+                  hoveredCellTargetChip)
+              "
+              class="ftip-chips"
+            >
+              <span v-if="hoveredCellAction.preview.min_mod_ilvl" class="ftip-chip">
+                Мин. тир: <strong>ilvl {{ hoveredCellAction.preview.min_mod_ilvl }}+</strong>
+              </span>
+              <span v-if="hoveredCellAction.preview.add_count_max > 0" class="ftip-chip">
+                <strong>
+                  +{{
+                    hoveredCellAction.preview.add_count_min ===
+                    hoveredCellAction.preview.add_count_max
+                      ? hoveredCellAction.preview.add_count_max
+                      : `${hoveredCellAction.preview.add_count_min}–${hoveredCellAction.preview.add_count_max}`
+                  }}
+                  {{
+                    hoveredCellAction.preview.base_family === 'alchemy'
+                      ? 'мод'
+                      : hoveredCellAction.preview.add_side === 'prefix'
+                        ? 'префикс'
+                        : hoveredCellAction.preview.add_side === 'suffix'
+                          ? 'суффикс'
+                          : 'мод'
+                  }}
+                </strong>
+              </span>
+              <span v-if="hoveredCellTargetChip" class="ftip-chip">
+                <strong>{{ hoveredCellTargetChip }}</strong>
+              </span>
+            </div>
+
+            <div class="ftip-hint">
+              {{
+                hoveredCell.key === 'rw_hinekora_lock'
+                  ? 'ЛКМ — предвидение исхода следующего шага'
+                  : hoveredCell.key.startsWith('well_reveal_')
+                    ? 'ЛКМ — открыть Колодец душ'
+                    : 'ЛКМ / перетащить · ПКМ на курсор'
+              }}
+            </div>
+          </template>
+
+          <template v-else-if="hoveredOmen">
+            <div class="ftip-hdr">
+              <div class="ftip-title-wrap">
+                <GameIcon
+                  :icon-file="omenIconFile(hoveredOmen)"
+                  :alt="hoveredOmen.nameEn"
+                  :size="22"
+                  kind="omen"
+                />
+                <span class="ftip-name">
+                  {{ formatLabel(hoveredOmen.nameEn, hoveredOmen.nameRu, lang) }}
+                </span>
+              </div>
+              <span class="ftip-cost">
+                {{ formatCompactCellPrice(omenPriceEx(hoveredOmen), activeSandboxDivRate) }}
+              </span>
+            </div>
+
+            <div class="ftip-status-row">
+              <span
+                class="ftip-status-badge"
+                :class="activeOmens.has(hoveredOmen.id) ? 'is-ok' : 'is-muted'"
+              >
+                {{ activeOmens.has(hoveredOmen.id) ? 'Активно (ON)' : 'Выключено' }}
+              </span>
+            </div>
+
+            <div class="ftip-desc">
+              {{ formatLabel(hoveredOmen.subEn, hoveredOmen.subRu, lang) }}
+            </div>
+
+            <div class="ftip-hint">ЛКМ — вкл/выкл · снимается только при срабатывании</div>
+          </template>
+        </div>
+
         <div
           v-if="armedCell || dragState?.dragging"
           class="drag-ghost visible"
@@ -6021,6 +6297,15 @@ onBeforeUnmount(() => {
   box-shadow: 0 0 10px rgba(200, 164, 100, 0.2);
 }
 
+.sim-edit-goal-btn {
+  height: 26px;
+  padding: 0 9px;
+  font-size: 11px;
+  border-color: var(--border-gold);
+  background: linear-gradient(180deg, #2b2114, #18120c);
+  color: var(--border-bright);
+}
+
 /* ========================================================================= */
 /* MODE 1: POE 2 CRAFTING BENCH SHELL                                        */
 /* ========================================================================= */
@@ -6030,12 +6315,23 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   justify-content: flex-start;
-  gap: 8px;
+  gap: 6px;
+  overflow: hidden;
+}
+
+.bench-scroll-area {
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   padding-right: 2px;
 }
 
 .bench-topbar {
+  position: relative;
+  z-index: 25;
   flex-shrink: 0;
   display: flex;
   align-items: center;
@@ -6046,6 +6342,14 @@ onBeforeUnmount(() => {
   background: var(--bg-stone);
   border: 1px solid var(--border-bronze);
   border-radius: var(--radius-md);
+}
+
+@media (max-width: 1023px) {
+  .bench-topbar {
+    position: sticky;
+    top: 0;
+    z-index: 25;
+  }
 }
 
 .bench-topbar-group {
@@ -6086,6 +6390,10 @@ onBeforeUnmount(() => {
 .ctrl-select {
   cursor: pointer;
   max-width: 210px;
+}
+
+.ctrl-select--class {
+  max-width: 150px;
 }
 
 .ctrl-select option {
@@ -6316,7 +6624,7 @@ onBeforeUnmount(() => {
 /* Main 2-Column Workspace */
 .bench-workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1.48fr) minmax(355px, 0.92fr);
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 390px);
   gap: 10px;
   align-items: start;
 }
@@ -6408,7 +6716,7 @@ onBeforeUnmount(() => {
 
 /* Active Omens & Lock Strip */
 .active-omens-strip {
-  min-height: 32px;
+  min-height: 30px;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -6417,11 +6725,6 @@ onBeforeUnmount(() => {
   background: rgba(10, 9, 8, 0.68);
   border: 1px solid var(--border-bronze-dim);
   border-radius: var(--radius-sm);
-}
-
-.active-omens-empty {
-  font-size: 11.5px;
-  color: var(--text-dim);
 }
 
 .lock-banner {
@@ -6574,7 +6877,7 @@ onBeforeUnmount(() => {
 /* Three-Part Symmetric Stage */
 .bench-stage {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 176px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 156px minmax(0, 1fr);
   gap: 10px;
   align-items: stretch;
   min-height: 306px;
@@ -6951,17 +7254,20 @@ onBeforeUnmount(() => {
 
 /* CENTER PEDESTAL */
 .pedestal-wrap {
+  width: 156px;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 6px;
+  justify-self: center;
 }
 
 .pedestal {
   position: relative;
-  width: 168px;
-  height: 260px;
+  width: auto;
+  height: auto;
+  padding: 13px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-gold);
   background-color: #0d0b09;
@@ -6972,7 +7278,7 @@ onBeforeUnmount(() => {
   box-shadow:
     inset 0 0 0 3px #0a0908,
     inset 0 0 0 4px var(--border-bronze);
-  display: flex;
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   transition: border-color 130ms, box-shadow 140ms;
@@ -6986,20 +7292,20 @@ onBeforeUnmount(() => {
 .pedestal::after {
   content: '';
   position: absolute;
-  left: 12px;
-  right: 12px;
+  left: 8px;
+  right: 8px;
   height: 1px;
   background: var(--border-bronze);
-  opacity: 0.7;
+  opacity: 0.65;
   pointer-events: none;
 }
 
 .pedestal::before {
-  top: 9px;
+  top: 5px;
 }
 
 .pedestal::after {
-  bottom: 9px;
+  bottom: 5px;
 }
 
 .pedestal.rarity-magic {
@@ -7038,25 +7344,19 @@ onBeforeUnmount(() => {
     inset 0 0 0 5px var(--text-emerald);
 }
 
-.pedestal-badge-top {
-  position: absolute;
-  top: 12px;
-  font-size: 10px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--text-dim);
-  pointer-events: none;
-}
-
-.pedestal-badge-bot {
-  position: absolute;
-  bottom: 11px;
-  font-size: 10px;
+.pedestal-meta {
+  font-size: 10.5px;
   color: var(--text-muted);
-  pointer-events: none;
   display: flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  line-height: 1.2;
+}
+
+.ped-meta-sep {
+  color: var(--text-dim);
 }
 
 .ped-q-tag {
@@ -7105,8 +7405,12 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 6px;
   pointer-events: none;
+}
+
+.socket-overlay--row {
+  flex-direction: row;
 }
 
 .socket-pip {
@@ -7318,106 +7622,155 @@ onBeforeUnmount(() => {
   display: inline-block;
 }
 
-/* FIXED LIVE IMPACT PREVIEW BAR */
-.preview-bar {
-  min-height: 82px;
+/* FLOATING POE-STYLE HOVER TOOLTIP (Teleport to body) */
+.bench-float-tooltip {
+  position: fixed;
+  pointer-events: none;
+  z-index: 1400;
+  min-width: 220px;
+  max-width: 340px;
   padding: 8px 10px;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-bronze);
-  background: var(--bg-slot);
+  border-radius: 3px;
+  background: #0d0b0a;
+  border: 1px solid var(--border-gold);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.88),
+    inset 0 0 0 1px rgba(90, 70, 44, 0.4);
   display: flex;
   flex-direction: column;
-  justify-content: center;
-  gap: 4px;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
 }
 
-.preview-bar.preview-foresight {
+.bench-float-tooltip.ftip--illegal {
+  border-color: #8b3633;
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.9),
+    inset 0 0 0 1px rgba(155, 58, 54, 0.35);
+}
+
+.bench-float-tooltip.ftip--omen-on {
   border-color: var(--border-bright);
-  background: #1c160d;
 }
 
-.preview-bar.preview-illegal {
-  border-color: #7c3532;
-  background: #19100f;
-}
-
-.preview-top {
+.ftip-hdr {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
+  padding-bottom: 5px;
+  border-bottom: 1px solid rgba(90, 70, 44, 0.55);
 }
 
-.preview-title-wrap {
+.ftip-title-wrap {
   display: flex;
   align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
 }
 
-.preview-name {
+.ftip-name {
   font-family: var(--font-display);
-  font-size: 13.5px;
-  color: var(--border-bright);
+  font-size: 13px;
   font-weight: 700;
+  color: var(--border-bright);
+  line-height: 1.2;
 }
 
-.preview-omen-tag {
+.ftip-cost {
+  flex-shrink: 0;
   font-size: 11px;
-  color: #e4c580;
-  background: #221b12;
-  border: 1px solid var(--border-gold);
+  font-weight: 700;
+  color: var(--text-rare);
+  background: #17130f;
+  border: 1px solid var(--border-bronze);
   padding: 1px 6px;
   border-radius: 2px;
 }
 
-.preview-cost {
-  font-size: 11.5px;
+.ftip-status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ftip-status-badge {
+  font-size: 10px;
   font-weight: 700;
-  color: var(--text-rare);
-  background: rgba(10, 9, 8, 0.78);
-  border: 1px solid var(--border-bronze);
-  padding: 2px 7px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.ftip-status-badge.is-ok {
+  background: rgba(79, 209, 139, 0.14);
+  border: 1px solid rgba(79, 209, 139, 0.5);
+  color: #8ef0b9;
+}
+
+.ftip-status-badge.is-bad {
+  background: rgba(217, 83, 79, 0.16);
+  border: 1px solid rgba(217, 83, 79, 0.55);
+  color: #f4a4a1;
+}
+
+.ftip-status-badge.is-muted {
+  background: rgba(166, 153, 132, 0.1);
+  border: 1px solid #3a2e1e;
+  color: var(--text-muted);
+}
+
+.ftip-omen-chip {
+  font-size: 10px;
+  font-weight: 600;
+  color: #e4c580;
+  background: #221b12;
+  border: 1px solid var(--border-gold);
+  padding: 1px 5px;
   border-radius: 2px;
 }
 
-.preview-desc {
-  font-size: 12px;
+.ftip-desc {
+  font-size: 11.5px;
+  line-height: 1.32;
   color: var(--text-main);
 }
 
-.preview-desc.illegal-txt {
+.ftip-desc.is-illegal {
   color: #f28e8a;
   font-weight: 600;
 }
 
-.preview-detail-inline {
+.ftip-detail {
   color: var(--text-muted);
 }
 
-.preview-idle {
-  font-size: 12px;
-  color: var(--text-dim);
-}
-
-.preview-odds {
+.ftip-chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 4px;
 }
 
-.odds-chip {
+.ftip-chip {
   font-size: 10.5px;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 2px;
-  background: rgba(10, 9, 8, 0.8);
-  border: 1px solid var(--border-bronze-dim);
+  background: #16120f;
+  border: 1px solid #3a2e1e;
   color: var(--text-muted);
 }
 
-.odds-chip strong {
+.ftip-chip strong {
   color: var(--text-main);
+}
+
+.ftip-hint {
+  font-size: 10px;
+  color: var(--text-dim);
+  padding-top: 3px;
+  border-top: 1px solid rgba(74, 57, 36, 0.4);
 }
 
 /* RIGHT: PINNED POE 2 ITEM TOOLTIP CARD */
@@ -7432,10 +7785,14 @@ onBeforeUnmount(() => {
 }
 
 .poe-body {
-  padding: 8px 12px 11px;
+  padding: 7px 10px 9px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
+}
+
+.item-card-panel .poe-body .poe-sep {
+  margin: 4px auto;
 }
 
 .poe-props {
@@ -7447,6 +7804,12 @@ onBeforeUnmount(() => {
   gap: 2px;
 }
 
+.poe-props-badges {
+  justify-content: center;
+  gap: 5px;
+  margin-top: 2px;
+}
+
 .poe-props .val {
   color: var(--text-main);
   font-weight: 600;
@@ -7456,13 +7819,13 @@ onBeforeUnmount(() => {
   text-align: center;
   font-size: 12px;
   color: #9bb3ff;
-  padding: 2px 0;
+  padding: 1px 0;
 }
 
 .affix-group {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 
 .affix-group-hdr {
@@ -8202,18 +8565,21 @@ onBeforeUnmount(() => {
 @media (max-width: 1460px), (max-height: 820px) {
   .sim-root {
     --cell-size: 48px;
-    --fp-cell: 34px;
   }
 
   .bench-workspace {
-    grid-template-columns: minmax(0, 1.44fr) minmax(330px, 0.92fr);
+    grid-template-columns: minmax(0, 1fr) minmax(305px, 360px);
     gap: 8px;
   }
 
   .bench-stage {
-    grid-template-columns: minmax(0, 1fr) 158px minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) 144px minmax(0, 1fr);
     gap: 7px;
     min-height: 266px;
+  }
+
+  .pedestal-wrap {
+    width: 144px;
   }
 
   .wing {
@@ -8226,16 +8592,6 @@ onBeforeUnmount(() => {
   .matrix-grid {
     grid-template-columns: 62px repeat(3, var(--cell-size));
     gap: 4px;
-  }
-
-  .pedestal {
-    width: 152px;
-    height: 234px;
-  }
-
-  .preview-bar {
-    min-height: 70px;
-    padding: 6px 9px;
   }
 }
 
