@@ -9,27 +9,44 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use poe2_core::{
-    CatalogIconEntry, FrameSnapshot, ItemSlotSize, OverlayAnnotation, PriceBook as _, Rect,
+    CatalogIconEntry, FrameSnapshot, ItemSlotSize, OverlayAnnotation, PriceBook as _,
+    PriceConfidence, Rect,
 };
 use poe2_data::dds_path_to_png_filename;
 use poe2_market::{
-    ConsensusConfig, DEFAULT_CACHE_TTL, IconCache, LivePriceBook, fetch_active_leagues,
+    ConsensusConfig, CurrencyPriceEntry, DEFAULT_CACHE_TTL, GemEstimateOutcome, GemTradeQuote,
+    IconCache, LivePriceBook, MarketError, MarketPrices, PriceSource, Trade2Client,
+    build_gem_trade_query, evaluate_gem_trade_preview, fetch_active_leagues,
     fetch_live_price_book_with_ttl, validate_cdn_image_url,
 };
 use poe2_vision::ritual::{PreparedIcon, PreparedIconBank};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 use crate::overlay_modules::OverlayScanConfig;
 use crate::overlay_modules::essence::EssenceModule;
-use crate::overlay_modules::expedition::ExpeditionModule;
+use crate::overlay_modules::expedition::{
+    ExpeditionModule, ExpeditionPendingState, GemCacheKey, GemPriceState, GemUnavailableReason,
+    RuneforgedGemCatalog, build_annotations_for_state,
+};
 use crate::overlay_modules::ritual::{RitualModule, prepare_icons_from_paths};
 use crate::overlay_modules::stash::StashModule;
 use crate::settings::MultitoolSettings;
 
 /// Default fallback league name if `fetch_active_leagues` fails while league is set to Auto.
 const FALLBACK_AUTO_LEAGUE: &str = "Conquerors of Wraeclast";
+
+/// TTL (seconds) for cached Trade2 Runeforged gem price quotes (`30 min`).
+pub const GEM_QUOTE_CACHE_TTL_SECS: u64 = 1800;
+
+/// TTL (seconds) for confirmed Trade2 `NoListings` / `InsufficientSellers` results (`10 min`).
+pub const GEM_UNAVAILABLE_CACHE_TTL_SECS: u64 = 600;
+
+/// Maximum number of unique uncached Runeforged gem keys fetched per overlay scan.
+pub const MAX_PROGRESSIVE_GEM_KEYS: usize = 12;
 
 /// Tier-0 categories synced first so every common currency (Chaos, Vaal, Alchemy, Regal,
 /// Exalted, Transmute, Augmentation) and Ritual Omen lands in the very first batch.
@@ -57,6 +74,16 @@ pub const MAX_SYNC_ICONS: usize = 1500;
 /// Progressive chunk size for staged icon downloads and `RitualIconBank` re-publishing.
 const ICON_SYNC_BATCH_SIZE: usize = 150;
 
+/// Deferred Trade2 pricing job emitted for an Expedition scan containing uncached Runeforged gems.
+#[derive(Debug, Clone)]
+pub struct ExpeditionPendingGemJob {
+    pub league: String,
+    pub state: ExpeditionPendingState,
+    pub initial_gem_states: HashMap<GemCacheKey, GemPriceState>,
+    pub pending_keys: Vec<GemCacheKey>,
+    pub market_prices: MarketPrices,
+}
+
 /// Output of a single-shot overlay frame analysis.
 #[derive(Debug, Clone)]
 pub struct OverlayScanResult {
@@ -64,6 +91,616 @@ pub struct OverlayScanResult {
     pub annotations: Vec<OverlayAnnotation>,
     pub stack_annotations: Option<Vec<OverlayAnnotation>>,
     pub ritual_grid_client: Option<Rect>,
+    pub pending_gem_job: Option<ExpeditionPendingGemJob>,
+}
+
+/// Persisted SQLite `market_cache` JSON payload for Runeforged gem quotes.
+///
+/// By construction, transient errors (`RateLimited`, `FetchFailed`, `Disabled`) cannot be
+/// represented or persisted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CachedGemPayload {
+    Quoted(GemTradeQuote),
+    NoListings,
+    InsufficientSellers,
+}
+
+impl CachedGemPayload {
+    fn from_state(state: &GemPriceState) -> Option<Self> {
+        match state {
+            GemPriceState::Quoted(q) => Some(Self::Quoted(q.clone())),
+            GemPriceState::Unavailable(GemUnavailableReason::NoListings) => Some(Self::NoListings),
+            GemPriceState::Unavailable(GemUnavailableReason::InsufficientSellers) => {
+                Some(Self::InsufficientSellers)
+            }
+            GemPriceState::Pending
+            | GemPriceState::Unavailable(
+                GemUnavailableReason::RateLimited
+                | GemUnavailableReason::FetchFailed
+                | GemUnavailableReason::Disabled,
+            ) => None,
+        }
+    }
+
+    fn into_state(self) -> GemPriceState {
+        match self {
+            Self::Quoted(q) => GemPriceState::Quoted(q),
+            Self::NoListings => GemPriceState::Unavailable(GemUnavailableReason::NoListings),
+            Self::InsufficientSellers => {
+                GemPriceState::Unavailable(GemUnavailableReason::InsufficientSellers)
+            }
+        }
+    }
+}
+
+/// In-memory TTL cache entry for a single Runeforged gem lookup.
+#[derive(Debug, Clone)]
+pub struct CachedGemEntry {
+    pub state: GemPriceState,
+    pub fetched_at_unix: u64,
+}
+
+impl CachedGemEntry {
+    const fn ttl_secs(&self) -> u64 {
+        match self.state {
+            GemPriceState::Quoted(_) => GEM_QUOTE_CACHE_TTL_SECS,
+            GemPriceState::Unavailable(
+                GemUnavailableReason::NoListings | GemUnavailableReason::InsufficientSellers,
+            ) => GEM_UNAVAILABLE_CACHE_TTL_SECS,
+            GemPriceState::Pending | GemPriceState::Unavailable(_) => 0,
+        }
+    }
+
+    const fn is_fresh_at(&self, now_unix: u64) -> bool {
+        let ttl = self.ttl_secs();
+        ttl > 0 && now_unix.saturating_sub(self.fetched_at_unix) < ttl
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// SQLite `market_cache.item_key` prefix for Runeforged gem Trade2 cache entries.
+const GEM_CACHE_SQLITE_PREFIX: &str = "gem_trade2:v1:";
+
+fn gem_mem_key(key: &GemCacheKey) -> (String, String) {
+    (
+        key.league.trim().to_ascii_lowercase(),
+        key.sqlite_item_key(),
+    )
+}
+
+/// Two-tier (in-memory `HashMap` + SQLite `market_cache`) TTL cache for Runeforged gem quotes.
+///
+/// Strictly caches `Quoted` (`1800s`) and confirmed `NoListings` / `InsufficientSellers` (`600s`),
+/// and NEVER caches `RateLimited`, `FetchFailed`, or `fetch_warning.is_some()` outcomes.
+#[derive(Debug)]
+pub struct GemPriceCache {
+    data_dir: PathBuf,
+    mem: Mutex<HashMap<(String, String), CachedGemEntry>>,
+}
+
+impl GemPriceCache {
+    /// Creates a [`GemPriceCache`] backed by `<data_dir>/poe2-craft.db`.
+    #[must_use]
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            mem: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Looks up a fresh cached gem state in memory only without touching SQLite.
+    #[must_use]
+    pub fn get_mem_only(&self, key: &GemCacheKey, now_unix: u64) -> Option<GemPriceState> {
+        let mk = gem_mem_key(key);
+        let mut guard = self
+            .mem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get(&mk) {
+            if entry.is_fresh_at(now_unix) {
+                return Some(entry.state.clone());
+            }
+            guard.remove(&mk);
+        }
+        None
+    }
+
+    /// Preloads all unexpired `gem_trade2:v1:%` SQLite `market_cache` entries for `league` into
+    /// memory in a single read-only query so hot-key scans never open SQLite.
+    pub fn preload_for_league(&self, league: &str) -> usize {
+        self.preload_for_league_at(league, current_unix_secs())
+    }
+
+    /// Preloads all unexpired `gem_trade2:v1:%` SQLite `market_cache` entries for `league`
+    /// evaluated at `now_unix`.
+    pub fn preload_for_league_at(&self, league: &str, now_unix: u64) -> usize {
+        let trimmed = league.trim();
+        if trimmed.is_empty() {
+            return 0;
+        }
+        let db_path = self.data_dir.join("poe2-craft.db");
+        let Ok(store) = poe2_data::CatalogStore::open_db_file_readonly(&db_path) else {
+            return 0;
+        };
+        let Ok(rows) = store.list_market_cache_prefix(trimmed, GEM_CACHE_SQLITE_PREFIX) else {
+            return 0;
+        };
+        let mut loaded = 0usize;
+        let mut guard = self
+            .mem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for row in rows {
+            let Ok(payload) = serde_json::from_str::<CachedGemPayload>(&row.payload_json) else {
+                continue;
+            };
+            let Ok(fetched_at_unix) = u64::try_from(row.fetched_at) else {
+                continue;
+            };
+            let entry = CachedGemEntry {
+                state: payload.into_state(),
+                fetched_at_unix,
+            };
+            if !entry.is_fresh_at(now_unix) {
+                continue;
+            }
+            let mk = (row.league.trim().to_ascii_lowercase(), row.item_key);
+            guard.insert(mk, entry);
+            loaded += 1;
+        }
+        loaded
+    }
+
+    /// Looks up a fresh cached gem state in memory, falling back to SQLite `market_cache`.
+    #[must_use]
+    pub fn get(&self, key: &GemCacheKey) -> Option<GemPriceState> {
+        self.get_at(key, current_unix_secs())
+    }
+
+    /// Looks up a fresh cached gem state evaluated at `now_unix`.
+    #[must_use]
+    pub fn get_at(&self, key: &GemCacheKey, now_unix: u64) -> Option<GemPriceState> {
+        if let Some(hit) = self.get_mem_only(key, now_unix) {
+            return Some(hit);
+        }
+        let db_path = self.data_dir.join("poe2-craft.db");
+        let store = poe2_data::CatalogStore::open_db_file_readonly(&db_path).ok()?;
+        let row = store
+            .get_market_cache(&key.league, &key.sqlite_item_key())
+            .ok()??;
+        let payload: CachedGemPayload = serde_json::from_str(&row.payload_json).ok()?;
+        let fetched_at_unix = u64::try_from(row.fetched_at).ok()?;
+        let entry = CachedGemEntry {
+            state: payload.into_state(),
+            fetched_at_unix,
+        };
+        if !entry.is_fresh_at(now_unix) {
+            return None;
+        }
+        let state = entry.state.clone();
+        let mut guard = self
+            .mem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(gem_mem_key(key), entry);
+        Some(state)
+    }
+
+    /// Stores a cacheable gem state (`Quoted`, `NoListings`, or `InsufficientSellers`) in memory
+    /// and persists it to SQLite `market_cache`. Silently ignores non-cacheable states.
+    pub fn put(&self, key: &GemCacheKey, state: &GemPriceState) {
+        let Some(payload) = CachedGemPayload::from_state(state) else {
+            return;
+        };
+        let now_unix = current_unix_secs();
+        {
+            let mut guard = self
+                .mem
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.insert(
+                gem_mem_key(key),
+                CachedGemEntry {
+                    state: state.clone(),
+                    fetched_at_unix: now_unix,
+                },
+            );
+        }
+        if let Ok(json) = serde_json::to_string(&payload)
+            && let Ok(mut store) = poe2_data::CatalogStore::open(&self.data_dir)
+        {
+            let _ = store.put_market_cache(&key.league, &key.sqlite_item_key(), &json);
+        }
+    }
+}
+
+/// Outcome returned by [`GemFetchCoordinator::fetch_or_join`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GemFetchOutcome {
+    pub state: GemPriceState,
+    /// `true` when Trade2 returned HTTP 429 or `fetch_warning.is_some()`; callers must stop
+    /// fetching remaining pending keys in the scan and mark them `RateLimited` without caching.
+    pub abort_remaining_as_rate_limited: bool,
+}
+
+type InFlightMap = HashMap<(String, String), broadcast::Sender<GemFetchOutcome>>;
+
+struct OwnedInFlightGuard {
+    map: Arc<Mutex<InFlightMap>>,
+    key: (String, String),
+    active: bool,
+}
+
+impl OwnedInFlightGuard {
+    fn remove_now(&mut self) {
+        if self.active {
+            self.active = false;
+            let mut guard = self
+                .map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for OwnedInFlightGuard {
+    fn drop(&mut self) {
+        self.remove_now();
+    }
+}
+
+/// Cross-scan in-flight deduplication coordinator for anonymous read-only Trade2 gem lookups.
+#[derive(Debug, Default)]
+pub struct GemFetchCoordinator {
+    in_flight: Arc<Mutex<InFlightMap>>,
+}
+
+impl GemFetchCoordinator {
+    /// Creates an empty [`GemFetchCoordinator`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns a fresh cached result if present, joins an existing in-flight Trade2 fetch for
+    /// `key` if another scan is already querying it, or performs a single Trade2 search+preview,
+    /// writes cacheable outcomes to `cache`, and broadcasts the outcome to all waiting scans.
+    pub async fn fetch_or_join(
+        &self,
+        key: GemCacheKey,
+        trade2: &Arc<Trade2Client>,
+        market_prices: &MarketPrices,
+        cache: &Arc<GemPriceCache>,
+    ) -> GemFetchOutcome {
+        self.fetch_or_join_until(
+            key,
+            trade2,
+            market_prices,
+            cache,
+            std::future::pending::<()>(),
+        )
+        .await
+        .unwrap_or(GemFetchOutcome {
+            state: GemPriceState::Unavailable(GemUnavailableReason::FetchFailed),
+            abort_remaining_as_rate_limited: false,
+        })
+    }
+
+    /// Cancellable variant of [`Self::fetch_or_join`].
+    ///
+    /// Both the initiating scan and any joined scans hold a `broadcast::Receiver`. When `cancel`
+    /// resolves, this waiter drops its receiver and returns `None` immediately. If all waiters
+    /// drop before `POST /search` is dispatched (e.g. while waiting inside the `RateLimiter`),
+    /// `tx.receiver_count()` reaches `0` and the leader aborts with 0 HTTP requests sent. If
+    /// another waiter is still subscribed, or if `POST /search` has already started, the leader
+    /// finishes cleanly and writes cacheable results BEFORE removing `key` from `in_flight`.
+    #[allow(clippy::too_many_lines)]
+    pub async fn fetch_or_join_until<C>(
+        &self,
+        key: GemCacheKey,
+        trade2: &Arc<Trade2Client>,
+        market_prices: &MarketPrices,
+        cache: &Arc<GemPriceCache>,
+        cancel: C,
+    ) -> Option<GemFetchOutcome>
+    where
+        C: std::future::Future<Output = ()>,
+    {
+        let map_key = gem_mem_key(&key);
+        tokio::pin!(cancel);
+
+        loop {
+            if let Some(hit) = cache.get_mem_only(&key, current_unix_secs()) {
+                return Some(GemFetchOutcome {
+                    state: hit,
+                    abort_remaining_as_rate_limited: false,
+                });
+            }
+
+            let mut rx = {
+                let mut guard = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Re-check memory cache INSIDE `in_flight` lock to close the handoff race
+                // between leader cache write and `in_flight` removal.
+                if let Some(hit) = cache.get_mem_only(&key, current_unix_secs()) {
+                    return Some(GemFetchOutcome {
+                        state: hit,
+                        abort_remaining_as_rate_limited: false,
+                    });
+                }
+                if let Some(existing_tx) = guard.get(&map_key) {
+                    existing_tx.subscribe()
+                } else {
+                    let (tx, rx) = broadcast::channel(1);
+                    guard.insert(map_key.clone(), tx.clone());
+                    let in_flight_ref = Arc::clone(&self.in_flight);
+                    let leader_map_key = map_key.clone();
+                    let leader_key = key.clone();
+                    let leader_trade2 = Arc::clone(trade2);
+                    let leader_prices = market_prices.clone();
+                    let leader_cache = Arc::clone(cache);
+
+                    tokio::spawn(async move {
+                        let mut ig = OwnedInFlightGuard {
+                            map: in_flight_ref,
+                            key: leader_map_key,
+                            active: true,
+                        };
+
+                        // Background worker checks SQLite cache (and hydrates memory) before Trade2.
+                        let cache_for_read = Arc::clone(&leader_cache);
+                        let key_for_read = leader_key.clone();
+                        if let Ok(Some(hit)) =
+                            tokio::task::spawn_blocking(move || cache_for_read.get(&key_for_read))
+                                .await
+                        {
+                            let outcome = GemFetchOutcome {
+                                state: hit,
+                                abort_remaining_as_rate_limited: false,
+                            };
+                            ig.remove_now();
+                            let _ = tx.send(outcome);
+                            return;
+                        }
+
+                        if tx.receiver_count() == 0 {
+                            ig.remove_now();
+                            return;
+                        }
+
+                        let query =
+                            build_gem_trade_query(&leader_key.canonical_en, leader_key.exact_level);
+                        let outcome = match leader_trade2
+                            .search_and_preview_if(&leader_key.league, &query, 10, || {
+                                tx.receiver_count() > 0
+                            })
+                            .await
+                        {
+                            Ok(None) => {
+                                // Cancelled before POST /search was sent -> 0 HTTP requests, no cache.
+                                ig.remove_now();
+                                return;
+                            }
+                            Err(MarketError::RateLimited { .. }) => GemFetchOutcome {
+                                state: GemPriceState::Unavailable(
+                                    GemUnavailableReason::RateLimited,
+                                ),
+                                abort_remaining_as_rate_limited: true,
+                            },
+                            Err(_) => GemFetchOutcome {
+                                state: GemPriceState::Unavailable(
+                                    GemUnavailableReason::FetchFailed,
+                                ),
+                                abort_remaining_as_rate_limited: false,
+                            },
+                            Ok(Some(preview)) => match evaluate_gem_trade_preview(
+                                &preview,
+                                &leader_key.canonical_en,
+                                &leader_prices,
+                            ) {
+                                GemEstimateOutcome::FetchWarning => GemFetchOutcome {
+                                    state: GemPriceState::Unavailable(
+                                        GemUnavailableReason::RateLimited,
+                                    ),
+                                    abort_remaining_as_rate_limited: true,
+                                },
+                                GemEstimateOutcome::Quoted(quote) => GemFetchOutcome {
+                                    state: GemPriceState::Quoted(quote),
+                                    abort_remaining_as_rate_limited: false,
+                                },
+                                GemEstimateOutcome::ConfirmedNoListings => GemFetchOutcome {
+                                    state: GemPriceState::Unavailable(
+                                        GemUnavailableReason::NoListings,
+                                    ),
+                                    abort_remaining_as_rate_limited: false,
+                                },
+                                GemEstimateOutcome::ConfirmedInsufficientSellers => {
+                                    GemFetchOutcome {
+                                        state: GemPriceState::Unavailable(
+                                            GemUnavailableReason::InsufficientSellers,
+                                        ),
+                                        abort_remaining_as_rate_limited: false,
+                                    }
+                                }
+                                GemEstimateOutcome::TransientEmptyFetch
+                                | GemEstimateOutcome::UnconvertibleCurrency => GemFetchOutcome {
+                                    state: GemPriceState::Unavailable(
+                                        GemUnavailableReason::FetchFailed,
+                                    ),
+                                    abort_remaining_as_rate_limited: false,
+                                },
+                            },
+                        };
+
+                        if !outcome.abort_remaining_as_rate_limited {
+                            let cache_for_write = Arc::clone(&leader_cache);
+                            let key_for_write = leader_key.clone();
+                            let state_for_write = outcome.state.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                cache_for_write.put(&key_for_write, &state_for_write);
+                            })
+                            .await;
+                        }
+
+                        // Write to cache BEFORE removing from in_flight so any concurrent caller
+                        // acquiring in_flight immediately observes the fresh memory cache entry.
+                        ig.remove_now();
+                        let _ = tx.send(outcome);
+                    });
+                    rx
+                }
+            };
+
+            let recv_res = tokio::select! {
+                biased;
+                () = &mut cancel => {
+                    drop(rx);
+                    return None;
+                }
+                res = rx.recv() => res,
+            };
+
+            match recv_res {
+                Ok(outcome) => return Some(outcome),
+                Err(
+                    broadcast::error::RecvError::Closed | broadcast::error::RecvError::Lagged(_),
+                ) => {
+                    // Either leader populated cache and exited or cancelled right as we joined;
+                    // loop cleanly to hit cache or start a fresh leader fetch.
+                }
+            }
+        }
+    }
+}
+
+/// Projects a live [`LivePriceBook`] snapshot into a strict live [`MarketPrices`] structure
+/// with zero hardcoded currency rate fallbacks (used by `evaluate_gem_trade_preview`).
+#[must_use]
+pub fn live_market_prices_from_book(book: &LivePriceBook) -> MarketPrices {
+    live_market_prices_from_book_at(book, current_unix_secs())
+}
+
+/// Returns fresh `(divine_rate_ex, chaos_rate_ex)` evaluated at `now_unix` for gem badge
+/// formatting, matching the exact staleness checks of [`live_market_prices_from_book_at`].
+/// Any rate whose book or individual quote is stale (or untrusted/non-positive) returns `None`.
+#[must_use]
+pub fn fresh_gem_display_rates_at(
+    book: &LivePriceBook,
+    now_unix: u64,
+) -> (Option<f64>, Option<f64>) {
+    if book.is_stale_at(now_unix) {
+        return (None, None);
+    }
+    let divine_stale = book.is_quote_stale_at("divine", now_unix)
+        || book.is_quote_stale_at("divine-orb", now_unix);
+    let div_rate = if divine_stale {
+        None
+    } else {
+        book.divine_rate_ex().filter(|v| v.is_finite() && *v > 0.0)
+    };
+    let chaos_stale =
+        book.is_quote_stale_at("chaos", now_unix) || book.is_quote_stale_at("chaos-orb", now_unix);
+    let chaos_rate = if chaos_stale {
+        None
+    } else {
+        book.chaos_rate_ex().filter(|v| v.is_finite() && *v > 0.0)
+    };
+    (div_rate, chaos_rate)
+}
+
+/// Evaluates [`live_market_prices_from_book`] at an explicit Unix timestamp `now_unix`.
+///
+/// When the book is stale, returns `divine_to_exalted = 0.0` and an empty `items` map so
+/// `strict_trade_price_to_exalted` ONLY accepts direct Exalted listings and never prices a gem
+/// using expired exchange rates. When the book is fresh, skips any individual stale quotes.
+#[must_use]
+pub fn live_market_prices_from_book_at(book: &LivePriceBook, now_unix: u64) -> MarketPrices {
+    if book.is_stale_at(now_unix) {
+        return MarketPrices {
+            league: book.league.clone(),
+            fetched_unix_secs: book.fetched_at_unix,
+            source: PriceSource::PoeNinja,
+            divine_to_exalted: 0.0,
+            items: BTreeMap::new(),
+        };
+    }
+
+    let (fresh_div, fresh_chaos) = fresh_gem_display_rates_at(book, now_unix);
+    let divine_to_exalted = fresh_div.unwrap_or(0.0);
+
+    let mut items = BTreeMap::new();
+    for (canonical_id, quote) in &book.quotes {
+        if book.is_quote_stale_at(canonical_id, now_unix)
+            || matches!(
+                quote.confidence,
+                PriceConfidence::Suspect | PriceConfidence::Unknown
+            )
+            || !quote.chaos_or_exalt_value.is_finite()
+            || quote.chaos_or_exalt_value <= 0.0
+        {
+            continue;
+        }
+        let ex_val = quote.chaos_or_exalt_value;
+        let div_val = if divine_to_exalted > 0.0 {
+            ex_val / divine_to_exalted
+        } else {
+            0.0
+        };
+        let display_name = book
+            .display_name(canonical_id)
+            .unwrap_or(canonical_id.as_str())
+            .to_owned();
+        items.insert(
+            canonical_id.to_ascii_lowercase(),
+            CurrencyPriceEntry {
+                id: canonical_id.clone(),
+                name: display_name,
+                category: String::new(),
+                exalted_value: ex_val,
+                divine_value: div_val,
+                volume: 0.0,
+                primary_unit: None,
+            },
+        );
+    }
+
+    if !items.contains_key("chaos")
+        && let Some(chaos_ex) = fresh_chaos
+    {
+        items.insert(
+            "chaos".to_owned(),
+            CurrencyPriceEntry {
+                id: "chaos".to_owned(),
+                name: "Chaos Orb".to_owned(),
+                category: "Currency".to_owned(),
+                exalted_value: chaos_ex,
+                divine_value: if divine_to_exalted > 0.0 {
+                    chaos_ex / divine_to_exalted
+                } else {
+                    0.0
+                },
+                volume: 0.0,
+                primary_unit: None,
+            },
+        );
+    }
+
+    MarketPrices {
+        league: book.league.clone(),
+        fetched_unix_secs: book.fetched_at_unix,
+        source: PriceSource::PoeNinja,
+        divine_to_exalted,
+        items,
+    }
 }
 
 struct TargetLeagueState {
@@ -79,6 +716,11 @@ pub struct OverlayRuntime {
     price_book: Arc<RwLock<Option<Arc<LivePriceBook>>>>,
     icon_bank: Arc<RwLock<Arc<PreparedIconBank>>>,
     shared_icon_names: Arc<RwLock<Arc<SharedIconNamesMap>>>,
+    runeforged_gems: Arc<RwLock<Arc<RuneforgedGemCatalog>>>,
+    gem_price_cache: Arc<GemPriceCache>,
+    gem_fetch_coordinator: Arc<GemFetchCoordinator>,
+    gem_pricing_enabled: Arc<AtomicBool>,
+    gem_pricing_cancel_notify: Arc<tokio::sync::Notify>,
     commit_state: Mutex<TargetLeagueState>,
     refresh_epoch: Arc<AtomicU64>,
     refresh_in_flight: Arc<AtomicBool>,
@@ -108,14 +750,25 @@ impl OverlayRuntime {
     /// Creates an [`OverlayRuntime`] initialized with `initial_league` (`""` = Auto).
     #[must_use]
     pub fn with_initial_league(data_dir: &Path, initial_league: &str) -> Self {
+        let initial_gems = load_runeforged_gems_from_db(data_dir);
+        let gem_price_cache = Arc::new(GemPriceCache::new(data_dir.to_path_buf()));
+        let trimmed_league = initial_league.trim();
+        if !trimmed_league.is_empty() {
+            let _ = gem_price_cache.preload_for_league(trimmed_league);
+        }
         Self {
             data_dir: data_dir.to_path_buf(),
             cache_dir: data_dir.join("cache"),
             price_book: Arc::new(RwLock::new(None)),
             icon_bank: Arc::new(RwLock::new(Arc::new(PreparedIconBank::default()))),
             shared_icon_names: Arc::new(RwLock::new(Arc::new(HashMap::new()))),
+            runeforged_gems: Arc::new(RwLock::new(Arc::new(initial_gems))),
+            gem_price_cache,
+            gem_fetch_coordinator: Arc::new(GemFetchCoordinator::new()),
+            gem_pricing_enabled: Arc::new(AtomicBool::new(true)),
+            gem_pricing_cancel_notify: Arc::new(tokio::sync::Notify::new()),
             commit_state: Mutex::new(TargetLeagueState {
-                desired_league: initial_league.trim().to_owned(),
+                desired_league: trimmed_league.to_owned(),
             }),
             refresh_epoch: Arc::new(AtomicU64::new(0)),
             refresh_in_flight: Arc::new(AtomicBool::new(false)),
@@ -143,6 +796,68 @@ impl OverlayRuntime {
     #[must_use]
     pub fn icon_bank_handle(&self) -> Arc<RwLock<Arc<PreparedIconBank>>> {
         Arc::clone(&self.icon_bank)
+    }
+
+    /// Returns the currently active committed live league name, if loaded.
+    #[must_use]
+    pub fn current_league(&self) -> Option<String> {
+        let guard = self
+            .price_book
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map(|b| b.league.trim().to_owned())
+            .filter(|l| !l.is_empty())
+    }
+
+    /// Returns the shared [`GemPriceCache`].
+    #[must_use]
+    pub fn gem_price_cache(&self) -> Arc<GemPriceCache> {
+        Arc::clone(&self.gem_price_cache)
+    }
+
+    /// Returns the shared [`GemFetchCoordinator`].
+    #[must_use]
+    pub fn gem_fetch_coordinator(&self) -> Arc<GemFetchCoordinator> {
+        Arc::clone(&self.gem_fetch_coordinator)
+    }
+
+    /// Updates the live Runeforged gem Trade2 pricing flag; when transitioning `true -> false`,
+    /// wakes any active progressive gem fetch waiters so queued lookups cancel immediately.
+    pub fn set_gem_pricing_enabled(&self, enabled: bool) {
+        let prev = self.gem_pricing_enabled.swap(enabled, Ordering::AcqRel);
+        if prev && !enabled {
+            self.gem_pricing_cancel_notify.notify_waiters();
+        }
+    }
+
+    /// Returns `true` when Runeforged gem Trade2 pricing is currently enabled.
+    #[must_use]
+    pub fn is_gem_pricing_enabled(&self) -> bool {
+        self.gem_pricing_enabled.load(Ordering::Acquire)
+    }
+
+    /// Returns the shared cancellation [`tokio::sync::Notify`] signalled when gem pricing is
+    /// disabled (`true -> false`).
+    #[must_use]
+    pub fn gem_pricing_cancel_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.gem_pricing_cancel_notify)
+    }
+
+    /// Reloads [`RuneforgedGemCatalog`] from `<data_dir>/poe2-craft.db` (e.g. after a Steam dump).
+    pub fn reload_runeforged_gems(&self) {
+        let catalog = load_runeforged_gems_from_db(&self.data_dir);
+        self.set_runeforged_gems(catalog);
+    }
+
+    /// Replaces the in-memory [`RuneforgedGemCatalog`] snapshot.
+    pub fn set_runeforged_gems(&self, catalog: RuneforgedGemCatalog) {
+        let mut guard = self
+            .runeforged_gems
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Arc::new(catalog);
     }
 
     /// Clears cached `WinRT` OCR handles across overlay modules so newly installed Windows OCR
@@ -440,15 +1155,22 @@ impl OverlayRuntime {
             return false;
         }
 
-        let data_dir_for_aliases = self.data_dir.clone();
-        let localized_aliases = tokio::task::spawn_blocking(move || {
-            load_localized_aliases_from_db(&data_dir_for_aliases)
+        let data_dir_for_db = self.data_dir.clone();
+        let gem_cache_for_db = Arc::clone(&self.gem_price_cache);
+        let league_for_db = league.clone();
+        let (localized_aliases, runeforged_catalog) = tokio::task::spawn_blocking(move || {
+            let _ = gem_cache_for_db.preload_for_league(&league_for_db);
+            (
+                load_localized_aliases_from_db(&data_dir_for_db),
+                load_runeforged_gems_from_db(&data_dir_for_db),
+            )
         })
         .await
         .unwrap_or_default();
         for (name_ru, name_en) in localized_aliases {
             new_book.add_alias(&name_ru, &name_en);
         }
+        self.set_runeforged_gems(runeforged_catalog);
 
         let priority_icons = select_priority_icons(&new_book);
         let all_catalog_icons = new_book.icons.clone();
@@ -625,7 +1347,7 @@ impl OverlayRuntime {
             return None;
         }
 
-        let (book_opt, icon_bank, shared_names) = {
+        let (book_opt, icon_bank, shared_names, gem_catalog) = {
             let _commit_guard = self
                 .commit_state
                 .lock()
@@ -648,7 +1370,13 @@ impl OverlayRuntime {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
-            (book, icons, shared)
+            let gems = Arc::clone(
+                &self
+                    .runeforged_gems
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            (book, icons, shared, gems)
         };
 
         let empty_book;
@@ -664,16 +1392,81 @@ impl OverlayRuntime {
         let mut expedition_panel_client: Option<Rect> = None;
 
         if settings.modules.expedition {
-            let (anns, panel_client) = self
-                .expedition
-                .analyze_with_config_and_bounds(frame, book_ref, scan_cfg);
-            if !anns.is_empty() {
-                return Some(OverlayScanResult {
-                    module_id: "expedition",
-                    annotations: anns,
-                    stack_annotations: None,
-                    ritual_grid_client: None,
-                });
+            let active_league = book_opt.as_ref().map_or("", |b| b.league.trim());
+            let (pending_state_opt, panel_client) = self.expedition.analyze_with_gems_and_bounds(
+                frame,
+                book_ref,
+                &gem_catalog,
+                active_league,
+                scan_cfg,
+            );
+            if let Some(mut pending_state) = pending_state_opt {
+                let now_unix = current_unix_secs();
+                if let Some(book) = &book_opt {
+                    let (gem_div_rate, gem_chaos_rate) = fresh_gem_display_rates_at(book, now_unix);
+                    pending_state.set_gem_display_rates(gem_div_rate, gem_chaos_rate);
+                } else {
+                    pending_state.set_gem_display_rates(None, None);
+                }
+                let unique_keys = pending_state.unique_gem_keys();
+                let mut initial_gem_states: HashMap<GemCacheKey, GemPriceState> =
+                    HashMap::with_capacity(unique_keys.len());
+                let mut pending_keys: Vec<GemCacheKey> = Vec::new();
+
+                if !settings.overlay.runeshape_gem_trade2_pricing {
+                    for key in unique_keys {
+                        initial_gem_states.insert(
+                            key,
+                            GemPriceState::Unavailable(GemUnavailableReason::Disabled),
+                        );
+                    }
+                } else if book_opt.is_none() || active_league.is_empty() {
+                    for key in unique_keys {
+                        initial_gem_states.insert(
+                            key,
+                            GemPriceState::Unavailable(GemUnavailableReason::FetchFailed),
+                        );
+                    }
+                } else {
+                    // Hot-key scan critical path: memory cache ONLY (zero SQLite opens!).
+                    for key in unique_keys {
+                        if let Some(cached) = self.gem_price_cache.get_mem_only(&key, now_unix) {
+                            initial_gem_states.insert(key, cached);
+                        } else if pending_keys.len() < MAX_PROGRESSIVE_GEM_KEYS {
+                            initial_gem_states.insert(key.clone(), GemPriceState::Pending);
+                            pending_keys.push(key);
+                        } else {
+                            initial_gem_states.insert(
+                                key,
+                                GemPriceState::Unavailable(GemUnavailableReason::FetchFailed),
+                            );
+                        }
+                    }
+                }
+
+                let anns = build_annotations_for_state(&pending_state, &initial_gem_states);
+                if !anns.is_empty() {
+                    let pending_gem_job = if !pending_keys.is_empty()
+                        && let Some(book) = &book_opt
+                    {
+                        Some(ExpeditionPendingGemJob {
+                            league: active_league.to_owned(),
+                            state: pending_state,
+                            initial_gem_states,
+                            pending_keys,
+                            market_prices: live_market_prices_from_book_at(book, now_unix),
+                        })
+                    } else {
+                        None
+                    };
+                    return Some(OverlayScanResult {
+                        module_id: "expedition",
+                        annotations: anns,
+                        stack_annotations: None,
+                        ritual_grid_client: None,
+                        pending_gem_job,
+                    });
+                }
             }
             expedition_panel_client = panel_client;
         }
@@ -707,6 +1500,7 @@ impl OverlayRuntime {
                     annotations: anns,
                     stack_annotations,
                     ritual_grid_client: grid_client,
+                    pending_gem_job: None,
                 });
             }
         }
@@ -719,6 +1513,7 @@ impl OverlayRuntime {
                     annotations: anns,
                     stack_annotations: None,
                     ritual_grid_client: None,
+                    pending_gem_job: None,
                 });
             }
         }
@@ -737,6 +1532,7 @@ impl OverlayRuntime {
                     annotations: unit_anns,
                     stack_annotations: stack_anns,
                     ritual_grid_client: None,
+                    pending_gem_job: None,
                 });
             }
         }
@@ -1048,6 +1844,17 @@ pub fn load_localized_aliases_from_db(data_dir: &Path) -> Vec<(String, String)> 
     poe2_data::CatalogStore::open_db_file_readonly(&db_path)
         .and_then(|store| store.load_localized_item_aliases())
         .unwrap_or_default()
+}
+
+/// Loads the active Runeforged gem catalog from `<data_dir>/poe2-craft.db` in read-only mode.
+/// Returns an empty catalog if the database does not exist yet or cannot be read.
+#[must_use]
+pub fn load_runeforged_gems_from_db(data_dir: &Path) -> RuneforgedGemCatalog {
+    let db_path = data_dir.join("poe2-craft.db");
+    let defs = poe2_data::CatalogStore::open_db_file_readonly(&db_path)
+        .and_then(|store| store.load_runeforged_gems())
+        .unwrap_or_default();
+    RuneforgedGemCatalog::new(defs)
 }
 
 /// Registers localized `(name_ru, name_en)` item aliases from `<data_dir>/poe2-craft.db` into
@@ -1822,5 +2629,763 @@ mod tests {
         assert!(book.lookup("Мастерская руна").is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gem_price_cache_enforces_ttls_persists_sqlite_and_never_caches_transient_errors() {
+        use poe2_market::GemTradeQuote;
+        use poe2_vision::expedition::RuneshapeGemKind;
+
+        use super::{
+            GEM_QUOTE_CACHE_TTL_SECS, GEM_UNAVAILABLE_CACHE_TTL_SECS, GemPriceCache,
+            current_unix_secs,
+        };
+        use crate::overlay_modules::expedition::{
+            GemCacheKey, GemPriceState, GemUnavailableReason,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_gem_cache_test_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Initialize SQLite schema once and drop handle immediately before cleanup.
+        let store = poe2_data::CatalogStore::open(&dir).unwrap();
+        drop(store);
+
+        let key_quoted = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Conductive Runes".to_owned(),
+            exact_level: Some(20),
+        };
+        let key_no_listings = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Support,
+            canonical_en: "Concussive Runes".to_owned(),
+            exact_level: None,
+        };
+        let key_rl = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Bitter Dead".to_owned(),
+            exact_level: None,
+        };
+
+        let quote = GemTradeQuote {
+            unit_ex: 42.0,
+            min_ex: 40.0,
+            max_ex: 50.0,
+            seller_count: 4,
+            total_listings: 9,
+            search_url: None,
+        };
+
+        let cache1 = GemPriceCache::new(dir.clone());
+        cache1.put(&key_quoted, &GemPriceState::Quoted(quote.clone()));
+        cache1.put(
+            &key_no_listings,
+            &GemPriceState::Unavailable(GemUnavailableReason::NoListings),
+        );
+        // Transient errors MUST NEVER be cached in memory or SQLite.
+        cache1.put(
+            &key_rl,
+            &GemPriceState::Unavailable(GemUnavailableReason::RateLimited),
+        );
+        cache1.put(
+            &key_rl,
+            &GemPriceState::Unavailable(GemUnavailableReason::FetchFailed),
+        );
+        assert_eq!(cache1.get(&key_rl), None);
+
+        // Fresh cold-memory cache instance must read Quoted + NoListings back from SQLite.
+        let cache2 = GemPriceCache::new(dir.clone());
+        let now = current_unix_secs();
+        assert_eq!(
+            cache2.get_at(&key_quoted, now),
+            Some(GemPriceState::Quoted(quote))
+        );
+        assert_eq!(
+            cache2.get_at(&key_no_listings, now),
+            Some(GemPriceState::Unavailable(GemUnavailableReason::NoListings))
+        );
+        assert_eq!(cache2.get_at(&key_rl, now), None);
+
+        // TTL expiry checks: NoListings expires at 600s, Quoted expires at 1800s.
+        assert_eq!(
+            cache2.get_at(&key_no_listings, now + GEM_UNAVAILABLE_CACHE_TTL_SECS + 5),
+            None
+        );
+        assert!(
+            cache2
+                .get_at(&key_quoted, now + GEM_UNAVAILABLE_CACHE_TTL_SECS + 5)
+                .is_some()
+        );
+        assert_eq!(
+            cache2.get_at(&key_quoted, now + GEM_QUOTE_CACHE_TTL_SECS + 5),
+            None
+        );
+
+        assert!(
+            std::fs::remove_dir_all(&dir).is_ok(),
+            "failed to remove temp dir {}",
+            dir.display()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn gem_fetch_coordinator_dedups_concurrent_calls_and_handles_rate_limit_without_caching()
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use poe2_market::{RateLimiter, Trade2Client};
+        use poe2_vision::expedition::RuneshapeGemKind;
+        use tokio::net::TcpListener;
+
+        use super::{GemFetchCoordinator, GemPriceCache, live_market_prices_from_book};
+        use crate::overlay_modules::expedition::{
+            GemCacheKey, GemPriceState, GemUnavailableReason,
+        };
+
+        let search_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&search_hits);
+
+        let app = Router::new()
+            .route(
+                "/search/poe2/{league}",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let hits = Arc::clone(&hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let gem_type = body
+                            .pointer("/query/type")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        if gem_type == "Rate Limited Gem" {
+                            return (
+                                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                                [("retry-after", "1")],
+                                Json(serde_json::json!({"error": "rate limited"})),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::OK,
+                            [("retry-after", "0")],
+                            Json(serde_json::json!({
+                                "id": "testsearch1",
+                                "total": 5,
+                                "result": ["id1", "id2", "id3"]
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/fetch/{ids}",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "result": [
+                            {"id":"id1","item":{"baseType":"Conductive Runes","corrupted":false},"listing":{"account":{"name":"s1"},"price":{"amount":20.0,"currency":"exalted","type":"~price"}}},
+                            {"id":"id2","item":{"baseType":"Conductive Runes","corrupted":false},"listing":{"account":{"name":"s2"},"price":{"amount":25.0,"currency":"exalted","type":"~price"}}},
+                            {"id":"id3","item":{"baseType":"Conductive Runes","corrupted":false},"listing":{"account":{"name":"s3"},"price":{"amount":30.0,"currency":"exalted","type":"~price"}}}
+                        ]
+                    }))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_gem_coord_test_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = poe2_data::CatalogStore::open(&dir).unwrap();
+        drop(store);
+
+        let cache = Arc::new(GemPriceCache::new(dir.clone()));
+        let coord = Arc::new(GemFetchCoordinator::new());
+        let trade2 = Arc::new(
+            Trade2Client::new(RateLimiter::default())
+                .unwrap()
+                .with_api_base(format!("http://{addr}")),
+        );
+        let book = test_book("TestLeague", 150.0);
+        let market_prices = live_market_prices_from_book(&book);
+
+        let key = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Conductive Runes".to_owned(),
+            exact_level: Some(20),
+        };
+
+        let (o1, o2) = tokio::join!(
+            coord.fetch_or_join(key.clone(), &trade2, &market_prices, &cache),
+            coord.fetch_or_join(key.clone(), &trade2, &market_prices, &cache),
+        );
+        assert_eq!(
+            search_hits.load(Ordering::SeqCst),
+            1,
+            "concurrent scans must share 1 Trade2 call"
+        );
+        assert!(!o1.abort_remaining_as_rate_limited);
+        assert_eq!(o1, o2);
+        assert!(
+            matches!(o1.state, GemPriceState::Quoted(ref q) if (q.unit_ex - 25.0).abs() < 1e-9)
+        );
+
+        // Rate-limited gem returns abort_remaining_as_rate_limited = true and is NEVER cached.
+        let rl_key = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Rate Limited Gem".to_owned(),
+            exact_level: None,
+        };
+        let rl_out = coord
+            .fetch_or_join(rl_key.clone(), &trade2, &market_prices, &cache)
+            .await;
+        assert!(rl_out.abort_remaining_as_rate_limited);
+        assert_eq!(
+            rl_out.state,
+            GemPriceState::Unavailable(GemUnavailableReason::RateLimited)
+        );
+        assert_eq!(cache.get(&rl_key), None);
+
+        srv.abort();
+        assert!(
+            std::fs::remove_dir_all(&dir).is_ok(),
+            "failed to remove temp dir {}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn live_market_prices_from_book_rejects_stale_book_and_stale_quotes() {
+        use poe2_market::{TradePrice, strict_trade_price_to_exalted};
+
+        use super::live_market_prices_from_book_at;
+
+        let base_ts = 1_700_000_000u64;
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        let solid = |v: f64| PriceQuote {
+            chaos_or_exalt_value: v,
+            divine_value: Some(v / 150.0),
+            confidence: PriceConfidence::Solid,
+            sources: vec!["poe.ninja".to_owned(), "poe2scout".to_owned()],
+            note: None,
+            diverging_range_ex: None,
+        };
+        quotes.insert("divine".to_owned(), solid(150.0));
+        quotes.insert("chaos".to_owned(), solid(4.0));
+        quotes.insert("regal".to_owned(), solid(0.5));
+        names.insert("divine".to_owned(), "Divine Orb".to_owned());
+        names.insert("chaos".to_owned(), "Chaos Orb".to_owned());
+        names.insert("regal".to_owned(), "Regal Orb".to_owned());
+
+        let mut expiries = BTreeMap::new();
+        expiries.insert("regal".to_owned(), base_ts + 30);
+
+        let book = LivePriceBook::new("TestLeague", base_ts, 150.0, quotes, names, Vec::new())
+            .with_max_age_secs(300)
+            .with_quote_expiries(expiries);
+
+        let p = |amount: f64, currency: &str| TradePrice {
+            amount,
+            currency: currency.to_owned(),
+            price_type: "~price".to_owned(),
+        };
+
+        // 1. Fresh book, stale per-quote `regal` (now = base_ts + 60):
+        //    divine/chaos/exalted work, stale regal is excluded.
+        let partial = live_market_prices_from_book_at(&book, base_ts + 60);
+        assert!((partial.divine_to_exalted - 150.0).abs() < 1e-9);
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(1.0, "divine"), &partial),
+            Some(150.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(2.0, "chaos"), &partial),
+            Some(8.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(5.0, "exalted"), &partial),
+            Some(5.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(10.0, "regal"), &partial),
+            None
+        );
+
+        // 2. Stale book (now = base_ts + 600 > base_ts + 300):
+        //    divine_to_exalted == 0.0 and items empty -> ONLY direct Exalted prices convert.
+        let stale = live_market_prices_from_book_at(&book, base_ts + 600);
+        assert_eq!(stale.divine_to_exalted, 0.0);
+        assert!(stale.items.is_empty());
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(7.0, "exalted"), &stale),
+            Some(7.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(1.0, "divine"), &stale),
+            None
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(2.0, "chaos"), &stale),
+            None
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(10.0, "regal"), &stale),
+            None
+        );
+    }
+
+    #[test]
+    fn gem_price_cache_preload_for_league_hydrates_memory_for_hot_path() {
+        use poe2_market::GemTradeQuote;
+        use poe2_vision::expedition::RuneshapeGemKind;
+
+        use super::{GemPriceCache, current_unix_secs};
+        use crate::overlay_modules::expedition::{
+            GemCacheKey, GemPriceState, GemUnavailableReason,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_gem_preload_test_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = poe2_data::CatalogStore::open(&dir).unwrap();
+        drop(store);
+
+        let key = GemCacheKey {
+            league: "Conquerors of Wraeclast".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Conductive Runes".to_owned(),
+            exact_level: Some(20),
+        };
+        let quote = GemTradeQuote {
+            unit_ex: 33.0,
+            min_ex: 30.0,
+            max_ex: 40.0,
+            seller_count: 4,
+            total_listings: 10,
+            search_url: None,
+        };
+        let writer = GemPriceCache::new(dir.clone());
+        writer.put(&key, &GemPriceState::Quoted(quote.clone()));
+        let other_key = GemCacheKey {
+            league: "Conquerors of Wraeclast".to_owned(),
+            kind: RuneshapeGemKind::Support,
+            canonical_en: "Concussive Runes".to_owned(),
+            exact_level: None,
+        };
+        writer.put(
+            &other_key,
+            &GemPriceState::Unavailable(GemUnavailableReason::NoListings),
+        );
+
+        let reader = GemPriceCache::new(dir.clone());
+        let now = current_unix_secs();
+        assert_eq!(reader.get_mem_only(&key, now), None);
+
+        let loaded = reader.preload_for_league_at("Conquerors of Wraeclast", now);
+        assert_eq!(loaded, 2);
+        // After preload, hot-path `get_mem_only` hits immediately without opening SQLite.
+        assert_eq!(
+            reader.get_mem_only(&key, now),
+            Some(GemPriceState::Quoted(quote))
+        );
+        assert_eq!(
+            reader.get_mem_only(&other_key, now),
+            Some(GemPriceState::Unavailable(GemUnavailableReason::NoListings))
+        );
+
+        assert!(
+            std::fs::remove_dir_all(&dir).is_ok(),
+            "failed to remove temp dir {}",
+            dir.display()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn gem_fetch_coordinator_does_not_cache_transient_empty_or_unconvertible_regal() {
+        use std::sync::Arc;
+
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use poe2_market::{RateLimiter, Trade2Client};
+        use poe2_vision::expedition::RuneshapeGemKind;
+        use tokio::net::TcpListener;
+
+        use super::{GemFetchCoordinator, GemPriceCache, live_market_prices_from_book};
+        use crate::overlay_modules::expedition::{
+            GemCacheKey, GemPriceState, GemUnavailableReason,
+        };
+
+        let app = Router::new()
+            .route(
+                "/search/poe2/{league}",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| async move {
+                    let gem_type = body
+                        .pointer("/query/type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    if gem_type == "Transient Empty Gem" {
+                        // total > 0 but result IDs empty -> TransientEmptyFetch (never cache!)
+                        return Json(serde_json::json!({
+                            "id": "transient1",
+                            "total": 1785,
+                            "result": []
+                        }));
+                    }
+                    Json(serde_json::json!({
+                        "id": "regal1",
+                        "total": 3,
+                        "result": ["r1", "r2", "r3"]
+                    }))
+                }),
+            )
+            .route(
+                "/fetch/{ids}",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "result": [
+                            {"id":"r1","item":{"baseType":"Regal Only Gem","corrupted":false},"listing":{"account":{"name":"s1"},"price":{"amount":5.0,"currency":"regal","type":"~price"}}},
+                            {"id":"r2","item":{"baseType":"Regal Only Gem","corrupted":false},"listing":{"account":{"name":"s2"},"price":{"amount":6.0,"currency":"regal","type":"~price"}}},
+                            {"id":"r3","item":{"baseType":"Regal Only Gem","corrupted":false},"listing":{"account":{"name":"s3"},"price":{"amount":7.0,"currency":"regal","type":"~price"}}}
+                        ]
+                    }))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_gem_nocache_test_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = poe2_data::CatalogStore::open(&dir).unwrap();
+        drop(store);
+
+        let cache = Arc::new(GemPriceCache::new(dir.clone()));
+        let coord = Arc::new(GemFetchCoordinator::new());
+        let trade2 = Arc::new(
+            Trade2Client::new(RateLimiter::default())
+                .unwrap()
+                .with_api_base(format!("http://{addr}")),
+        );
+        // Book has no Regal quote -> Regal prices cannot convert.
+        let book = test_book("TestLeague", 150.0);
+        let market_prices = live_market_prices_from_book(&book);
+
+        let key_transient = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Transient Empty Gem".to_owned(),
+            exact_level: Some(20),
+        };
+        let out_transient = coord
+            .fetch_or_join(key_transient.clone(), &trade2, &market_prices, &cache)
+            .await;
+        assert_eq!(
+            out_transient.state,
+            GemPriceState::Unavailable(GemUnavailableReason::FetchFailed)
+        );
+        assert!(!out_transient.abort_remaining_as_rate_limited);
+        assert_eq!(
+            cache.get(&key_transient),
+            None,
+            "total=1785 with empty listings MUST NEVER be cached"
+        );
+
+        let key_regal = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Regal Only Gem".to_owned(),
+            exact_level: None,
+        };
+        let out_regal = coord
+            .fetch_or_join(key_regal.clone(), &trade2, &market_prices, &cache)
+            .await;
+        assert_eq!(
+            out_regal.state,
+            GemPriceState::Unavailable(GemUnavailableReason::FetchFailed)
+        );
+        assert!(!out_regal.abort_remaining_as_rate_limited);
+        assert_eq!(
+            cache.get(&key_regal),
+            None,
+            "3 Regal sellers with missing Regal rate MUST NEVER be negative-cached"
+        );
+
+        srv.abort();
+        assert!(
+            std::fs::remove_dir_all(&dir).is_ok(),
+            "failed to remove temp dir {}",
+            dir.display()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn gem_fetch_coordinator_cancels_during_rate_limit_wait_and_preserves_second_waiter() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use poe2_market::{RateLimiter, Trade2Client};
+        use poe2_vision::expedition::RuneshapeGemKind;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        use super::{GemFetchCoordinator, GemPriceCache, live_market_prices_from_book};
+        use crate::overlay_modules::expedition::{GemCacheKey, GemPriceState};
+
+        let search_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&search_hits);
+
+        let app = Router::new()
+            .route(
+                "/search/poe2/{league}",
+                post(move || {
+                    let hits = Arc::clone(&hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "id": "canceltest1",
+                            "total": 3,
+                            "result": ["c1", "c2", "c3"]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/fetch/{ids}",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "result": [
+                            {"id":"c1","item":{"baseType":"Shared Wait Gem","corrupted":false},"listing":{"account":{"name":"s1"},"price":{"amount":10.0,"currency":"exalted","type":"~price"}}},
+                            {"id":"c2","item":{"baseType":"Shared Wait Gem","corrupted":false},"listing":{"account":{"name":"s2"},"price":{"amount":20.0,"currency":"exalted","type":"~price"}}},
+                            {"id":"c3","item":{"baseType":"Shared Wait Gem","corrupted":false},"listing":{"account":{"name":"s3"},"price":{"amount":30.0,"currency":"exalted","type":"~price"}}}
+                        ]
+                    }))
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_gem_cancel_test_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = poe2_data::CatalogStore::open(&dir).unwrap();
+        drop(store);
+
+        let cache = Arc::new(GemPriceCache::new(dir.clone()));
+        let coord = Arc::new(GemFetchCoordinator::new());
+        let limiter = RateLimiter::default();
+        // Consume one search slot so subsequent searches must wait 1500ms in the RateLimiter.
+        limiter.acquire(true).await.unwrap();
+        let trade2 = Arc::new(
+            Trade2Client::new(limiter)
+                .unwrap()
+                .with_api_base(format!("http://{addr}")),
+        );
+        let book = test_book("TestLeague", 150.0);
+        let market_prices = live_market_prices_from_book(&book);
+
+        // Part 1: sole waiter cancels during RateLimiter wait -> 0 HTTP requests sent.
+        let key_cancel = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Cancelled Gem".to_owned(),
+            exact_level: Some(20),
+        };
+        let cancel_notify = Arc::new(Notify::new());
+        let cancel_trigger = Arc::clone(&cancel_notify);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.notify_waiters();
+        });
+        let cancelled = coord
+            .fetch_or_join_until(
+                key_cancel,
+                &trade2,
+                &market_prices,
+                &cache,
+                cancel_notify.notified(),
+            )
+            .await;
+        assert!(cancelled.is_none());
+        // Allow leader task to observe receiver_count == 0 and exit cleanly.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            search_hits.load(Ordering::SeqCst),
+            0,
+            "cancelled scan during rate-limit wait must send 0 HTTP requests"
+        );
+
+        // Part 2: two waiters join same key during RateLimiter wait; waiter 1 cancels early,
+        // waiter 2 stays alive -> leader completes and serves waiter 2 with 1 HTTP search.
+        let key_shared = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Shared Wait Gem".to_owned(),
+            exact_level: Some(20),
+        };
+        let cancel_a = Arc::new(Notify::new());
+        let cancel_a_trigger = Arc::clone(&cancel_a);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel_a_trigger.notify_waiters();
+        });
+        let (res_a, res_b) = tokio::join!(
+            coord.fetch_or_join_until(
+                key_shared.clone(),
+                &trade2,
+                &market_prices,
+                &cache,
+                cancel_a.notified(),
+            ),
+            coord.fetch_or_join_until(
+                key_shared.clone(),
+                &trade2,
+                &market_prices,
+                &cache,
+                std::future::pending::<()>(),
+            ),
+        );
+        assert!(res_a.is_none(), "cancelled waiter A must return None");
+        let outcome_b = res_b.expect("active waiter B must still receive outcome");
+        assert!(matches!(
+            outcome_b.state,
+            GemPriceState::Quoted(ref q) if (q.unit_ex - 20.0).abs() < 1e-9
+        ));
+        assert_eq!(
+            search_hits.load(Ordering::SeqCst),
+            1,
+            "second interested waiter must keep the single HTTP request alive"
+        );
+
+        srv.abort();
+        assert!(
+            std::fs::remove_dir_all(&dir).is_ok(),
+            "failed to remove temp dir {}",
+            dir.display()
+        );
+    }
+
+    #[test]
+    fn stale_chaos_quote_does_not_convert_fresh_exalted_gem_badge_to_chaos() {
+        use std::collections::{BTreeMap, HashMap};
+
+        use poe2_core::{DisplayCurrency, GameLanguage, PriceConfidence, PriceQuote};
+        use poe2_market::{GemTradeQuote, LivePriceBook};
+        use poe2_vision::expedition::RuneshapeGemKind;
+
+        use super::fresh_gem_display_rates_at;
+        use crate::overlay_modules::OverlayScanConfig;
+        use crate::overlay_modules::expedition::{
+            ExpeditionPendingState, GemCacheKey, GemPriceState, build_annotations_for_state,
+        };
+
+        let base_ts = 1_700_000_000u64;
+        let mut quotes = BTreeMap::new();
+        let mut names = BTreeMap::new();
+        let solid = |v: f64| PriceQuote {
+            chaos_or_exalt_value: v,
+            divine_value: Some(v / 150.0),
+            confidence: PriceConfidence::Solid,
+            sources: vec!["poe.ninja".to_owned(), "poe2scout".to_owned()],
+            note: None,
+            diverging_range_ex: None,
+        };
+        quotes.insert("divine".to_owned(), solid(150.0));
+        quotes.insert("chaos".to_owned(), solid(4.0));
+        names.insert("divine".to_owned(), "Divine Orb".to_owned());
+        names.insert("chaos".to_owned(), "Chaos Orb".to_owned());
+
+        let mut expiries = BTreeMap::new();
+        expiries.insert("chaos".to_owned(), base_ts + 30);
+
+        let book = LivePriceBook::new("TestLeague", base_ts, 150.0, quotes, names, Vec::new())
+            .with_max_age_secs(300)
+            .with_quote_expiries(expiries);
+
+        // At now = base_ts + 60: book is fresh, Divine (150 Ex) is fresh, Chaos (4 Ex) is stale!
+        let (gem_div, gem_chaos) = fresh_gem_display_rates_at(&book, base_ts + 60);
+        assert_eq!(gem_div, Some(150.0));
+        assert_eq!(gem_chaos, None, "expired Chaos quote must be withheld");
+
+        let key = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Conductive Runes".to_owned(),
+            exact_level: Some(20),
+        };
+        let mut gem_states = HashMap::new();
+        gem_states.insert(
+            key.clone(),
+            GemPriceState::Quoted(GemTradeQuote {
+                unit_ex: 20.0,
+                min_ex: 18.0,
+                max_ex: 24.0,
+                seller_count: 5,
+                total_listings: 10,
+                search_url: None,
+            }),
+        );
+
+        for display_currency in [DisplayCurrency::Auto, DisplayCurrency::Chaos] {
+            let cfg = OverlayScanConfig {
+                language: GameLanguage::En,
+                display_currency,
+                show_unknown_badges: true,
+                show_legend: false,
+                min_display_ex: 0.0,
+            };
+            let state = ExpeditionPendingState::for_gem_rows_test(
+                "TestLeague",
+                std::slice::from_ref(&key),
+                cfg,
+                gem_div,
+                gem_chaos,
+            );
+            let anns = build_annotations_for_state(&state, &gem_states);
+            assert_eq!(anns.len(), 1);
+            assert_eq!(
+                anns[0].badge_text, "~20 Ex",
+                "stale Chaos rate must render direct 20 Ex gem quote as ~20 Ex (not ~5 Ch) for {display_currency:?}"
+            );
+        }
+
+        // When the entire book is stale, both rates are withheld -> 300 Ex renders as ~300 Ex.
+        let (stale_div, stale_chaos) = fresh_gem_display_rates_at(&book, base_ts + 600);
+        assert_eq!((stale_div, stale_chaos), (None, None));
     }
 }

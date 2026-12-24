@@ -89,6 +89,8 @@ pub struct OverlaySettings {
     pub min_display_ex: f64,
     #[serde(default)]
     pub stack_modifier: StackModifier,
+    #[serde(default = "default_true")]
+    pub runeshape_gem_trade2_pricing: bool,
 }
 
 impl Default for OverlaySettings {
@@ -100,6 +102,7 @@ impl Default for OverlaySettings {
             copy_overlay_screenshot: false,
             min_display_ex: 0.0,
             stack_modifier: StackModifier::default(),
+            runeshape_gem_trade2_pricing: true,
         }
     }
 }
@@ -203,6 +206,7 @@ pub struct OverlaySettingsPatch {
     pub copy_overlay_screenshot: Option<bool>,
     pub min_display_ex: Option<f64>,
     pub stack_modifier: Option<StackModifier>,
+    pub runeshape_gem_trade2_pricing: Option<bool>,
 }
 
 /// Partial patch for `modules`.
@@ -358,6 +362,9 @@ impl SettingsPatch {
             }
             if let Some(modifier) = ov.stack_modifier {
                 next.overlay.stack_modifier = modifier;
+            }
+            if let Some(v) = ov.runeshape_gem_trade2_pricing {
+                next.overlay.runeshape_gem_trade2_pricing = v;
             }
         }
 
@@ -750,6 +757,7 @@ mod tests {
         assert!(!legacy.show_legend);
         assert!(!legacy.copy_overlay_screenshot);
         assert_eq!(legacy.stack_modifier, StackModifier::Shift);
+        assert!(legacy.runeshape_gem_trade2_pricing);
 
         let legacy_mods: ModuleSettings = serde_json::from_str("{}").unwrap();
         assert!(legacy_mods.stash_pricer);

@@ -11,7 +11,7 @@ mod win_tray {
     use std::sync::{Arc, mpsc};
     use std::time::{Duration, Instant};
 
-    use poe2_core::{FrameSnapshot, OverlayAnnotation, ScreenRect};
+    use poe2_core::{OverlayAnnotation, ScreenRect};
     use poe2_vision::{SingleShotCapture as _, WindowsSingleShotCapture, foreground_poe2_window};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_HOTKEY_ALREADY_REGISTERED, GetLastError, HANDLE, HWND, LPARAM, LRESULT,
@@ -57,6 +57,7 @@ mod win_tray {
         OverlayWindow, composite_bgra_overlay_onto_rgba, copy_dib_to_clipboard,
         rgba_to_cf_dib_bytes,
     };
+    use crate::overlay_runtime::ExpeditionPendingGemJob;
     use crate::portable::detect_steam_poe2_dir;
     use crate::server::{AppState, OverlayActionDto, SseMessage};
     use crate::settings::StackModifier;
@@ -93,15 +94,7 @@ mod win_tray {
     // Minimum fallback debounce floor when querying Windows' `GetDoubleClickTime()`.
     const MIN_OPEN_DEBOUNCE_MS: u64 = 500;
 
-    struct OverlayUpdatePayload {
-        scan_gen: u64,
-        target_hwnd: isize,
-        client_rect_screen: ScreenRect,
-        annotations: Vec<OverlayAnnotation>,
-        stack_annotations: Option<Vec<OverlayAnnotation>>,
-        stack_modifier: StackModifier,
-        captured_frame: Option<FrameSnapshot>,
-    }
+    use super::OverlayUpdatePayload;
 
     #[allow(clippy::struct_excessive_bools)]
     struct TrayWndState {
@@ -119,6 +112,8 @@ mod win_tray {
         overlay_rx: mpsc::Receiver<OverlayUpdatePayload>,
         overlay_scan_in_progress: Arc<AtomicBool>,
         overlay_scan_gen: Arc<AtomicU64>,
+        overlay_visible_flag: Arc<AtomicBool>,
+        overlay_cancel_notify: Arc<tokio::sync::Notify>,
         last_overlay_rect: Option<ScreenRect>,
         last_overlay_hwnd: Option<isize>,
         dismiss_key_down: [bool; 6],
@@ -827,7 +822,9 @@ mod win_tray {
     }
 
     fn hide_overlay_on_thread(hwnd: HWND, st: &mut TrayWndState) {
+        st.overlay_visible_flag.store(false, Ordering::Release);
         st.overlay_scan_gen.fetch_add(1, Ordering::AcqRel);
+        st.overlay_cancel_notify.notify_waiters();
         if let Some(overlay) = st.overlay.as_mut() {
             overlay.hide();
         }
@@ -843,17 +840,139 @@ mod win_tray {
         }
     }
 
-    fn drain_overlay_updates(hwnd: HWND, st: &mut TrayWndState) {
-        let mut latest: Option<OverlayUpdatePayload> = None;
-        while let Ok(payload) = st.overlay_rx.try_recv() {
-            latest = Some(payload);
+    fn push_progressive_overlay_update(
+        raw_hwnd: isize,
+        overlay_tx: &mpsc::Sender<OverlayUpdatePayload>,
+        scan_gen: u64,
+        target_hwnd: isize,
+        client_rect_screen: ScreenRect,
+        stack_modifier: StackModifier,
+        annotations: Vec<OverlayAnnotation>,
+    ) {
+        if overlay_tx
+            .send(OverlayUpdatePayload {
+                scan_gen,
+                target_hwnd,
+                client_rect_screen,
+                annotations,
+                stack_annotations: None,
+                stack_modifier,
+                captured_frame: None,
+                is_progressive_update: true,
+                pending_gem_job: None,
+            })
+            .is_ok()
+            && raw_hwnd != 0
+        {
+            let hwnd = raw_hwnd as HWND;
+            // SAFETY: `PostMessageW` wakes the Win32 thread to render the progressive overlay frame.
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_APP_OVERLAY_UPDATE, 0, 0);
+            }
         }
-        let Some(payload) = latest else {
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_progressive_gem_fetch(
+        raw_hwnd: isize,
+        scan_gen: u64,
+        target_hwnd: isize,
+        client_rect_screen: ScreenRect,
+        stack_modifier: StackModifier,
+        job: ExpeditionPendingGemJob,
+        state: &Arc<AppState>,
+        active_scan_gen: Arc<AtomicU64>,
+        overlay_visible_flag: Arc<AtomicBool>,
+        overlay_cancel_notify: Arc<tokio::sync::Notify>,
+        overlay_tx: mpsc::Sender<OverlayUpdatePayload>,
+    ) {
+        let Some(handle) = state.runtime_handle() else {
             return;
         };
-        if payload.scan_gen != st.overlay_scan_gen.load(Ordering::Acquire) {
+        let overlay_runtime = Arc::clone(&state.overlay_runtime);
+        let trade2 = Arc::new(state.trade2_client.clone());
+        handle.spawn(async move {
+            super::run_progressive_gem_fetch_loop(
+                scan_gen,
+                job,
+                overlay_runtime,
+                trade2,
+                active_scan_gen,
+                overlay_visible_flag,
+                overlay_cancel_notify,
+                move |annotations| {
+                    push_progressive_overlay_update(
+                        raw_hwnd,
+                        &overlay_tx,
+                        scan_gen,
+                        target_hwnd,
+                        client_rect_screen,
+                        stack_modifier,
+                        annotations,
+                    );
+                },
+            )
+            .await;
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn drain_overlay_updates(hwnd: HWND, st: &mut TrayWndState) {
+        let current_gen = st.overlay_scan_gen.load(Ordering::Acquire);
+        let Some(payload) = super::coalesce_overlay_updates(st.overlay_rx.try_iter(), current_gen)
+        else {
+            return;
+        };
+
+        if payload.is_progressive_update {
+            let currently_visible = st.overlay.as_ref().is_some_and(OverlayWindow::is_visible);
+            if !currently_visible
+                || st.last_overlay_hwnd != Some(payload.target_hwnd)
+                || st.last_overlay_rect != Some(payload.client_rect_screen)
+            {
+                return;
+            }
+            if payload.annotations.is_empty() {
+                hide_overlay_on_thread(hwnd, st);
+                return;
+            }
+            let capture_bgra = payload.captured_frame.is_some();
+            let (updated_visible, overlay_bgra) = match st.overlay.as_mut() {
+                Some(ov) => match ov.update_dual_and_capture_bgra_with_show(
+                    payload.client_rect_screen,
+                    &payload.annotations,
+                    payload.stack_annotations.as_deref(),
+                    capture_bgra,
+                    false,
+                ) {
+                    Ok(bgra) => (ov.is_visible(), bgra),
+                    Err(err) => {
+                        eprintln!("[poe2-craft] progressive overlay update failed: {err}");
+                        (ov.is_visible(), None)
+                    }
+                },
+                None => (false, None),
+            };
+            if updated_visible {
+                if let (Some(base_frame), Some(bgra)) = (payload.captured_frame, overlay_bgra) {
+                    let composited = composite_bgra_overlay_onto_rgba(
+                        &base_frame.rgba,
+                        base_frame.width,
+                        base_frame.height,
+                        &bgra,
+                    );
+                    let dib =
+                        rgba_to_cf_dib_bytes(&composited, base_frame.width, base_frame.height);
+                    if let Err(err) = copy_dib_to_clipboard(&dib) {
+                        eprintln!("[poe2-craft] overlay screenshot clipboard copy failed: {err}");
+                    }
+                }
+            } else {
+                hide_overlay_on_thread(hwnd, st);
+            }
             return;
         }
+
         if payload.annotations.is_empty() {
             hide_overlay_on_thread(hwnd, st);
             return;
@@ -864,11 +983,12 @@ mod win_tray {
             .as_ref()
             .is_some_and(|v| !v.is_empty());
         let (updated_visible, overlay_bgra) = match st.overlay.as_mut() {
-            Some(ov) => match ov.update_dual_and_capture_bgra(
+            Some(ov) => match ov.update_dual_and_capture_bgra_with_show(
                 payload.client_rect_screen,
                 &payload.annotations,
                 payload.stack_annotations.as_deref(),
                 capture_bgra,
+                true,
             ) {
                 Ok(bgra) => (ov.is_visible(), bgra),
                 Err(err) => {
@@ -907,6 +1027,24 @@ mod win_tray {
                     has_alternate,
                     mod_down,
                 );
+                st.overlay_visible_flag.store(true, Ordering::Release);
+
+                // Spawn progressive Trade2 gem fetches ONLY after initial overlay display succeeded.
+                if let Some(job) = payload.pending_gem_job {
+                    spawn_progressive_gem_fetch(
+                        hwnd as isize,
+                        payload.scan_gen,
+                        payload.target_hwnd,
+                        payload.client_rect_screen,
+                        payload.stack_modifier,
+                        job,
+                        &st.state,
+                        Arc::clone(&st.overlay_scan_gen),
+                        Arc::clone(&st.overlay_visible_flag),
+                        Arc::clone(&st.overlay_cancel_notify),
+                        st.overlay_tx.clone(),
+                    );
+                }
             } else {
                 eprintln!(
                     "[poe2-craft] failed to arm TIMER_FOCUS_WATCH; hiding overlay to avoid orphaned topmost window"
@@ -979,6 +1117,8 @@ mod win_tray {
                     stack_annotations: scan.stack_annotations,
                     stack_modifier: settings.overlay.stack_modifier,
                     captured_frame,
+                    is_progressive_update: false,
+                    pending_gem_job: scan.pending_gem_job,
                 })
                 .is_ok()
                 && raw_hwnd != 0
@@ -1347,6 +1487,8 @@ mod win_tray {
             overlay_rx,
             overlay_scan_in_progress: Arc::new(AtomicBool::new(false)),
             overlay_scan_gen: Arc::new(AtomicU64::new(0)),
+            overlay_visible_flag: Arc::new(AtomicBool::new(false)),
+            overlay_cancel_notify: Arc::new(tokio::sync::Notify::new()),
             last_overlay_rect: None,
             last_overlay_hwnd: None,
             dismiss_key_down: [false; 6],
@@ -1515,6 +1657,60 @@ pub fn notify_overlay_hide(_raw_hwnd: isize) {}
 
 #[cfg(not(windows))]
 pub fn run_tray_and_hooks(_state: &std::sync::Arc<crate::server::AppState>, _launch_url: &str) {}
+
+/// Payload delivered to the Win32 overlay UI thread for initial display or progressive updates.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct OverlayUpdatePayload {
+    pub(crate) scan_gen: u64,
+    pub(crate) target_hwnd: isize,
+    pub(crate) client_rect_screen: poe2_core::ScreenRect,
+    pub(crate) annotations: Vec<poe2_core::OverlayAnnotation>,
+    pub(crate) stack_annotations: Option<Vec<poe2_core::OverlayAnnotation>>,
+    pub(crate) stack_modifier: crate::settings::StackModifier,
+    pub(crate) captured_frame: Option<poe2_core::FrameSnapshot>,
+    pub(crate) is_progressive_update: bool,
+    pub(crate) pending_gem_job: Option<crate::overlay_runtime::ExpeditionPendingGemJob>,
+}
+
+/// Filters queued [`OverlayUpdatePayload`]s against `current_scan_gen` on EVERY message so stale
+/// payloads from superseded scans can never clobber a newer payload, while preserving
+/// `captured_frame` (and initial-display metadata) if a progressive update coalesces right behind
+/// an initial payload in the same drain.
+#[must_use]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn coalesce_overlay_updates<I>(
+    payloads: I,
+    current_scan_gen: u64,
+) -> Option<OverlayUpdatePayload>
+where
+    I: IntoIterator<Item = OverlayUpdatePayload>,
+{
+    let mut latest: Option<OverlayUpdatePayload> = None;
+    for payload in payloads {
+        if payload.scan_gen != current_scan_gen {
+            continue;
+        }
+        if let Some(prev) = latest.take() {
+            let mut merged = payload;
+            if merged.is_progressive_update && merged.captured_frame.is_none() {
+                merged.captured_frame = prev.captured_frame;
+            }
+            if !prev.is_progressive_update && merged.is_progressive_update {
+                merged.is_progressive_update = false;
+                if merged.pending_gem_job.is_none() {
+                    merged.pending_gem_job = prev.pending_gem_job;
+                }
+                if merged.stack_annotations.is_none() {
+                    merged.stack_annotations = prev.stack_annotations;
+                }
+            }
+            latest = Some(merged);
+        } else {
+            latest = Some(payload);
+        }
+    }
+    latest
+}
 
 /// All supported physical Win32 virtual-key codes monitored during active hotkey capture mode.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1710,7 +1906,162 @@ impl StackModifierState {
     }
 }
 
+/// Executes progressive Trade2 Runeforged gem fetches for an active Expedition overlay scan,
+/// cancelling immediately during rate-limit waits when the overlay hides/rescans, league changes,
+/// or `runeshape_gem_trade2_pricing` transitions `true -> false`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) async fn run_progressive_gem_fetch_loop<F>(
+    scan_gen: u64,
+    job: crate::overlay_runtime::ExpeditionPendingGemJob,
+    overlay_runtime: std::sync::Arc<crate::overlay_runtime::OverlayRuntime>,
+    trade2: std::sync::Arc<poe2_market::Trade2Client>,
+    active_scan_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    overlay_visible_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    overlay_cancel_notify: std::sync::Arc<tokio::sync::Notify>,
+    mut on_update: F,
+) where
+    F: FnMut(Vec<poe2_core::OverlayAnnotation>),
+{
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use crate::overlay_modules::expedition::{
+        GemCacheKey, GemPriceState, GemUnavailableReason, build_annotations_for_state,
+    };
+    use crate::overlay_runtime::MAX_PROGRESSIVE_GEM_KEYS;
+
+    let mut gem_states = job.initial_gem_states;
+    let mut unique_keys: Vec<GemCacheKey> = Vec::new();
+    for key in job.pending_keys {
+        if unique_keys.len() >= MAX_PROGRESSIVE_GEM_KEYS {
+            break;
+        }
+        if !unique_keys.contains(&key) {
+            unique_keys.push(key);
+        }
+    }
+    if unique_keys.is_empty() {
+        return;
+    }
+
+    let cache = overlay_runtime.gem_price_cache();
+    let coordinator = overlay_runtime.gem_fetch_coordinator();
+    let gem_cancel_notify = overlay_runtime.gem_pricing_cancel_notify();
+
+    let overlay_still_active = || {
+        active_scan_gen.load(Ordering::Acquire) == scan_gen
+            && overlay_visible_flag.load(Ordering::Acquire)
+            && overlay_runtime
+                .current_league()
+                .is_some_and(|l| l.eq_ignore_ascii_case(&job.league))
+    };
+
+    let finish_disabled =
+        |gem_states: &mut std::collections::HashMap<GemCacheKey, GemPriceState>,
+         remaining: &[GemCacheKey],
+         on_update: &mut F| {
+            for rem in remaining {
+                gem_states.insert(
+                    rem.clone(),
+                    GemPriceState::Unavailable(GemUnavailableReason::Disabled),
+                );
+            }
+            if overlay_still_active() {
+                let annotations = build_annotations_for_state(&job.state, gem_states);
+                on_update(annotations);
+            }
+        };
+
+    for (idx, key) in unique_keys.iter().enumerate() {
+        if !overlay_still_active() {
+            break;
+        }
+        if !overlay_runtime.is_gem_pricing_enabled() {
+            finish_disabled(&mut gem_states, &unique_keys[idx..], &mut on_update);
+            break;
+        }
+
+        // Cancel promptly during RateLimiter waits when overlay dismisses, rescans, or
+        // `runeshape_gem_trade2_pricing` is toggled off; once POST /search is dispatched,
+        // the coordinator task completes & caches it.
+        let cancelled_by_disable = AtomicBool::new(false);
+        let wait_inactive = async {
+            loop {
+                let ov_notified = overlay_cancel_notify.notified();
+                let gem_notified = gem_cancel_notify.notified();
+                tokio::pin!(ov_notified);
+                tokio::pin!(gem_notified);
+                ov_notified.as_mut().enable();
+                gem_notified.as_mut().enable();
+
+                if !overlay_still_active() {
+                    break;
+                }
+                if !overlay_runtime.is_gem_pricing_enabled() {
+                    cancelled_by_disable.store(true, Ordering::Release);
+                    break;
+                }
+                tokio::select! {
+                    () = &mut ov_notified => {}
+                    () = &mut gem_notified => {}
+                    () = tokio::time::sleep(Duration::from_millis(50)) => {}
+                }
+            }
+        };
+        let Some(outcome) = coordinator
+            .fetch_or_join_until(
+                key.clone(),
+                &trade2,
+                &job.market_prices,
+                &cache,
+                wait_inactive,
+            )
+            .await
+        else {
+            if cancelled_by_disable.load(Ordering::Acquire)
+                || !overlay_runtime.is_gem_pricing_enabled()
+            {
+                finish_disabled(&mut gem_states, &unique_keys[idx..], &mut on_update);
+            }
+            break;
+        };
+
+        if !overlay_still_active() {
+            break;
+        }
+        if !overlay_runtime.is_gem_pricing_enabled() {
+            finish_disabled(&mut gem_states, &unique_keys[idx..], &mut on_update);
+            break;
+        }
+
+        if outcome.abort_remaining_as_rate_limited {
+            for rem in &unique_keys[idx..] {
+                gem_states.insert(
+                    rem.clone(),
+                    GemPriceState::Unavailable(GemUnavailableReason::RateLimited),
+                );
+            }
+            if overlay_still_active() {
+                let annotations = build_annotations_for_state(&job.state, &gem_states);
+                on_update(annotations);
+            }
+            break;
+        }
+
+        gem_states.insert(key.clone(), outcome.state);
+
+        if !overlay_still_active() {
+            break;
+        }
+
+        let annotations = build_annotations_for_state(&job.state, &gem_states);
+        on_update(annotations);
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use crate::settings::StackModifier;
 
@@ -1883,5 +2234,306 @@ mod tests {
         assert!(build_captured_combo(0x73, false, true, false, false).is_err());
         // Unsupported VK (e.g. VK_F12 = 0x7B) rejected.
         assert!(build_captured_combo(0x7B, false, false, false, false).is_err());
+    }
+
+    #[test]
+    fn coalesce_overlay_updates_discards_stale_gens_and_preserves_captured_frame() {
+        use poe2_core::{FrameSnapshot, OverlayAnnotation, PriceConfidence, Rect, ScreenRect};
+
+        use super::{OverlayUpdatePayload, coalesce_overlay_updates};
+
+        let mk_ann = |text: &str| OverlayAnnotation {
+            rect: Rect {
+                x: 10,
+                y: 20,
+                width: 80,
+                height: 24,
+            },
+            badge_text: text.to_owned(),
+            highlight_rank: None,
+            confidence: PriceConfidence::LowVol,
+            tooltip_lines: Vec::new(),
+            is_slot: false,
+        };
+        let mk_payload = |scan_gen: u64,
+                          badge: &str,
+                          is_progressive: bool,
+                          with_frame: bool|
+         -> OverlayUpdatePayload {
+            OverlayUpdatePayload {
+                scan_gen,
+                target_hwnd: 42,
+                client_rect_screen: ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                annotations: vec![mk_ann(badge)],
+                stack_annotations: None,
+                stack_modifier: StackModifier::Shift,
+                captured_frame: with_frame.then(|| FrameSnapshot {
+                    width: 2,
+                    height: 2,
+                    rgba: vec![255; 16],
+                }),
+                is_progressive_update: is_progressive,
+                pending_gem_job: None,
+            }
+        };
+
+        // 1. Late stale payload (gen 4) arriving AFTER current payload (gen 5) MUST NOT clobber gen 5!
+        let merged = coalesce_overlay_updates(
+            vec![
+                mk_payload(5, "50 Ex", false, true),
+                mk_payload(4, "STALE", true, false),
+            ],
+            5,
+        )
+        .expect("gen 5 payload must survive trailing stale gen 4");
+        assert_eq!(merged.scan_gen, 5);
+        assert_eq!(merged.annotations[0].badge_text, "50 Ex");
+        assert!(merged.captured_frame.is_some());
+        assert!(!merged.is_progressive_update);
+
+        // 2. Progressive update (captured_frame: None) right behind initial payload (captured_frame: Some)
+        //    in the same drain preserves captured_frame and initial-display semantics.
+        let coalesced = coalesce_overlay_updates(
+            vec![
+                mk_payload(7, "...", false, true),
+                mk_payload(7, "~25 Ex", true, false),
+                mk_payload(6, "OLD", false, false),
+            ],
+            7,
+        )
+        .expect("coalesced gen 7 payload");
+        assert_eq!(coalesced.scan_gen, 7);
+        assert_eq!(coalesced.annotations[0].badge_text, "~25 Ex");
+        assert!(coalesced.captured_frame.is_some());
+        assert!(!coalesced.is_progressive_update);
+
+        // 3. Pure progressive updates on an already-visible overlay stay is_progressive_update = true.
+        let prog = coalesce_overlay_updates(
+            vec![
+                mk_payload(8, "~10 Ex", true, false),
+                mk_payload(8, "~15 Ex", true, false),
+            ],
+            8,
+        )
+        .expect("progressive gen 8 payload");
+        assert_eq!(prog.annotations[0].badge_text, "~15 Ex");
+        assert!(prog.is_progressive_update);
+        assert!(prog.captured_frame.is_none());
+
+        // 4. All-stale batch returns None.
+        assert!(coalesce_overlay_updates(vec![mk_payload(3, "OLD", false, false)], 9).is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::unwrap_used)]
+    async fn disabling_runeshape_gem_trade2_pricing_cancels_queued_fetches_and_clears_pending() {
+        use std::collections::{BTreeMap, HashMap};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use poe2_core::{DisplayCurrency, GameLanguage};
+        use poe2_market::{LivePriceBook, RateLimiter, Trade2Client};
+        use poe2_vision::expedition::RuneshapeGemKind;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        use super::run_progressive_gem_fetch_loop;
+        use crate::overlay_modules::OverlayScanConfig;
+        use crate::overlay_modules::expedition::{
+            ExpeditionPendingState, GemCacheKey, GemPriceState,
+        };
+        use crate::overlay_runtime::{
+            ExpeditionPendingGemJob, OverlayRuntime, live_market_prices_from_book,
+        };
+
+        let search_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&search_hits);
+        let app = Router::new()
+            .route(
+                "/search/poe2/{league}",
+                post(move || {
+                    let hits = Arc::clone(&hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "id": "disabledTest1",
+                            "total": 3,
+                            "result": ["d1", "d2", "d3"]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/fetch/{ids}",
+                get(|| async { Json(serde_json::json!({ "result": [] })) }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_gem_disable_cancel_test_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = poe2_data::CatalogStore::open(&dir).unwrap();
+        drop(store);
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let book = LivePriceBook::new(
+            "TestLeague",
+            now,
+            150.0,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Vec::new(),
+        );
+        let market_prices = live_market_prices_from_book(&book);
+
+        let k1 = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Skill,
+            canonical_en: "Conductive Runes".to_owned(),
+            exact_level: Some(20),
+        };
+        let k2 = GemCacheKey {
+            league: "TestLeague".to_owned(),
+            kind: RuneshapeGemKind::Support,
+            canonical_en: "Concussive Runes".to_owned(),
+            exact_level: None,
+        };
+
+        // Case 1: show_unknown_badges = true -> flipping true -> false during RateLimiter wait
+        // sends 0 HTTP requests and emits 1 final update replacing "..." with "?".
+        let runtime = Arc::new(OverlayRuntime::new(&dir));
+        *runtime.price_book_handle().write().unwrap() = Some(Arc::new(book.clone()));
+        assert!(runtime.is_gem_pricing_enabled());
+
+        let limiter = RateLimiter::default();
+        limiter.acquire(true).await.unwrap();
+        let trade2 = Arc::new(
+            Trade2Client::new(limiter)
+                .unwrap()
+                .with_api_base(format!("http://{addr}")),
+        );
+
+        let mut initial_states = HashMap::new();
+        initial_states.insert(k1.clone(), GemPriceState::Pending);
+        initial_states.insert(k2.clone(), GemPriceState::Pending);
+        let state_show = ExpeditionPendingState::for_gem_rows_test(
+            "TestLeague",
+            &[k1.clone(), k2.clone()],
+            OverlayScanConfig {
+                language: GameLanguage::En,
+                display_currency: DisplayCurrency::Exalted,
+                show_unknown_badges: true,
+                show_legend: false,
+                min_display_ex: 0.0,
+            },
+            Some(150.0),
+            None,
+        );
+        let job_show = ExpeditionPendingGemJob {
+            league: "TestLeague".to_owned(),
+            state: state_show,
+            initial_gem_states: initial_states.clone(),
+            pending_keys: vec![k1.clone(), k2.clone()],
+            market_prices: market_prices.clone(),
+        };
+
+        let runtime_flip = Arc::clone(&runtime);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            runtime_flip.set_gem_pricing_enabled(false);
+        });
+
+        let mut updates_show = Vec::new();
+        run_progressive_gem_fetch_loop(
+            1,
+            job_show,
+            Arc::clone(&runtime),
+            Arc::clone(&trade2),
+            Arc::new(AtomicU64::new(1)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Notify::new()),
+            |anns| updates_show.push(anns),
+        )
+        .await;
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            search_hits.load(Ordering::SeqCst),
+            0,
+            "disabling gem pricing during rate-limit wait must send 0 HTTP requests"
+        );
+        assert_eq!(updates_show.len(), 1);
+        assert_eq!(updates_show[0].len(), 2);
+        assert!(updates_show[0].iter().all(|a| a.badge_text == "?"));
+        assert!(updates_show[0].iter().all(|a| {
+            a.tooltip_lines.iter().any(|l| {
+                l == crate::overlay_modules::expedition::GemUnavailableReason::Disabled.label_ru()
+            })
+        }));
+
+        // Case 2: show_unknown_badges = false -> emits 1 final empty update clearing "..." badges.
+        let state_hide = ExpeditionPendingState::for_gem_rows_test(
+            "TestLeague",
+            &[k1.clone(), k2.clone()],
+            OverlayScanConfig {
+                language: GameLanguage::En,
+                display_currency: DisplayCurrency::Exalted,
+                show_unknown_badges: false,
+                show_legend: false,
+                min_display_ex: 0.0,
+            },
+            Some(150.0),
+            None,
+        );
+        let job_hide = ExpeditionPendingGemJob {
+            league: "TestLeague".to_owned(),
+            state: state_hide,
+            initial_gem_states: initial_states,
+            pending_keys: vec![k1, k2],
+            market_prices,
+        };
+        let mut updates_hide = Vec::new();
+        run_progressive_gem_fetch_loop(
+            2,
+            job_hide,
+            Arc::clone(&runtime),
+            trade2,
+            Arc::new(AtomicU64::new(2)),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(Notify::new()),
+            |anns| updates_hide.push(anns),
+        )
+        .await;
+        assert_eq!(updates_hide.len(), 1);
+        assert!(
+            updates_hide[0].is_empty(),
+            "with show_unknown_badges=false, disabled gems must clear pending '...' badges"
+        );
+        assert_eq!(search_hits.load(Ordering::SeqCst), 0);
+
+        srv.abort();
+        assert!(
+            std::fs::remove_dir_all(&dir).is_ok(),
+            "failed to remove temp dir {}",
+            dir.display()
+        );
     }
 }

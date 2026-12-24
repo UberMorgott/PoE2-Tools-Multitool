@@ -29,8 +29,8 @@ pub use essence::{
     detect_essence_monolith, is_monolith_anchor_line, next_tier_name, parse_essence_line,
 };
 pub use expedition::{
-    RuneshapePanel, default_runeshape_list_rect, locate_runeshape_panel, parse_runeshape_line,
-    runeshape_list_rect,
+    RuneshapeGemKind, RuneshapeGemLine, RuneshapePanel, default_runeshape_list_rect,
+    locate_runeshape_panel, parse_runeshape_gem, parse_runeshape_line, runeshape_list_rect,
 };
 pub use game_view::{
     MAX_UI_ASPECT, NormalizedView, REF_HEIGHT, compute_masked_ncc, crop_rgba, normalize_to_1440,

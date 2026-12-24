@@ -32,6 +32,7 @@ function makeDefaultSettings(): MultitoolSettings {
       copy_overlay_screenshot: false,
       min_display_ex: 0,
       stack_modifier: 'shift',
+      runeshape_gem_trade2_pricing: true,
     },
     modules: {
       expedition: true,

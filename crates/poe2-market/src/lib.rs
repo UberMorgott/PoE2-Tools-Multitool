@@ -43,15 +43,16 @@ pub use live_feeds::{
     parse_poe_ninja_stash_overview, parse_poe2scout_by_category, parse_slot_size_from_image_url,
 };
 pub use trade2::{
-    RateLimitRule, RateLimitState, RateLimiter, Trade2Client, TradeListingPreview,
-    TradeLotShapeFilter, TradePrice, TradeQuery, TradeSearchPreview, TradeStatCountGroup,
-    TradeStatFilter, WandTradeFilter, build_browser_url, build_item_trade_query,
-    build_wand_trade_query, clean_trade2_mod_markup, count_listing_explicit_mods,
+    GemEstimateOutcome, GemTradeQuote, RateLimitRule, RateLimitState, RateLimiter, Trade2Client,
+    TradeListingPreview, TradeLotShapeFilter, TradePrice, TradeQuery, TradeSearchPreview,
+    TradeStatCountGroup, TradeStatFilter, WandTradeFilter, build_browser_url,
+    build_gem_trade_query, build_item_trade_query, build_wand_trade_query, clean_trade2_mod_markup,
+    count_listing_explicit_mods, estimate_gem_trade_quote, evaluate_gem_trade_preview,
     filter_listings_by_shape, listing_matches_shape, map_explicit_mod_stats_to_trade_filters,
     map_explicit_mod_to_trade_stat, map_explicit_mod_to_trade_stats,
     map_fractured_mod_stats_to_trade_filters, map_fractured_mod_to_trade_stat,
     parse_rate_limit_header, parse_rate_limit_state_header, parse_trade2_fetch_response,
-    parse_trade2_search_response, trade_price_to_exalted,
+    parse_trade2_search_response, strict_trade_price_to_exalted, trade_price_to_exalted,
 };
 
 #[cfg(test)]

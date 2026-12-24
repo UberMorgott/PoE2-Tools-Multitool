@@ -602,6 +602,7 @@ export interface OverlaySettings {
   copy_overlay_screenshot: boolean;
   min_display_ex: number;
   stack_modifier: StackModifier;
+  runeshape_gem_trade2_pricing: boolean;
 }
 
 export interface ModuleSettings {

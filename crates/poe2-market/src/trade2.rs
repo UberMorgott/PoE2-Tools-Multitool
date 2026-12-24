@@ -271,6 +271,48 @@ impl RateLimiter {
         }
     }
 
+    /// Cancellable variant of [`Self::acquire`]: checks `should_continue` before waiting, in
+    /// bounded sleep slices while waiting for spacing/window release, and atomically under the
+    /// mutex immediately before reserving a slot. Returns `Ok(false)` without consuming a slot if
+    /// `should_continue()` becomes `false` before acquisition completes.
+    ///
+    /// # Errors
+    /// Returns [`MarketError::RateLimited`] if an active 429 / penalty block is in effect.
+    pub async fn acquire_if<F: Fn() -> bool>(
+        &self,
+        is_search: bool,
+        should_continue: &F,
+    ) -> Result<bool> {
+        let kind = if is_search {
+            EndpointKind::Search
+        } else {
+            EndpointKind::Fetch
+        };
+        loop {
+            if !should_continue() {
+                return Ok(false);
+            }
+            let wait = {
+                let mut guard = self.inner.lock().await;
+                if !should_continue() {
+                    return Ok(false);
+                }
+                let now = Instant::now();
+                let delay = Self::compute_wait_locked(&mut guard, now, kind)?;
+                if delay.is_zero() {
+                    match kind {
+                        EndpointKind::Search => guard.last_search = Some(now),
+                        EndpointKind::Fetch => guard.last_fetch = Some(now),
+                    }
+                    guard.endpoint_hits.entry(kind).or_default().push_back(now);
+                    return Ok(true);
+                }
+                delay
+            };
+            tokio::time::sleep(wait.min(Duration::from_millis(50))).await;
+        }
+    }
+
     /// Updates internal policy windows from GGG response headers (`X-Rate-Limit-*`, `Retry-After`)
     /// scoped to the calling endpoint (`is_search`).
     pub async fn update_from_headers(&self, headers: &HeaderMap, now: Instant, is_search: bool) {
@@ -533,6 +575,39 @@ pub fn build_item_trade_query(trade_category: &str, filter: &WandTradeFilter) ->
     }
     query_obj.insert("filters".to_owned(), Value::Object(filters));
     query_obj.insert("stats".to_owned(), Value::Array(stats_blocks));
+
+    TradeQuery {
+        payload: json!({
+            "query": Value::Object(query_obj),
+            "sort": { "price": "asc" }
+        }),
+    }
+}
+
+/// Builds a `PoE` 2 Trade2 search JSON query for an uncorrupted skill/support gem by exact
+/// English base type name and optional exact gem level (`min = max = lv`).
+#[must_use]
+pub fn build_gem_trade_query(gem_name_en: &str, exact_level: Option<u8>) -> TradeQuery {
+    let mut misc_filters = serde_json::Map::new();
+    misc_filters.insert("corrupted".to_owned(), json!({ "option": "false" }));
+    if let Some(lv) = exact_level {
+        misc_filters.insert("gem_level".to_owned(), json!({ "min": lv, "max": lv }));
+    }
+
+    let mut query_obj = serde_json::Map::new();
+    query_obj.insert("status".to_owned(), json!({ "option": "securable" }));
+    let gem_type = gem_name_en.trim();
+    if !gem_type.is_empty() {
+        query_obj.insert("type".to_owned(), json!(gem_type));
+    }
+    query_obj.insert(
+        "filters".to_owned(),
+        json!({
+            "misc_filters": {
+                "filters": Value::Object(misc_filters)
+            }
+        }),
+    );
 
     TradeQuery {
         payload: json!({
@@ -1313,12 +1388,247 @@ pub fn trade_price_to_exalted(
     (total.is_finite() && total > 0.0).then_some(total)
 }
 
+/// Aggregated Trade2 gem market quote derived from independent uncorrupted seller listings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GemTradeQuote {
+    pub unit_ex: f64,
+    pub min_ex: f64,
+    pub max_ex: f64,
+    pub seller_count: u32,
+    pub total_listings: u32,
+    pub search_url: Option<String>,
+}
+
+fn lookup_strict_live_ex(prices: &crate::economy::MarketPrices, keys: &[&str]) -> Option<f64> {
+    keys.iter().find_map(|k| {
+        prices
+            .price_in_exalted(k)
+            .filter(|v| v.is_finite() && *v > 0.0)
+    })
+}
+
+/// Strictly converts a Trade2 [`TradePrice`] into Exalted Orbs using ONLY live league
+/// [`crate::economy::MarketPrices`] with zero hardcoded fallback currency rates.
+#[must_use]
+pub fn strict_trade_price_to_exalted(
+    price: &TradePrice,
+    prices: &crate::economy::MarketPrices,
+) -> Option<f64> {
+    if !price.amount.is_finite() || price.amount <= 0.0 {
+        return None;
+    }
+    let cur = price.currency.trim().to_ascii_lowercase();
+    let unit_ex = match cur.as_str() {
+        "exalted" | "exa" | "ex" | "exalted-orb" => Some(1.0),
+        "divine" | "div" | "divine-orb" => (prices.divine_to_exalted.is_finite()
+            && prices.divine_to_exalted > 0.0)
+            .then_some(prices.divine_to_exalted),
+        "chaos" | "chaos-orb" => lookup_strict_live_ex(prices, &["chaos", "Chaos Orb"]),
+        "alch" | "alchemy" | "orb-of-alchemy" => {
+            lookup_strict_live_ex(prices, &["alch", "alchemy", "Orb of Alchemy"])
+        }
+        "regal" | "regal-orb" => lookup_strict_live_ex(prices, &["regal", "Regal Orb"]),
+        "annul" | "orb-of-annulment" => {
+            lookup_strict_live_ex(prices, &["annul", "Orb of Annulment"])
+        }
+        "vaal" | "vaal-orb" => lookup_strict_live_ex(prices, &["vaal", "vaal-orb", "Vaal Orb"]),
+        "chance" | "orb-of-chance" => lookup_strict_live_ex(prices, &["chance", "Orb of Chance"]),
+        "transmute" | "orb-of-transmutation" => {
+            lookup_strict_live_ex(prices, &["transmute", "Orb of Transmutation"])
+        }
+        "aug" | "augment" | "orb-of-augmentation" => {
+            lookup_strict_live_ex(prices, &["augment", "aug", "Orb of Augmentation"])
+        }
+        "mirror" | "mirror-of-kalandra" => {
+            lookup_strict_live_ex(prices, &["mirror", "Mirror of Kalandra"])
+        }
+        "artificer" | "artificers-orb" => {
+            lookup_strict_live_ex(prices, &["artificer", "artificers-orb", "Artificer's Orb"])
+        }
+        "gcp" | "gemcutters-prism" => {
+            lookup_strict_live_ex(prices, &["gcp", "gemcutters-prism", "Gemcutter's Prism"])
+        }
+        "bauble" | "glassblowers-bauble" => lookup_strict_live_ex(
+            prices,
+            &["bauble", "glassblowers-bauble", "Glassblower's Bauble"],
+        ),
+        "scrap" | "armourers-scrap" => {
+            lookup_strict_live_ex(prices, &["scrap", "armourers-scrap", "Armourer's Scrap"])
+        }
+        "whetstone" | "blacksmiths-whetstone" => lookup_strict_live_ex(
+            prices,
+            &[
+                "whetstone",
+                "blacksmiths-whetstone",
+                "Blacksmith's Whetstone",
+            ],
+        ),
+        "etcher" | "arcanists-etcher" => {
+            lookup_strict_live_ex(prices, &["etcher", "arcanists-etcher", "Arcanist's Etcher"])
+        }
+        other => lookup_strict_live_ex(prices, &[other]),
+    }?;
+    let total = price.amount * unit_ex;
+    (total.is_finite() && total > 0.0).then_some(total)
+}
+
+/// Structured outcome of evaluating a Trade2 gem search preview.
+///
+/// Separates confirmed market emptiness (`ConfirmedNoListings`, `ConfirmedInsufficientSellers`)
+/// from transient or conversion failures (`FetchWarning`, `TransientEmptyFetch`,
+/// `UnconvertibleCurrency`) so callers NEVER negative-cache transient failures.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GemEstimateOutcome {
+    Quoted(GemTradeQuote),
+    ConfirmedNoListings,
+    ConfirmedInsufficientSellers,
+    TransientEmptyFetch,
+    UnconvertibleCurrency,
+    FetchWarning,
+}
+
+/// Evaluates a Trade2 search preview for `expected_gem_en` using strictly live `prices`,
+/// returning a structured [`GemEstimateOutcome`].
+///
+/// Filters to uncorrupted listings matching `expected_gem_en` (case-insensitive) with non-empty
+/// seller accounts, deduplicates to the lowest convertible price per seller account, fails closed
+/// with [`GemEstimateOutcome::UnconvertibleCurrency`] if ANY valid matching listing cannot be
+/// converted (preventing mixed-currency floor inflation), requires at least 3 independent
+/// convertible sellers for [`GemEstimateOutcome::Quoted`], and only emits confirmed negative
+/// outcomes when `preview.total_known` proves all reported listings were fetched.
+#[must_use]
+pub fn evaluate_gem_trade_preview(
+    preview: &TradeSearchPreview,
+    expected_gem_en: &str,
+    prices: &crate::economy::MarketPrices,
+) -> GemEstimateOutcome {
+    if preview.fetch_warning.is_some() {
+        return GemEstimateOutcome::FetchWarning;
+    }
+    if preview.listings.is_empty() {
+        return if preview.total_known && preview.total_matches == 0 {
+            GemEstimateOutcome::ConfirmedNoListings
+        } else {
+            GemEstimateOutcome::TransientEmptyFetch
+        };
+    }
+    let expected = expected_gem_en.trim();
+    if expected.is_empty() {
+        return GemEstimateOutcome::ConfirmedInsufficientSellers;
+    }
+
+    let mut convertible_seller_prices: BTreeMap<String, f64> = BTreeMap::new();
+    let mut unconvertible_count = 0usize;
+    for listing in &preview.listings {
+        if listing.corrupted {
+            continue;
+        }
+        let gem_type = if listing.base_type.trim().is_empty() {
+            listing.item_name.trim()
+        } else {
+            listing.base_type.trim()
+        };
+        if !gem_type.eq_ignore_ascii_case(expected) {
+            continue;
+        }
+        let Some(seller) = listing
+            .seller_account
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(price) = listing.price.as_ref() else {
+            continue;
+        };
+        if !price.amount.is_finite() || price.amount <= 0.0 {
+            continue;
+        }
+        let seller_key = seller.to_ascii_lowercase();
+        if let Some(ex) = strict_trade_price_to_exalted(price, prices) {
+            convertible_seller_prices
+                .entry(seller_key)
+                .and_modify(|cur| {
+                    if ex < *cur {
+                        *cur = ex;
+                    }
+                })
+                .or_insert(ex);
+        } else {
+            unconvertible_count += 1;
+        }
+    }
+
+    // Fail closed BEFORE checking seller count: dropping cheaper unconvertible listings (e.g.
+    // 7 Regal listings with missing rate + 3 Ex listings) would inflate the median quote.
+    if unconvertible_count > 0 {
+        return GemEstimateOutcome::UnconvertibleCurrency;
+    }
+
+    let mut seller_prices: Vec<f64> = convertible_seller_prices.into_values().collect();
+    if seller_prices.len() < 3 {
+        let fetched_all = preview.total_known
+            && preview.listings.len()
+                >= usize::try_from(preview.total_matches).unwrap_or(usize::MAX);
+        return if fetched_all {
+            GemEstimateOutcome::ConfirmedInsufficientSellers
+        } else {
+            GemEstimateOutcome::TransientEmptyFetch
+        };
+    }
+    seller_prices.sort_by(f64::total_cmp);
+
+    let k = seller_prices.len().min(5);
+    let sample = &seller_prices[..k];
+    let unit_ex = match sample.len() {
+        3 => sample[1],
+        4 => f64::midpoint(sample[1], sample[2]),
+        5 => sample[2],
+        _ => return GemEstimateOutcome::ConfirmedInsufficientSellers,
+    };
+
+    let url = preview.browser_url.trim();
+    let total_listings = if preview.total_known {
+        preview.total_matches
+    } else {
+        u64::try_from(preview.listings.len()).unwrap_or(u64::MAX)
+    };
+    GemEstimateOutcome::Quoted(GemTradeQuote {
+        unit_ex,
+        min_ex: sample[0],
+        max_ex: sample[k - 1],
+        seller_count: u32::try_from(seller_prices.len()).unwrap_or(u32::MAX),
+        total_listings: u32::try_from(total_listings).unwrap_or(u32::MAX),
+        search_url: (!url.is_empty()).then(|| url.to_owned()),
+    })
+}
+
+/// Estimates a conservative Exalted Orb market quote for a gem from a Trade2 search preview.
+///
+/// Thin wrapper around [`evaluate_gem_trade_preview`] returning `Some(quote)` only for
+/// [`GemEstimateOutcome::Quoted`].
+#[must_use]
+pub fn estimate_gem_trade_quote(
+    preview: &TradeSearchPreview,
+    expected_gem_en: &str,
+    prices: &crate::economy::MarketPrices,
+) -> Option<GemTradeQuote> {
+    match evaluate_gem_trade_preview(preview, expected_gem_en, prices) {
+        GemEstimateOutcome::Quoted(quote) => Some(quote),
+        _ => None,
+    }
+}
+
 /// Result of a read-only anonymous Trade2 search + preview fetch.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct TradeSearchPreview {
     pub search_id: String,
     pub browser_url: String,
     pub total_matches: u64,
+    /// `true` only when the Trade2 search JSON response contained a numeric `"total"` field.
+    #[serde(default)]
+    pub total_known: bool,
     pub listings: Vec<TradeListingPreview>,
     /// Optional non-fatal error when `POST /search` succeeded (providing `search_id` + `browser_url`)
     /// but the subsequent `GET /fetch` preview step failed or was rate-limited.
@@ -1331,6 +1641,7 @@ pub struct TradeSearchPreview {
 pub struct RawSearchResponse {
     pub search_id: String,
     pub total: u64,
+    pub total_known: bool,
     pub result_ids: Vec<String>,
 }
 
@@ -1346,7 +1657,9 @@ pub fn parse_trade2_search_response(json: &str) -> Result<RawSearchResponse> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| MarketError::Parse("trade2 search response missing `id`".to_owned()))?
         .to_owned();
-    let total = root.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let total_opt = root.get("total").and_then(Value::as_u64);
+    let total_known = total_opt.is_some();
+    let total = total_opt.unwrap_or(0);
     let result_ids = root
         .get("result")
         .and_then(Value::as_array)
@@ -1359,6 +1672,7 @@ pub fn parse_trade2_search_response(json: &str) -> Result<RawSearchResponse> {
     Ok(RawSearchResponse {
         search_id,
         total,
+        total_known,
         result_ids,
     })
 }
@@ -1935,17 +2249,48 @@ impl Trade2Client {
     /// # Errors
     /// Returns [`MarketError::RateLimited`] immediately on HTTP 429 or active penalty without
     /// aggressive retrying, or [`MarketError`] on validation/network/parse errors.
-    #[allow(clippy::too_many_lines)]
     pub async fn search_and_preview(
         &self,
         league: &str,
         query: &TradeQuery,
         max_lots: usize,
     ) -> Result<TradeSearchPreview> {
+        self.search_and_preview_if(league, query, max_lots, || true)
+            .await?
+            .ok_or_else(|| MarketError::Http("trade2 search unexpectedly cancelled".to_owned()))
+    }
+
+    /// Cancellable variant of [`Self::search_and_preview`].
+    ///
+    /// Checks `should_continue` before entering the [`RateLimiter`], while waiting for rate-limit
+    /// clearance, and immediately before sending `POST /search`. If `should_continue()` returns
+    /// `false` before `POST /search` is dispatched, returns `Ok(None)` without sending any HTTP
+    /// request. Once `POST /search` is sent, lets the search + preview complete so callers can
+    /// cache the result.
+    ///
+    /// # Errors
+    /// Returns [`MarketError::RateLimited`] immediately on HTTP 429 or active penalty without
+    /// aggressive retrying, or [`MarketError`] on validation/network/parse errors.
+    #[allow(clippy::too_many_lines)]
+    pub async fn search_and_preview_if<F: Fn() -> bool>(
+        &self,
+        league: &str,
+        query: &TradeQuery,
+        max_lots: usize,
+        should_continue: F,
+    ) -> Result<Option<TradeSearchPreview>> {
         let league_clean = validate_path_segment(league, "league")?;
+        if !should_continue() {
+            return Ok(None);
+        }
 
         // 1. POST /api/trade2/search/poe2/{league}
-        self.limiter.acquire(true).await?;
+        if !self.limiter.acquire_if(true, &should_continue).await? {
+            return Ok(None);
+        }
+        if !should_continue() {
+            return Ok(None);
+        }
         let search_url = format!(
             "{}/search/poe2/{}",
             self.api_base,
@@ -1988,25 +2333,27 @@ impl Trade2Client {
 
         let take_n = max_lots.min(MAX_FETCH_LOTS).min(parsed.result_ids.len());
         if take_n == 0 {
-            return Ok(TradeSearchPreview {
+            return Ok(Some(TradeSearchPreview {
                 search_id: search_id_clean,
                 browser_url,
                 total_matches: parsed.total,
+                total_known: parsed.total_known,
                 listings: Vec::new(),
                 fetch_warning: None,
-            });
+            }));
         }
 
         // 2. GET /api/trade2/fetch/{ids}?query={search_id}&realm=poe2
         // Preserve `search_id` + filtered `browser_url` even if the follow-up fetch fails or is 429'd.
         if let Err(err) = self.limiter.acquire(false).await {
-            return Ok(TradeSearchPreview {
+            return Ok(Some(TradeSearchPreview {
                 search_id: search_id_clean,
                 browser_url,
                 total_matches: parsed.total,
+                total_known: parsed.total_known,
                 listings: Vec::new(),
                 fetch_warning: Some(err.to_string()),
-            });
+            }));
         }
         let joined_ids: String = parsed.result_ids[..take_n]
             .iter()
@@ -2021,13 +2368,14 @@ impl Trade2Client {
         let f_resp = match self.http.get(&fetch_url).send().await {
             Ok(r) => r,
             Err(e) => {
-                return Ok(TradeSearchPreview {
+                return Ok(Some(TradeSearchPreview {
                     search_id: search_id_clean,
                     browser_url,
                     total_matches: parsed.total,
+                    total_known: parsed.total_known,
                     listings: Vec::new(),
                     fetch_warning: Some(e.to_string()),
-                });
+                }));
             }
         };
 
@@ -2043,44 +2391,48 @@ impl Trade2Client {
             self.limiter
                 .record_rate_limit_block(f_now, retry_after)
                 .await;
-            return Ok(TradeSearchPreview {
+            return Ok(Some(TradeSearchPreview {
                 search_id: search_id_clean,
                 browser_url,
                 total_matches: parsed.total,
+                total_known: parsed.total_known,
                 listings: Vec::new(),
                 fetch_warning: Some(format!("HTTP 429 (повтор через {retry_after}с)")),
-            });
+            }));
         }
         let f_body = match f_resp.text().await {
             Ok(t) => t,
             Err(e) => {
-                return Ok(TradeSearchPreview {
+                return Ok(Some(TradeSearchPreview {
                     search_id: search_id_clean,
                     browser_url,
                     total_matches: parsed.total,
+                    total_known: parsed.total_known,
                     listings: Vec::new(),
                     fetch_warning: Some(e.to_string()),
-                });
+                }));
             }
         };
         if !f_status.is_success() {
-            return Ok(TradeSearchPreview {
+            return Ok(Some(TradeSearchPreview {
                 search_id: search_id_clean,
                 browser_url,
                 total_matches: parsed.total,
+                total_known: parsed.total_known,
                 listings: Vec::new(),
                 fetch_warning: Some(format!("HTTP {}", f_status.as_u16())),
-            });
+            }));
         }
 
         let listings = parse_trade2_fetch_response(&f_body)?;
-        Ok(TradeSearchPreview {
+        Ok(Some(TradeSearchPreview {
             search_id: search_id_clean,
             browser_url,
             total_matches: parsed.total,
+            total_known: parsed.total_known,
             listings,
             fetch_warning: None,
-        })
+        }))
     }
 }
 
@@ -2954,5 +3306,468 @@ mod tests {
         assert_eq!(lots[1].fractured_mod_crafted, vec![true]);
         assert_eq!(lots[2].fractured_mods, vec!["80% increased Spell Damage"]);
         assert_eq!(lots[2].fractured_mod_crafted, vec![false]);
+    }
+
+    fn make_live_prices(
+        div_rate: f64,
+        entries: &[(&str, &str, f64)],
+    ) -> crate::economy::MarketPrices {
+        let mut items = BTreeMap::new();
+        for &(id, name, ex) in entries {
+            items.insert(
+                crate::economy::normalize_key(id),
+                crate::economy::CurrencyPriceEntry {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    category: "Currency".to_owned(),
+                    exalted_value: ex,
+                    divine_value: if div_rate > 0.0 { ex / div_rate } else { 0.0 },
+                    volume: 100.0,
+                    primary_unit: None,
+                },
+            );
+        }
+        crate::economy::MarketPrices {
+            league: "Conquerors of Wraeclast".to_owned(),
+            fetched_unix_secs: 1_700_000_000,
+            source: crate::economy::PriceSource::PoeNinja,
+            divine_to_exalted: div_rate,
+            items,
+        }
+    }
+
+    fn make_gem_listing(
+        id: &str,
+        base_type: &str,
+        seller: Option<&str>,
+        amount: f64,
+        currency: &str,
+        corrupted: bool,
+    ) -> TradeListingPreview {
+        TradeListingPreview {
+            listing_id: id.to_owned(),
+            item_name: String::new(),
+            base_type: base_type.to_owned(),
+            rarity: "Gem".to_owned(),
+            identified: true,
+            ilvl: 0,
+            fractured: false,
+            corrupted,
+            mirrored: false,
+            price: Some(TradePrice {
+                amount,
+                currency: currency.to_owned(),
+                price_type: "~price".to_owned(),
+            }),
+            implicit_mods: Vec::new(),
+            fractured_mods: Vec::new(),
+            desecrated_mods: Vec::new(),
+            enchant_mods: Vec::new(),
+            rune_mods: Vec::new(),
+            crafted_mods: Vec::new(),
+            explicit_mods: Vec::new(),
+            fractured_mod_groups: Vec::new(),
+            fractured_mod_crafted: Vec::new(),
+            desecrated_mod_groups: Vec::new(),
+            crafted_mod_groups: Vec::new(),
+            explicit_mod_groups: Vec::new(),
+            augment_sockets: 0,
+            has_socket_bound_augment: false,
+            has_usable_augment_socket: false,
+            astrid_socketed: false,
+            granted_skills: Vec::new(),
+            seller_account: seller.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn build_gem_trade_query_matches_expected_trade2_json_shape() {
+        let q_lv20 = build_gem_trade_query("Conductive Runes", Some(20));
+        assert_eq!(
+            q_lv20.payload,
+            json!({
+                "query": {
+                    "status": { "option": "securable" },
+                    "type": "Conductive Runes",
+                    "filters": {
+                        "misc_filters": {
+                            "filters": {
+                                "corrupted": { "option": "false" },
+                                "gem_level": { "min": 20, "max": 20 }
+                            }
+                        }
+                    }
+                },
+                "sort": { "price": "asc" }
+            })
+        );
+
+        let q_support = build_gem_trade_query("Concussive Runes", None);
+        assert_eq!(
+            q_support.payload,
+            json!({
+                "query": {
+                    "status": { "option": "securable" },
+                    "type": "Concussive Runes",
+                    "filters": {
+                        "misc_filters": {
+                            "filters": {
+                                "corrupted": { "option": "false" }
+                            }
+                        }
+                    }
+                },
+                "sort": { "price": "asc" }
+            })
+        );
+        assert!(
+            q_support
+                .payload
+                .pointer("/query/filters/misc_filters/filters/gem_level")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn strict_trade_price_to_exalted_uses_only_live_prices_without_hardcoded_fallbacks() {
+        let empty = make_live_prices(0.0, &[]);
+        let p = |amount: f64, currency: &str| TradePrice {
+            amount,
+            currency: currency.to_owned(),
+            price_type: "~price".to_owned(),
+        };
+
+        // Exalted is always 1:1; all other currencies must fail when missing/invalid.
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(5.0, "exalted"), &empty),
+            Some(5.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(0.0, "exalted"), &empty),
+            None
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(-1.0, "exalted"), &empty),
+            None
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(f64::NAN, "exalted"), &empty),
+            None
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(1.0, "divine"), &empty),
+            None
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(10.0, "chaos"), &empty),
+            None
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(10.0, "regal"), &empty),
+            None
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(10.0, "alch"), &empty),
+            None
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(1.0, "annul"), &empty),
+            None
+        );
+        assert_eq!(strict_trade_price_to_exalted(&p(2.0, "vaal"), &empty), None);
+
+        // Live league prices convert accurately including Trade2 short codes -> MarketPrices entries.
+        let live = make_live_prices(
+            180.0,
+            &[
+                ("chaos", "Chaos Orb", 4.5),
+                ("regal", "Regal Orb", 0.2),
+                ("alchemy", "Orb of Alchemy", 0.8),
+                ("annul", "Orb of Annulment", 25.0),
+                ("vaal-orb", "Vaal Orb", 3.0),
+            ],
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(2.0, "divine"), &live),
+            Some(360.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(10.0, "chaos"), &live),
+            Some(45.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(5.0, "regal"), &live),
+            Some(1.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(5.0, "alch"), &live),
+            Some(4.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(2.0, "annul"), &live),
+            Some(50.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(3.0, "vaal"), &live),
+            Some(9.0)
+        );
+        assert_eq!(
+            strict_trade_price_to_exalted(&p(1.0, "unknown-orb"), &live),
+            None
+        );
+    }
+
+    #[test]
+    fn estimate_gem_trade_quote_dedups_sellers_filters_invalid_and_computes_medians() {
+        let live = make_live_prices(100.0, &[("chaos", "Chaos Orb", 10.0)]);
+        let mk_preview =
+            |listings: Vec<TradeListingPreview>, warning: Option<&str>| TradeSearchPreview {
+                search_id: "gemQ1".to_owned(),
+                browser_url: "https://www.pathofexile.com/trade2/search/poe2/League/gemQ1"
+                    .to_owned(),
+                total_matches: 42,
+                total_known: true,
+                listings,
+                fetch_warning: warning.map(str::to_owned),
+            };
+
+        // 1. fetch_warning -> None even with enough listings.
+        let warned = mk_preview(
+            vec![
+                make_gem_listing("1", "Conductive Runes", Some("s1"), 10.0, "exalted", false),
+                make_gem_listing("2", "Conductive Runes", Some("s2"), 20.0, "exalted", false),
+                make_gem_listing("3", "Conductive Runes", Some("s3"), 30.0, "exalted", false),
+            ],
+            Some("HTTP 429"),
+        );
+        assert!(estimate_gem_trade_quote(&warned, "Conductive Runes", &live).is_none());
+
+        // 2. Fewer than 3 independent sellers after dedup/filtering -> None.
+        let thin = mk_preview(
+            vec![
+                make_gem_listing(
+                    "1",
+                    "Conductive Runes",
+                    Some("Alice"),
+                    10.0,
+                    "exalted",
+                    false,
+                ),
+                make_gem_listing(
+                    "2",
+                    "Conductive Runes",
+                    Some("alice"),
+                    15.0,
+                    "exalted",
+                    false,
+                ),
+                make_gem_listing("3", "Conductive Runes", Some("Bob"), 20.0, "exalted", false),
+                // Corrupted, wrong base, missing seller, unpriced currency must all be excluded.
+                make_gem_listing("4", "Conductive Runes", Some("C"), 5.0, "exalted", true),
+                make_gem_listing("5", "Other Gem", Some("D"), 5.0, "exalted", false),
+                make_gem_listing("6", "Conductive Runes", None, 5.0, "exalted", false),
+                make_gem_listing("7", "Conductive Runes", Some("   "), 5.0, "exalted", false),
+                make_gem_listing("8", "Conductive Runes", Some("E"), 5.0, "regal", false),
+            ],
+            None,
+        );
+        assert!(estimate_gem_trade_quote(&thin, "Conductive Runes", &live).is_none());
+
+        // 3. Exactly 3 sellers with live conversion re-sorting (1 div = 100 ex, 5 chaos = 50 ex,
+        //    80 ex; plus duplicate seller taking minimum).
+        let three = mk_preview(
+            vec![
+                make_gem_listing("1", "Conductive Runes", Some("s1"), 1.0, "divine", false), // 100
+                make_gem_listing("2", "Conductive Runes", Some("s2"), 80.0, "exalted", false), // 80
+                make_gem_listing("3", "Conductive Runes", Some("s3"), 12.0, "chaos", false), // 120
+                make_gem_listing("4", "conductive runes", Some("S3"), 5.0, "chaos", false), // 50 (min for s3)
+            ],
+            None,
+        );
+        let q3 = estimate_gem_trade_quote(&three, "Conductive Runes", &live).unwrap();
+        assert_eq!(q3.unit_ex, 80.0); // median of [50, 80, 100]
+        assert_eq!(q3.min_ex, 50.0);
+        assert_eq!(q3.max_ex, 100.0);
+        assert_eq!(q3.seller_count, 3);
+        assert_eq!(q3.total_listings, 42);
+        assert_eq!(
+            q3.search_url.as_deref(),
+            Some("https://www.pathofexile.com/trade2/search/poe2/League/gemQ1")
+        );
+
+        // 4. Exactly 4 sellers -> average of p[1] and p[2].
+        let four = mk_preview(
+            vec![
+                make_gem_listing("1", "Conductive Runes", Some("s1"), 10.0, "exalted", false),
+                make_gem_listing("2", "Conductive Runes", Some("s2"), 20.0, "exalted", false),
+                make_gem_listing("3", "Conductive Runes", Some("s3"), 40.0, "exalted", false),
+                make_gem_listing("4", "Conductive Runes", Some("s4"), 100.0, "exalted", false),
+            ],
+            None,
+        );
+        let q4 = estimate_gem_trade_quote(&four, "Conductive Runes", &live).unwrap();
+        assert_eq!(q4.unit_ex, 30.0); // (20 + 40) / 2
+        assert_eq!(q4.min_ex, 10.0);
+        assert_eq!(q4.max_ex, 100.0);
+        assert_eq!(q4.seller_count, 4);
+
+        // 5. 6 sellers -> median of first 5 ([10, 20, 30, 40, 50] => 30), seller_count = 6,
+        //    max_ex = 50 (from top-5 sample), does NOT drop #1.
+        let six = mk_preview(
+            vec![
+                make_gem_listing("1", "Conductive Runes", Some("s1"), 500.0, "exalted", false),
+                make_gem_listing("2", "Conductive Runes", Some("s2"), 50.0, "exalted", false),
+                make_gem_listing("3", "Conductive Runes", Some("s3"), 10.0, "exalted", false),
+                make_gem_listing("4", "Conductive Runes", Some("s4"), 30.0, "exalted", false),
+                make_gem_listing("5", "Conductive Runes", Some("s5"), 20.0, "exalted", false),
+                make_gem_listing("6", "Conductive Runes", Some("s6"), 40.0, "exalted", false),
+            ],
+            None,
+        );
+        let q6 = estimate_gem_trade_quote(&six, "Conductive Runes", &live).unwrap();
+        assert_eq!(q6.unit_ex, 30.0);
+        assert_eq!(q6.min_ex, 10.0);
+        assert_eq!(q6.max_ex, 50.0);
+        assert_eq!(q6.seller_count, 6);
+    }
+
+    #[test]
+    fn evaluate_gem_trade_preview_distinguishes_transient_and_unconvertible_from_confirmed() {
+        let live_no_regal = make_live_prices(100.0, &[("chaos", "Chaos Orb", 10.0)]);
+        let mk_preview = |total_matches: u64,
+                          total_known: bool,
+                          listings: Vec<TradeListingPreview>,
+                          warning: Option<&str>| TradeSearchPreview {
+            search_id: "gemQ2".to_owned(),
+            browser_url: "https://www.pathofexile.com/trade2/search/poe2/League/gemQ2".to_owned(),
+            total_matches,
+            total_known,
+            listings,
+            fetch_warning: warning.map(str::to_owned),
+        };
+
+        // 1. fetch_warning always yields FetchWarning (never cached).
+        let warned = mk_preview(10, true, Vec::new(), Some("HTTP 429"));
+        assert_eq!(
+            evaluate_gem_trade_preview(&warned, "Conductive Runes", &live_no_regal),
+            GemEstimateOutcome::FetchWarning
+        );
+
+        // 2. total_known == true && total_matches == 0 -> ConfirmedNoListings (cacheable 600s).
+        let empty_confirmed = mk_preview(0, true, Vec::new(), None);
+        assert_eq!(
+            evaluate_gem_trade_preview(&empty_confirmed, "Conductive Runes", &live_no_regal),
+            GemEstimateOutcome::ConfirmedNoListings
+        );
+
+        // 3. Missing JSON "total" -> total_known == false -> TransientEmptyFetch (NEVER cache!).
+        let parsed_no_total =
+            parse_trade2_search_response(r#"{"id":"noTot1","result":[]}"#).unwrap();
+        assert!(!parsed_no_total.total_known);
+        assert_eq!(parsed_no_total.total, 0);
+        let missing_total_empty = mk_preview(0, false, Vec::new(), None);
+        assert_eq!(
+            evaluate_gem_trade_preview(&missing_total_empty, "Conductive Runes", &live_no_regal),
+            GemEstimateOutcome::TransientEmptyFetch
+        );
+
+        // 4. total_matches = 1785 with empty listings -> TransientEmptyFetch (NEVER cache!).
+        let transient_empty = mk_preview(1785, true, Vec::new(), None);
+        assert_eq!(
+            evaluate_gem_trade_preview(&transient_empty, "Conductive Runes", &live_no_regal),
+            GemEstimateOutcome::TransientEmptyFetch
+        );
+
+        // 5. total_matches = 1785 with only 2 fetched listings (vanished null lots) ->
+        //    TransientEmptyFetch (NOT ConfirmedInsufficientSellers!).
+        let partial_vanished = mk_preview(
+            1785,
+            true,
+            vec![
+                make_gem_listing("1", "Conductive Runes", Some("s1"), 10.0, "exalted", false),
+                make_gem_listing("2", "Conductive Runes", Some("s2"), 12.0, "exalted", false),
+            ],
+            None,
+        );
+        assert_eq!(
+            evaluate_gem_trade_preview(&partial_vanished, "Conductive Runes", &live_no_regal),
+            GemEstimateOutcome::TransientEmptyFetch
+        );
+
+        // 6. 3 Regal sellers when Regal rate is missing -> UnconvertibleCurrency (NEVER cache!).
+        let regal_only = mk_preview(
+            3,
+            true,
+            vec![
+                make_gem_listing("1", "Conductive Runes", Some("s1"), 5.0, "regal", false),
+                make_gem_listing("2", "Conductive Runes", Some("s2"), 6.0, "regal", false),
+                make_gem_listing("3", "Conductive Runes", Some("s3"), 7.0, "regal", false),
+            ],
+            None,
+        );
+        assert_eq!(
+            evaluate_gem_trade_preview(&regal_only, "Conductive Runes", &live_no_regal),
+            GemEstimateOutcome::UnconvertibleCurrency
+        );
+
+        // 7. Mixed currency: 7 Regal sellers (no Regal rate) + 3 Ex sellers (10/20/30 Ex) ->
+        //    UnconvertibleCurrency (NEVER inflates to Quoted(20 Ex)!).
+        let mixed_regal_ex = mk_preview(
+            10,
+            true,
+            vec![
+                make_gem_listing("r1", "Conductive Runes", Some("r1"), 1.0, "regal", false),
+                make_gem_listing("r2", "Conductive Runes", Some("r2"), 1.0, "regal", false),
+                make_gem_listing("r3", "Conductive Runes", Some("r3"), 2.0, "regal", false),
+                make_gem_listing("r4", "Conductive Runes", Some("r4"), 2.0, "regal", false),
+                make_gem_listing("r5", "Conductive Runes", Some("r5"), 3.0, "regal", false),
+                make_gem_listing("r6", "Conductive Runes", Some("r6"), 3.0, "regal", false),
+                make_gem_listing("r7", "Conductive Runes", Some("r7"), 4.0, "regal", false),
+                make_gem_listing("e1", "Conductive Runes", Some("e1"), 10.0, "exalted", false),
+                make_gem_listing("e2", "Conductive Runes", Some("e2"), 20.0, "exalted", false),
+                make_gem_listing("e3", "Conductive Runes", Some("e3"), 30.0, "exalted", false),
+            ],
+            None,
+        );
+        assert_eq!(
+            evaluate_gem_trade_preview(&mixed_regal_ex, "Conductive Runes", &live_no_regal),
+            GemEstimateOutcome::UnconvertibleCurrency
+        );
+
+        // 8. Confirmed total_known = true, total_matches = 2, listings = [seller1, seller2] ->
+        //    ConfirmedInsufficientSellers (cached 600s).
+        let genuine_thin = mk_preview(
+            2,
+            true,
+            vec![
+                make_gem_listing("1", "Conductive Runes", Some("s1"), 10.0, "exalted", false),
+                make_gem_listing("2", "Conductive Runes", Some("s2"), 12.0, "exalted", false),
+            ],
+            None,
+        );
+        assert_eq!(
+            evaluate_gem_trade_preview(&genuine_thin, "Conductive Runes", &live_no_regal),
+            GemEstimateOutcome::ConfirmedInsufficientSellers
+        );
+
+        // 9. Corrupted Regal seller is ignored and does not trigger UnconvertibleCurrency.
+        let genuine_thin_with_corrupted = mk_preview(
+            3,
+            true,
+            vec![
+                make_gem_listing("1", "Conductive Runes", Some("s1"), 10.0, "exalted", false),
+                make_gem_listing("2", "Conductive Runes", Some("s2"), 12.0, "exalted", false),
+                make_gem_listing("3", "Conductive Runes", Some("s3"), 5.0, "regal", true),
+            ],
+            None,
+        );
+        assert_eq!(
+            evaluate_gem_trade_preview(
+                &genuine_thin_with_corrupted,
+                "Conductive Runes",
+                &live_no_regal
+            ),
+            GemEstimateOutcome::ConfirmedInsufficientSellers
+        );
     }
 }

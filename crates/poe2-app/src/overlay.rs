@@ -96,14 +96,47 @@ impl OverlayWindow {
         alternate: Option<&[OverlayAnnotation]>,
         capture_bgra: bool,
     ) -> Result<Option<Vec<u8>>, String> {
+        self.update_dual_and_capture_bgra_with_show(
+            client_rect_screen,
+            primary,
+            alternate,
+            capture_bgra,
+            true,
+        )
+    }
+
+    /// Like [`Self::update_dual_and_capture_bgra`], with explicit `ensure_shown` control:
+    /// when `ensure_shown == false` (progressive update of an already-visible overlay), only
+    /// updates the layered bitmap via `UpdateLayeredWindow` without calling `SetWindowPos`,
+    /// `ShowWindow`, or switching active surfaces, and no-ops if the overlay is currently hidden.
+    ///
+    /// # Errors
+    /// Returns an error if offscreen DIB allocation, Direct2D rendering, or `UpdateLayeredWindow`
+    /// fails.
+    pub fn update_dual_and_capture_bgra_with_show(
+        &mut self,
+        client_rect_screen: ScreenRect,
+        primary: &[OverlayAnnotation],
+        alternate: Option<&[OverlayAnnotation]>,
+        capture_bgra: bool,
+        ensure_shown: bool,
+    ) -> Result<Option<Vec<u8>>, String> {
         #[cfg(windows)]
         {
-            self.inner
-                .update_dual(client_rect_screen, primary, alternate, capture_bgra)
+            self.inner.update_dual(
+                client_rect_screen,
+                primary,
+                alternate,
+                capture_bgra,
+                ensure_shown,
+            )
         }
         #[cfg(not(windows))]
         {
             let _ = (client_rect_screen, alternate, capture_bgra);
+            if !ensure_shown && !self.visible {
+                return Ok(None);
+            }
             self.visible = !primary.is_empty();
             Ok(None)
         }
@@ -919,10 +952,14 @@ mod win_overlay {
             primary: &[OverlayAnnotation],
             alternate: Option<&[OverlayAnnotation]>,
             capture_bgra: bool,
+            ensure_shown: bool,
         ) -> Result<Option<Vec<u8>>, String> {
-            self.clear_surfaces();
+            if !ensure_shown && !self.visible {
+                return Ok(None);
+            }
             if primary.is_empty() || client_rect_screen.width == 0 || client_rect_screen.height == 0
             {
+                self.clear_surfaces();
                 self.hide();
                 return Ok(None);
             }
@@ -938,7 +975,19 @@ mod win_overlay {
                 _ => None,
             };
 
-            Self::present_surface_layered(self.hwnd, client_rect_screen, &primary_surf, true)?;
+            let show_alt = !ensure_shown && self.showing_alternate && alt_surf.is_some();
+            let active_surf = if show_alt {
+                alt_surf.as_ref().unwrap_or(&primary_surf)
+            } else {
+                &primary_surf
+            };
+
+            Self::present_surface_layered(
+                self.hwnd,
+                client_rect_screen,
+                active_surf,
+                ensure_shown,
+            )?;
 
             let dib_copy = if capture_bgra {
                 let mut out = vec![0u8; primary_surf.byte_len];
@@ -956,11 +1005,14 @@ mod win_overlay {
                 None
             };
 
+            self.clear_surfaces();
             self.primary_surface = Some(primary_surf);
             self.alternate_surface = alt_surf;
             self.current_rect = Some(client_rect_screen);
-            self.showing_alternate = false;
-            self.visible = true;
+            self.showing_alternate = show_alt;
+            if ensure_shown {
+                self.visible = true;
+            }
             Ok(dib_copy)
         }
 

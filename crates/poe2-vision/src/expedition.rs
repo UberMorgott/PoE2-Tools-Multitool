@@ -27,6 +27,22 @@ const NON_MARKET_PREFIXES: &[&str] = &[
     "เลเวลสกิล",
 ];
 
+/// Kind of Runeforged gem reward shown on an Expedition Runeshape row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuneshapeGemKind {
+    Skill,
+    Support,
+}
+
+/// Parsed Expedition Runeshape gem reward line (e.g. `Skill Level 20: Conductive Runes` or
+/// `Support: Concussive Runes`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuneshapeGemLine {
+    pub kind: RuneshapeGemKind,
+    pub level: Option<u8>,
+    pub raw_name: String,
+}
+
 /// Structurally located Runeshape Combinations parchment panel in normalized 1440p coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuneshapePanel {
@@ -529,6 +545,120 @@ pub fn parse_runeshape_line(text: &str) -> Option<(u32, String)> {
     None
 }
 
+fn fold_en_gem_keyword(token: &str) -> String {
+    token
+        .chars()
+        .map(|ch| match ch.to_ascii_lowercase() {
+            'i' | 'l' | '1' | '|' | '!' => 'l',
+            '0' => 'o',
+            other => other,
+        })
+        .collect()
+}
+
+fn parse_gem_level(token: &str) -> Option<u8> {
+    let qty = parse_ocr_qty(token, true)?;
+    if !(1..=25).contains(&qty) {
+        return None;
+    }
+    u8::try_from(qty).ok()
+}
+
+fn clean_gem_name(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '•' | '·' | '-' | '—' | ':' | '|' | ' '))
+        .trim();
+    if cleaned.chars().filter(|c| c.is_alphabetic()).count() < 2 {
+        return None;
+    }
+    Some(cleaned.to_owned())
+}
+
+/// Parses a single OCR'd Expedition Runeshape gem reward line into its kind, optional level,
+/// and raw gem name.
+///
+/// Supports English (`Skill Level <N>: <name>`, `Skill: <name>`, `Support: <name>`) and
+/// Russian (`Уровень умения <N>: <name>`, `Умение <N> ур.: <name>`, `Умение уровня <N>: <name>`,
+/// `Умение: <name>`, `Поддержка: <name>`, `Камень поддержки: <name>`) rows while tolerating
+/// common OCR confusions (`1`/`I`/`|` for `l`, `0` for `o`, stray `•`/`|` separators).
+#[must_use]
+pub fn parse_runeshape_gem(line: &str) -> Option<RuneshapeGemLine> {
+    let (lhs, rhs) = line.split_once(':')?;
+    let raw_name = clean_gem_name(rhs)?;
+
+    let tokens: Vec<&str> = lhs
+        .split(|c: char| c.is_whitespace() || matches!(c, '•' | '·' | '—' | '*'))
+        .filter(|tok| {
+            !tok.is_empty()
+                && !tok
+                    .chars()
+                    .all(|c| matches!(c, '|' | '-' | '•' | '·' | '—' | '*'))
+        })
+        .collect();
+
+    if tokens.is_empty() {
+        return None;
+    }
+
+    // English patterns (with OCR-tolerant folding for Skill / Level / Support).
+    let en_folded: Vec<String> = tokens.iter().map(|t| fold_en_gem_keyword(t)).collect();
+    match en_folded.as_slice() {
+        [s] if s == "sklll" => {
+            return Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: None,
+                raw_name,
+            });
+        }
+        [s] if s == "support" => {
+            return Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Support,
+                level: None,
+                raw_name,
+            });
+        }
+        [s, lv_kw, _] if s == "sklll" && lv_kw == "level" => {
+            let level = parse_gem_level(tokens[2])?;
+            return Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(level),
+                raw_name,
+            });
+        }
+        _ => {}
+    }
+
+    // Russian patterns.
+    let ru_lower: Vec<String> = tokens
+        .iter()
+        .map(|t| t.trim_end_matches('.').to_lowercase())
+        .collect();
+    let (kind, level) = match ru_lower.as_slice() {
+        [a, b, _] if a == "уровень" && b == "умения" => {
+            (RuneshapeGemKind::Skill, Some(parse_gem_level(tokens[2])?))
+        }
+        [a, _, c] if a == "умение" && c == "ур" => {
+            (RuneshapeGemKind::Skill, Some(parse_gem_level(tokens[1])?))
+        }
+        [a, b, _] if a == "умение" && b == "уровня" => {
+            (RuneshapeGemKind::Skill, Some(parse_gem_level(tokens[2])?))
+        }
+        [a] if a == "умение" => (RuneshapeGemKind::Skill, None),
+        [a] if a == "поддержка" => (RuneshapeGemKind::Support, None),
+        [a, b] if a == "камень" && b == "поддержки" => {
+            (RuneshapeGemKind::Support, None)
+        }
+        _ => return None,
+    };
+
+    Some(RuneshapeGemLine {
+        kind,
+        level,
+        raw_name,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -885,5 +1015,166 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parses_runeshape_gem_lines_en_and_ocr_noise() {
+        // Screenshot & standard EN gem lines.
+        assert_eq!(
+            parse_runeshape_gem("Skill Level 20: Conductive Runes"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(20),
+                raw_name: "Conductive Runes".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Skill Level 20: Fragments Of The Past"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(20),
+                raw_name: "Fragments Of The Past".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Support: Concussive Runes"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Support,
+                level: None,
+                raw_name: "Concussive Runes".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Skill: Conductive Runes"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: None,
+                raw_name: "Conductive Runes".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Skill • : Conductive Runes"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: None,
+                raw_name: "Conductive Runes".to_owned(),
+            })
+        );
+
+        // OCR noise tolerances & stray bullets/bars.
+        assert_eq!(
+            parse_runeshape_gem("Ski11 Level 20: Conductive Runes"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(20),
+                raw_name: "Conductive Runes".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem(concat!("Skill Le", "ve1 20 | : • Conductive Runes —")),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(20),
+                raw_name: "Conductive Runes".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem(concat!("Ski|l Le", "veI 2O • : Fragments Of The Past |")),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(20),
+                raw_name: "Fragments Of The Past".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("• Supp0rt | : · Concussive Runes :"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Support,
+                level: None,
+                raw_name: "Concussive Runes".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Skill Level 1: Runic Surge"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(1),
+                raw_name: "Runic Surge".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Skill Level 25: Runic Surge"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(25),
+                raw_name: "Runic Surge".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_runeshape_gem_lines_ru_and_rejects_non_gems() {
+        // Russian variants.
+        assert_eq!(
+            parse_runeshape_gem("Уровень умения 20: Проводящие руны"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(20),
+                raw_name: "Проводящие руны".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Умение 20 ур.: Проводящие руны"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(20),
+                raw_name: "Проводящие руны".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Умение уровня 19: Осколки прошлого"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: Some(19),
+                raw_name: "Осколки прошлого".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Умение: Проводящие руны"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Skill,
+                level: None,
+                raw_name: "Проводящие руны".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Поддержка: Оглушающие руны"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Support,
+                level: None,
+                raw_name: "Оглушающие руны".to_owned(),
+            })
+        );
+        assert_eq!(
+            parse_runeshape_gem("Камень поддержки: Оглушающие руны"),
+            Some(RuneshapeGemLine {
+                kind: RuneshapeGemKind::Support,
+                level: None,
+                raw_name: "Оглушающие руны".to_owned(),
+            })
+        );
+
+        // Negative cases: currency/category rows, out-of-range levels, too-short names.
+        assert_eq!(parse_runeshape_gem("1x Orb of Annulment"), None);
+        assert_eq!(parse_runeshape_gem("Verisium Pile"), None);
+        assert_eq!(parse_runeshape_gem("Currency"), None);
+        assert_eq!(parse_runeshape_gem("Skill Level 0: Conductive Runes"), None);
+        assert_eq!(
+            parse_runeshape_gem("Skill Level 26: Conductive Runes"),
+            None
+        );
+        assert_eq!(parse_runeshape_gem("Skill: A"), None);
+        assert_eq!(parse_runeshape_gem("Support: ••• 123"), None);
+        assert_eq!(parse_runeshape_gem("Other Header: Conductive Runes"), None);
     }
 }

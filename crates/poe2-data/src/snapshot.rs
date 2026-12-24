@@ -260,6 +260,14 @@ pub struct SnapshotMeta {
     pub created_at: i64,
 }
 
+/// Definition of a Runeforged skill/meta/support gem loaded from the active catalog snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuneforgedGemDef {
+    pub name_en: String,
+    pub name_ru: Option<String>,
+    pub is_support: bool,
+}
+
 /// Persisted user crafting goal preset stored in SQLite.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SavedGoal {
@@ -901,6 +909,60 @@ impl CatalogStore {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// Loads unique Runeforged skill, meta, and support gems from the active snapshot's
+    /// `base_items` table, requiring the exact `"runeforged"` tag in `tags_json` and
+    /// deduplicating by `(name_en, is_support)`.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] or [`DataError::Json`] if querying or parsing `tags_json` fails.
+    pub fn load_runeforged_gems(&self) -> Result<Vec<RuneforgedGemDef>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT name_en, name_ru, item_class_id, tags_json
+             FROM base_items
+             WHERE snapshot_id = (SELECT id FROM snapshots WHERE is_active = 1)
+               AND item_class_id IN ('Active Skill Gem', 'Meta Skill Gem', 'Support Skill Gem')
+             ORDER BY name_en ASC, item_class_id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut dedup: BTreeMap<(String, bool), Option<String>> = BTreeMap::new();
+        while let Some(r) = rows.next()? {
+            let tags_json: String = r.get(3)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json)?;
+            if !tags.iter().any(|t| t == "runeforged") {
+                continue;
+            }
+            let name_en = r.get::<_, String>(0)?.trim().to_owned();
+            if name_en.is_empty() {
+                continue;
+            }
+            let name_ru = r
+                .get::<_, Option<String>>(1)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let item_class_id: String = r.get(2)?;
+            let is_support = item_class_id == "Support Skill Gem";
+
+            match dedup.entry((name_en, is_support)) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(name_ru);
+                }
+                std::collections::btree_map::Entry::Occupied(mut o) => {
+                    if o.get().is_none() && name_ru.is_some() {
+                        *o.get_mut() = name_ru;
+                    }
+                }
+            }
+        }
+        Ok(dedup
+            .into_iter()
+            .map(|((name_en, is_support), name_ru)| RuneforgedGemDef {
+                name_en,
+                name_ru,
+                is_support,
+            })
+            .collect())
     }
 
     /// Atomically replaces the community weight layer (`manual_override = 0`) with `overlay`
@@ -1681,6 +1743,36 @@ impl CatalogStore {
                 },
             )
             .optional()?)
+    }
+
+    /// Lists all cached market payloads for `league` whose `item_key` starts with `prefix`.
+    ///
+    /// # Errors
+    /// Returns [`DataError::Sqlite`] on query failure.
+    pub fn list_market_cache_prefix(
+        &self,
+        league: &str,
+        prefix: &str,
+    ) -> Result<Vec<MarketCacheEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT league, item_key, payload_json, fetched_at
+             FROM market_cache
+             WHERE league = ?1 AND substr(item_key, 1, length(?2)) = ?2
+             ORDER BY item_key ASC",
+        )?;
+        let rows = stmt.query_map(params![league, prefix], |r| {
+            Ok(MarketCacheEntry {
+                league: r.get(0)?,
+                item_key: r.get(1)?,
+                payload_json: r.get(2)?,
+                fetched_at: r.get(3)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }
 
@@ -3166,5 +3258,180 @@ mod tests {
         let aliases = ro.load_localized_item_aliases().unwrap();
         assert!(aliases.contains(&("Мастерская руна".to_owned(), "Masterwork Rune".to_owned())));
         assert!(!aliases.iter().any(|(_, en)| en == "Unlocalized Item"));
+    }
+
+    #[test]
+    fn load_runeforged_gems_filters_active_snapshot_exact_tag_and_deduplicates() {
+        let dir = TempDirGuard::new("runeforged_gems");
+        let mut store = CatalogStore::open(&dir.0).unwrap();
+        assert_eq!(store.load_runeforged_gems().unwrap(), Vec::new());
+
+        let make_gem_item =
+            |id: &str, class_id: &str, name_en: &str, name_ru: Option<&str>, tags: &[&str]| {
+                BaseItemRecord {
+                    id: id.to_owned(),
+                    item_class_id: class_id.to_owned(),
+                    name_en: name_en.to_owned(),
+                    name_ru: name_ru.map(str::to_owned),
+                    inherits_from: String::new(),
+                    drop_level: 1,
+                    mod_domain: 0,
+                    tags: tags.iter().map(|t| (*t).to_owned()).collect(),
+                    dds_icon: None,
+                    implicit_mods_en: Vec::new(),
+                    implicit_mods_ru: Vec::new(),
+                }
+            };
+
+        let add_gem_classes = |cat: &mut CatalogData| {
+            for cls in ["Active Skill Gem", "Meta Skill Gem", "Support Skill Gem"] {
+                if !cat.item_classes.iter().any(|c| c.id == cls) {
+                    cat.item_classes.push(ItemClassRecord {
+                        id: cls.to_owned(),
+                        name_en: cls.to_owned(),
+                        name_ru: None,
+                    });
+                }
+            }
+        };
+
+        // Snapshot 1 (will become inactive) with an old Runeforged gem.
+        let mut snap1 = build_fallback_wand_catalog();
+        add_gem_classes(&mut snap1);
+        snap1.base_items.push(make_gem_item(
+            "Metadata/Items/Gems/OldRuneforged",
+            "Active Skill Gem",
+            "Legacy Runeforged Gem",
+            Some("Старый камень"),
+            &["gem", "runeforged"],
+        ));
+        store
+            .publish_snapshot("fp-rf-1", "test", "0.4", &snap1)
+            .unwrap();
+
+        // Snapshot 2 (active) with Active, Meta, Support, duplicate, non-runeforged, substring tag,
+        // and non-gem equipment with "runeforged" tag.
+        let mut snap2 = build_fallback_wand_catalog();
+        add_gem_classes(&mut snap2);
+        let wand_class = snap2.item_classes[0].id.clone();
+        snap2.base_items.extend([
+            make_gem_item(
+                "Metadata/Items/Gems/ConductiveRunes1",
+                "Active Skill Gem",
+                "Conductive Runes",
+                None,
+                &["gem", "runeforged"],
+            ),
+            make_gem_item(
+                "Metadata/Items/Gems/ConductiveRunes2",
+                "Meta Skill Gem",
+                "Conductive Runes",
+                Some("Проводящие руны"),
+                &["runeforged"],
+            ),
+            make_gem_item(
+                "Metadata/Items/Gems/FragmentsOfThePast",
+                "Meta Skill Gem",
+                "Fragments of the Past",
+                Some("Осколки прошлого"),
+                &["meta_gem", "runeforged"],
+            ),
+            make_gem_item(
+                "Metadata/Items/Gems/ConcussiveRunes",
+                "Support Skill Gem",
+                "Concussive Runes",
+                Some("Оглушающие руны"),
+                &["support", "runeforged"],
+            ),
+            make_gem_item(
+                "Metadata/Items/Gems/RegularSkill",
+                "Active Skill Gem",
+                "Lightning Arrow",
+                Some("Молниеносная стрела"),
+                &["gem", "lightning"],
+            ),
+            make_gem_item(
+                "Metadata/Items/Gems/SubstringTagGem",
+                "Active Skill Gem",
+                "False Positive Gem",
+                None,
+                &["gem", "runeforged_variant", "not_runeforged"],
+            ),
+            make_gem_item(
+                "Metadata/Items/Weapons/RuneforgedWand",
+                &wand_class,
+                "Runeforged Wand",
+                Some("Рунный жезл"),
+                &["wand", "runeforged"],
+            ),
+        ]);
+        store
+            .publish_snapshot("fp-rf-2", "test", "0.5", &snap2)
+            .unwrap();
+
+        let gems = store.load_runeforged_gems().unwrap();
+        assert_eq!(
+            gems,
+            vec![
+                RuneforgedGemDef {
+                    name_en: "Concussive Runes".to_owned(),
+                    name_ru: Some("Оглушающие руны".to_owned()),
+                    is_support: true,
+                },
+                RuneforgedGemDef {
+                    name_en: "Conductive Runes".to_owned(),
+                    name_ru: Some("Проводящие руны".to_owned()),
+                    is_support: false,
+                },
+                RuneforgedGemDef {
+                    name_en: "Fragments of the Past".to_owned(),
+                    name_ru: Some("Осколки прошлого".to_owned()),
+                    is_support: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn list_market_cache_prefix_filters_exact_league_and_prefix() {
+        let dir = TempDirGuard::new("list_market_cache_prefix");
+        let mut store = CatalogStore::open(&dir.0).unwrap();
+        store
+            .put_market_cache(
+                "LeagueA",
+                "gem_trade2:v1:skill:conductive runes:lvl20",
+                r#"{"kind":"no_listings"}"#,
+            )
+            .unwrap();
+        store
+            .put_market_cache(
+                "LeagueA",
+                "gem_trade2:v1:support:concussive runes:any",
+                r#"{"kind":"insufficient_sellers"}"#,
+            )
+            .unwrap();
+        store
+            .put_market_cache("LeagueA", "other_prefix:foo", r#"{"x":1}"#)
+            .unwrap();
+        store
+            .put_market_cache(
+                "LeagueB",
+                "gem_trade2:v1:skill:conductive runes:lvl20",
+                r#"{"kind":"no_listings"}"#,
+            )
+            .unwrap();
+
+        let rows = store
+            .list_market_cache_prefix("LeagueA", "gem_trade2:v1:")
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].item_key,
+            "gem_trade2:v1:skill:conductive runes:lvl20"
+        );
+        assert_eq!(
+            rows[1].item_key,
+            "gem_trade2:v1:support:concussive runes:any"
+        );
     }
 }

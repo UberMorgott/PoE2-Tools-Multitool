@@ -650,7 +650,12 @@ async function setStackModifier(modifier: StackModifier): Promise<void> {
 }
 
 async function toggleOverlay(
-  key: 'show_unknown_badges' | 'show_legend' | 'hide_on_focus_loss' | 'copy_overlay_screenshot',
+  key:
+    | 'show_unknown_badges'
+    | 'show_legend'
+    | 'hide_on_focus_loss'
+    | 'copy_overlay_screenshot'
+    | 'runeshape_gem_trade2_pricing',
   ev: Event,
 ): Promise<void> {
   const input = ev.target as HTMLInputElement;
@@ -1265,6 +1270,23 @@ onUnmounted(() => {
                 :checked="settings.overlay.copy_overlay_screenshot"
                 :disabled="saving"
                 @change="toggleOverlay('copy_overlay_screenshot', $event)"
+              />
+            </label>
+
+            <label class="toggle-row">
+              <span class="toggle-copy">
+                <span class="settings-label">Оценка Runeforged-камней через Trade2 (кэш 30 мин)</span>
+                <span class="settings-hint">
+                  Фоновый анонимный запрос котировок камней Expedition Runeshape с кэшированием на 30 минут.
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                class="poe-switch"
+                :checked="settings.overlay.runeshape_gem_trade2_pricing"
+                :disabled="saving"
+                @change="toggleOverlay('runeshape_gem_trade2_pricing', $event)"
               />
             </label>
 

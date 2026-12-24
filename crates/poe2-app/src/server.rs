@@ -409,6 +409,8 @@ impl AppState {
             &data_dir,
             &initial_settings.league,
         ));
+        overlay_runtime
+            .set_gem_pricing_enabled(initial_settings.overlay.runeshape_gem_trade2_pricing);
         let runtime_handle = tokio::runtime::Handle::try_current().ok();
 
         Ok(Arc::new(Self {
@@ -872,6 +874,12 @@ impl AppState {
         }
     }
 
+    /// Returns a cloned handle to the server's Tokio runtime (when running inside Tokio).
+    #[must_use]
+    pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.runtime_handle.clone()
+    }
+
     fn reset_update_status_for_repo_change_locked(&self) {
         let mut st = self
             .update_status
@@ -894,6 +902,8 @@ impl AppState {
         league_patched: bool,
         resp: &SettingsResponse,
     ) {
+        self.overlay_runtime
+            .set_gem_pricing_enabled(resp.settings.overlay.runeshape_gem_trade2_pricing);
         let league_changed = !prev_league.eq_ignore_ascii_case(&resp.settings.league)
             || (league_patched && resp.settings.league.is_empty());
         if league_changed {
@@ -1477,6 +1487,7 @@ impl AppState {
                     weights: weights.unwrap_or_else(|| Arc::clone(&cur.weights)),
                     prices: Arc::clone(&cur.prices),
                 });
+                self.overlay_runtime.reload_runeforged_gems();
             }
             if (import_res.is_ok() || promoted_new_snapshot)
                 && let Ok(encoded) = serde_json::to_string(&game_path.display().to_string())
@@ -6626,6 +6637,7 @@ mod trade_preview_tests {
             browser_url: "https://www.pathofexile.com/trade2/search/poe2/Standard/abc123"
                 .to_owned(),
             total_matches: 3,
+            total_known: true,
             listings: vec![
                 mk_lot("ok-t2-1mod", 30, 0),
                 mk_lot("reject-t1-35", 35, 0),
@@ -6814,6 +6826,7 @@ mod trade_preview_tests {
                 search_id: "s1".to_owned(),
                 browser_url: "https://example.invalid/s1".to_owned(),
                 total_matches: 2,
+                total_known: true,
                 listings: listings.clone(),
                 fetch_warning: None,
             },
@@ -6831,6 +6844,7 @@ mod trade_preview_tests {
                 search_id: "s1".to_owned(),
                 browser_url: "https://example.invalid/s1".to_owned(),
                 total_matches: 2,
+                total_known: true,
                 listings,
                 fetch_warning: None,
             },
@@ -6947,6 +6961,7 @@ mod trade_preview_tests {
                         "https://www.pathofexile.com/trade2/search/poe2/Standard/s-starter"
                             .to_owned(),
                     total_matches: 1,
+                    total_known: true,
                     listings: Vec::new(),
                     fetch_warning: None,
                 },
@@ -9103,5 +9118,46 @@ mod trade_preview_tests {
         running.state.request_shutdown();
         let _ = running.join_handle.await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn patch_settings_disabling_gem_pricing_signals_overlay_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "poe2_settings_gem_cancel_{}",
+            crate::portable::generate_session_token().unwrap()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let running = start_server(dir.clone(), None).await.unwrap();
+        assert!(running.state.overlay_runtime.is_gem_pricing_enabled());
+
+        let notify = running.state.overlay_runtime.gem_pricing_cancel_notify();
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let _ = running
+            .state
+            .patch_settings(SettingsPatch {
+                overlay: Some(crate::settings::OverlaySettingsPatch {
+                    runeshape_gem_trade2_pricing: Some(false),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        assert!(!running.state.overlay_runtime.is_gem_pricing_enabled());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), notified)
+                .await
+                .is_ok(),
+            "disabling runeshape_gem_trade2_pricing must wake gem_pricing_cancel_notify"
+        );
+
+        running.state.request_shutdown();
+        let _ = running.join_handle.await;
+        assert!(std::fs::remove_dir_all(&dir).is_ok());
     }
 }

@@ -32,7 +32,8 @@ pub use fallback::{
 pub use snapshot::{
     CatalogStore, ClientOpMeta, CraftHistoryEntry, CraftHistoryProgressInput, CraftHistorySummary,
     HistoryCreateOutcome, HistoryProgressOutcome, MarketCacheEntry, NewCraftHistoryInput,
-    SavedGoal, SnapshotMeta, WorkspaceSaveOutcome, WorkspaceState, WorkspaceUpdateInput,
+    RuneforgedGemDef, SavedGoal, SnapshotMeta, WorkspaceSaveOutcome, WorkspaceState,
+    WorkspaceUpdateInput,
 };
 pub use stat_descriptions::{
     ModDisplayInfo, STAT_DESCRIPTIONS_VPATH, StatDescriptionCatalog, StatDisplayTransform,
