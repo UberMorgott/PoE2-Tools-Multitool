@@ -1388,7 +1388,7 @@ export interface SavedGoal {
 
 export type ResultsSubTab = 'wizard' | 'plan' | 'graph' | 'simulator';
 
-export type TabId = 'craft' | 'history' | 'trade' | 'wallet' | 'data' | 'settings';
+export type TabId = 'craft' | 'history' | 'simulator' | 'trade' | 'wallet' | 'data' | 'settings';
 export type CraftHistoryStatus = 'planned' | 'in_progress' | 'completed' | 'abandoned';
 export type WizardPhase = 'buy_base' | 'crafting' | 'done';
 

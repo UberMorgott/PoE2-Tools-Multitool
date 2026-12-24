@@ -70,6 +70,8 @@ import type {
 } from '../types';
 import GameIcon from './GameIcon.vue';
 
+type SimSubMode = 'sandbox' | 'strategy';
+
 const props = withDefaults(
   defineProps<{
     catalog: WandCatalogDto;
@@ -82,22 +84,23 @@ const props = withDefaults(
     divRate: number;
     solving?: boolean;
     active?: boolean;
+    subMode?: SimSubMode;
   }>(),
   {
     itemClasses: () => [],
     selectedClassId: '',
     solving: false,
     active: true,
+    subMode: undefined,
   },
 );
 
 const emit = defineEmits<{
   (e: 'update:strategyKind', kind: StrategyKind): void;
+  (e: 'update:subMode', mode: SimSubMode): void;
   (e: 'select-class', classId: string): void;
-  (e: 'edit-goal'): void;
 }>();
 
-type SimSubMode = 'sandbox' | 'strategy';
 type PlaybackSpeed = '1x' | '5x' | 'instant';
 type UnavailableDisplayMode = 'dim' | 'hide';
 
@@ -147,7 +150,14 @@ const visibleStrategyOptions = computed(() => {
 });
 
 const BATCH_PRESETS = [10, 50, 100, 200] as const;
-const subMode = ref<SimSubMode>('sandbox');
+const internalSubMode = ref<SimSubMode>(props.subMode ?? 'sandbox');
+const subMode = computed<SimSubMode>({
+  get: () => props.subMode ?? internalSubMode.value,
+  set: (val) => {
+    internalSubMode.value = val;
+    emit('update:subMode', val);
+  },
+});
 
 // ---------------------------------------------------------------------------
 // Shared formatting & domain helpers
@@ -163,12 +173,6 @@ const hasGoal = computed(() => {
   const req = props.solveRequest;
   if (!req) return false;
   return req.required.length > 0 || req.groups.some((g) => g.requirements.length > 0);
-});
-
-const goalSummaryCount = computed(() => {
-  const req = props.solveRequest;
-  if (!req) return 0;
-  return req.required.length + req.groups.reduce((acc, g) => acc + g.required_count, 0);
 });
 
 function isAbortError(err: unknown): boolean {
@@ -3347,80 +3351,28 @@ onBeforeUnmount(() => {
   }
   cancelStrategyTest();
 });
+
+function hasProtectedSandbox(): boolean {
+  return (
+    history.value.length > 1 ||
+    historyIndex.value > 0 ||
+    isLocked.value ||
+    pendingUnveil.value !== null ||
+    currentItem.value.affixes.length > 0 ||
+    sandboxSpentEx.value > 0 ||
+    manualEditing.value ||
+    sandboxStepping.value ||
+    sandboxPasting.value
+  );
+}
+
+defineExpose({
+  hasProtectedSandbox,
+});
 </script>
 
 <template>
   <div class="sim-root" @contextmenu="handleNonCellContextMenu">
-    <!-- Top Sub-Mode Switcher -->
-    <div class="sim-mode-bar panel">
-      <div class="sim-mode-tabs">
-        <button
-          type="button"
-          class="sim-mode-btn"
-          :class="{ active: subMode === 'sandbox' }"
-          @click="subMode = 'sandbox'"
-        >
-          <svg class="sim-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.75"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              d="M9 3h6M10 3v5.5L5.2 17a2.5 2.5 0 0 0 2.2 3.7h9.2a2.5 2.5 0 0 0 2.2-3.7L14 8.5V3M7.5 14h9"
-            />
-          </svg>
-          Верстак крафта (Песочница)
-        </button>
-        <button
-          type="button"
-          class="sim-mode-btn"
-          :class="{ active: subMode === 'strategy' }"
-          @click="subMode = 'strategy'"
-        >
-          <svg class="sim-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.75"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              d="M13 2 4.5 13.5h6.5L9.8 22l9.7-12h-6.5L13 2Z"
-            />
-          </svg>
-          Тест стратегии решателя
-        </button>
-      </div>
-
-      <div class="row-wrap sim-mode-meta">
-        <span v-if="subMode === 'strategy' || !itemClasses?.length" class="pill">
-          Класс:
-          <strong>
-            {{
-              formatLabel(
-                catalog.item_class_name_en || 'Wand',
-                catalog.item_class_name_ru || 'Жезлы',
-                lang,
-              )
-            }}
-          </strong>
-        </span>
-        <span v-if="hasGoal" class="pill live">
-          Цель: <strong>{{ goalSummaryCount }} мод(ов)</strong>
-        </span>
-        <span v-else class="pill">Свободный крафт</span>
-        <button
-          type="button"
-          class="bench-btn sim-edit-goal-btn"
-          :disabled="Boolean(solving)"
-          :title="solving ? 'Дождитесь завершения расчёта' : 'Вернуться к редактору цели крафта'"
-          @click="emit('edit-goal')"
-        >
-          Изменить цель
-        </button>
-      </div>
-    </div>
-
     <!-- =================================================================== -->
     <!-- MODE 1: AUTHENTIC POE 2 CRAFTING BENCH SANDBOX                      -->
     <!-- =================================================================== -->
@@ -6245,65 +6197,6 @@ onBeforeUnmount(() => {
   gap: 8px;
   overflow: hidden;
   font-variant-numeric: tabular-nums;
-}
-
-.sim-mode-bar {
-  flex-shrink: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-}
-
-.sim-mode-tabs {
-  display: inline-flex;
-  gap: 6px;
-}
-
-.sim-mode-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 12px;
-  border: 1px solid #483825;
-  border-radius: var(--radius-sm);
-  background: linear-gradient(180deg, #1b1612, #120f0c);
-  color: var(--text-muted);
-  font-family: var(--font-display);
-  font-size: 0.84rem;
-  letter-spacing: 0.03em;
-  cursor: pointer;
-  transition: all 0.14s ease;
-}
-
-.sim-inline-icon {
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-  color: var(--text-gold);
-}
-
-.sim-mode-btn:hover {
-  border-color: var(--border-gold);
-  color: var(--text-main);
-}
-
-.sim-mode-btn.active {
-  border-color: var(--border-bright);
-  background: linear-gradient(180deg, #342718, #1c150e);
-  color: var(--text-gold);
-  box-shadow: 0 0 10px rgba(200, 164, 100, 0.2);
-}
-
-.sim-edit-goal-btn {
-  height: 26px;
-  padding: 0 9px;
-  font-size: 11px;
-  border-color: var(--border-gold);
-  background: linear-gradient(180deg, #2b2114, #18120c);
-  color: var(--border-bright);
 }
 
 /* ========================================================================= */

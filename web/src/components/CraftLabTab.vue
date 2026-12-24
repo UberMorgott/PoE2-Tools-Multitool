@@ -136,10 +136,12 @@ const props = withDefaults(
     activeHistoryId: string | null;
     solveProgress?: SolveProgressDto | null;
     active?: boolean;
+    simulatorTabActive?: boolean;
   }>(),
   {
     pendingClipboardSwitchLabel: null,
     active: true,
+    simulatorTabActive: false,
   },
 );
 
@@ -166,6 +168,7 @@ const emit = defineEmits<{
   'solve-id-changed': [solveId: string | null];
   'remove-custom-offer': [offerId: string];
   'clear-custom-offers': [];
+  'activate-main-tab': [tab: 'craft' | 'simulator'];
 }>();
 
 // Mode & Workbench layout state
@@ -178,6 +181,9 @@ const prefixCollapsed = ref(false);
 const suffixCollapsed = ref(false);
 const paramsExpanded = ref(false);
 const resultsTab = ref<ResultsSubTab>('wizard');
+const lastCraftSubTab = ref<Exclude<ResultsSubTab, 'simulator'>>('wizard');
+let enteredSimulatorFrom: 'editor' | 'results' = 'editor';
+const simSubMode = ref<'sandbox' | 'strategy'>('sandbox');
 const itemCardEl = ref<HTMLElement | null>(null);
 const focusedWizardStep = ref<PlanStep | null>(null);
 const activeGraphStateId = ref<number | null>(null);
@@ -726,6 +732,7 @@ const restoredWizardProgress = ref<CraftHistoryProgressPayload | null>(null);
 const restoredWizardHistoryId = ref<string | null>(null);
 const wizardRestoreSeq = ref(0);
 const wizardRef = ref<InstanceType<typeof CraftMasterWizard> | null>(null);
+const craftSimulatorRef = ref<{ hasProtectedSandbox?: () => boolean } | null>(null);
 const simulatorEverOpened = ref(false);
 
 const RESULTS_TABS: readonly ResultsSubTab[] = ['wizard', 'plan', 'graph', 'simulator'];
@@ -733,6 +740,18 @@ const resultsTabBtnRefs = ref<Array<HTMLButtonElement | null>>([]);
 
 function setResultsTabBtnRef(idx: number, el: unknown): void {
   resultsTabBtnRefs.value[idx] = el instanceof HTMLButtonElement ? el : null;
+}
+
+function selectResultsTab(tab: ResultsSubTab): void {
+  if (tab === 'simulator' && !(workbenchView.value === 'results' && resultsTab.value === 'simulator')) {
+    enteredSimulatorFrom = workbenchView.value;
+  }
+  if (tab !== 'simulator') {
+    preserveSimulatorAfterClassSwitch = false;
+    lastCraftSubTab.value = tab;
+  }
+  resultsTab.value = tab;
+  emit('activate-main-tab', tab === 'simulator' ? 'simulator' : 'craft');
 }
 
 function onResultsTabKeyDown(ev: KeyboardEvent, idx: number): void {
@@ -743,7 +762,7 @@ function onResultsTabKeyDown(ev: KeyboardEvent, idx: number): void {
   else if (ev.key === 'End') nextIdx = RESULTS_TABS.length - 1;
   if (nextIdx === null) return;
   ev.preventDefault();
-  resultsTab.value = RESULTS_TABS[nextIdx];
+  selectResultsTab(RESULTS_TABS[nextIdx]);
   resultsTabBtnRefs.value[nextIdx]?.focus();
 }
 
@@ -752,6 +771,8 @@ watch(
   (tab) => {
     if (tab === 'simulator') {
       simulatorEverOpened.value = true;
+    } else {
+      lastCraftSubTab.value = tab;
     }
   },
   { immediate: true },
@@ -808,6 +829,9 @@ async function switchWorkbenchView(
 ): Promise<void> {
   if (next === 'editor' || (subTab && subTab !== 'simulator')) {
     preserveSimulatorAfterClassSwitch = false;
+    if (props.simulatorTabActive) {
+      emit('activate-main-tab', 'craft');
+    }
   }
   if (subTab) {
     resultsTab.value = subTab;
@@ -2348,9 +2372,6 @@ function resetCraftLab(): void {
   clipboardError.value = '';
   persistenceNotice.value = '';
   presetError.value = '';
-  if (resultsTab.value !== 'simulator') {
-    simulatorEverOpened.value = false;
-  }
   workbenchView.value = 'editor';
   resetSolveState();
 }
@@ -2805,11 +2826,25 @@ function isDraftClassCompatible(draftClass: string | undefined, loadedClass: str
   );
 }
 
-function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatalogDto): void {
+function hydrateFromInitialState(
+  state: InitialCraftRestoreState,
+  cat: WandCatalogDto,
+  openInSimulator = false,
+): void {
   const loadedClass = cat.item_class_id ?? 'Wand';
   const draft = state.draft ?? state.activeHistory?.plan?.goal_draft ?? null;
   if (!draft || !isDraftClassCompatible(draft.item_class, loadedClass)) {
     applyClassPreset(false, true);
+    if (openInSimulator) {
+      enteredSimulatorFrom = 'editor';
+      resultsTab.value = 'simulator';
+      workbenchView.value = 'results';
+    } else {
+      workbenchView.value = 'editor';
+      if (resultsTab.value === 'simulator') {
+        resultsTab.value = 'wizard';
+      }
+    }
     return;
   }
 
@@ -2890,6 +2925,13 @@ function hydrateFromInitialState(state: InitialCraftRestoreState, cat: WandCatal
         persistenceNotice.value = remapped.manualStartWarning;
       }
     }
+    if (openInSimulator) {
+      enteredSimulatorFrom = workbenchView.value;
+      resultsTab.value = 'simulator';
+      workbenchView.value = 'results';
+    } else if (workbenchView.value === 'results' && resultsTab.value === 'simulator') {
+      resultsTab.value = lastCraftSubTab.value;
+    }
   } finally {
     endHydrateOnNextTick();
   }
@@ -2905,7 +2947,7 @@ function prepareHistoryResume(): void {
   suppressNextClassPreset = true;
 }
 
-function applyServerSession(state: InitialCraftRestoreState): void {
+function applyServerSession(state: InitialCraftRestoreState, openInSimulator = false): void {
   suppressNextClassPreset = false;
   const cat = props.catalog;
   if (!cat) return;
@@ -2914,6 +2956,16 @@ function applyServerSession(state: InitialCraftRestoreState): void {
   if (!draft || !isDraftClassCompatible(draft.item_class, loadedClass)) {
     resetSolveState(false);
     applyClassPreset(false, false);
+    if (openInSimulator) {
+      enteredSimulatorFrom = 'editor';
+      resultsTab.value = 'simulator';
+      workbenchView.value = 'results';
+    } else {
+      workbenchView.value = 'editor';
+      if (resultsTab.value === 'simulator') {
+        resultsTab.value = 'wizard';
+      }
+    }
     return;
   }
 
@@ -2991,6 +3043,13 @@ function applyServerSession(state: InitialCraftRestoreState): void {
       } else if (remapped.manualStartWarning) {
         persistenceNotice.value = remapped.manualStartWarning;
       }
+    }
+    if (openInSimulator) {
+      enteredSimulatorFrom = workbenchView.value;
+      resultsTab.value = 'simulator';
+      workbenchView.value = 'results';
+    } else if (workbenchView.value === 'results' && resultsTab.value === 'simulator') {
+      resultsTab.value = lastCraftSubTab.value;
     }
   } finally {
     endHydrateOnNextTick();
@@ -3094,10 +3153,15 @@ watch(
       initializedDefaults.value = true;
       snapshotCatalogIndex(cat);
       if (props.initialCraftState && (props.initialCraftState.draft || props.initialCraftState.activeHistory)) {
-        hydrateFromInitialState(props.initialCraftState, cat);
+        hydrateFromInitialState(props.initialCraftState, cat, props.simulatorTabActive);
       } else {
         workbenchView.value = 'editor';
         applyClassPreset(false, false);
+        if (props.simulatorTabActive) {
+          enteredSimulatorFrom = 'editor';
+          resultsTab.value = 'simulator';
+          workbenchView.value = 'results';
+        }
       }
       return;
     }
@@ -3135,6 +3199,9 @@ watch(
         resultsTab.value = 'simulator';
       } else {
         workbenchView.value = 'editor';
+        if (props.simulatorTabActive) {
+          emit('activate-main-tab', 'craft');
+        }
       }
       persistenceNotice.value = '';
       showMultiBaseDrawer.value = false;
@@ -3286,7 +3353,9 @@ watch(
           craftMode.value = 'scratch';
         }
         orPickingTarget.value = null;
-        workbenchView.value = 'editor';
+        if (!(workbenchView.value === 'results' && resultsTab.value === 'simulator')) {
+          workbenchView.value = 'editor';
+        }
         emit('catalog-remapped', !lossyManualRemap);
 
         let dropped = 0;
@@ -4164,6 +4233,18 @@ const publishedSolveRequest = computed<SolveRequest | null>(
   () => lastSolvedRequest.value ?? currentSolveRequest.value,
 );
 
+const simHasGoal = computed(() => {
+  const req = publishedSolveRequest.value;
+  if (!req) return false;
+  return req.required.length > 0 || req.groups.some((g) => g.requirements.length > 0);
+});
+
+const simGoalSummaryCount = computed(() => {
+  const req = publishedSolveRequest.value;
+  if (!req) return 0;
+  return req.required.length + req.groups.reduce((acc, g) => acc + g.required_count, 0);
+});
+
 function handleStartSolve(): void {
   if (!required.value.length && !groups.value.length) {
     resetSolveState();
@@ -4180,13 +4261,35 @@ function handleStartSolve(): void {
   focusedWizardStep.value = null;
   activeGraphStateId.value = null;
   const targetSubTab: ResultsSubTab =
-    resultsTab.value === 'simulator' ? 'wizard' : resultsTab.value;
+    resultsTab.value === 'simulator' ? lastCraftSubTab.value : resultsTab.value;
   void switchWorkbenchView('results', targetSubTab);
   void runSolve(false);
 }
 
-function handleOpenSimulator(): void {
+function openSimulator(): void {
+  if (!(workbenchView.value === 'results' && resultsTab.value === 'simulator')) {
+    enteredSimulatorFrom = workbenchView.value;
+  }
   void switchWorkbenchView('results', 'simulator');
+}
+
+function leaveSimulatorToCraft(): void {
+  if (!(workbenchView.value === 'results' && resultsTab.value === 'simulator')) {
+    return;
+  }
+  if (solveResult.value !== null && enteredSimulatorFrom === 'results') {
+    void switchWorkbenchView('results', lastCraftSubTab.value);
+  } else {
+    resultsTab.value = lastCraftSubTab.value;
+    void switchWorkbenchView('editor');
+  }
+}
+
+function handleEditGoalFromSimulator(): void {
+  if (solving.value) return;
+  resultsTab.value = lastCraftSubTab.value;
+  void switchWorkbenchView('editor');
+  emit('activate-main-tab', 'craft');
 }
 
 async function finishSampling(): Promise<void> {
@@ -4523,7 +4626,7 @@ function handleWizardNewSession(): void {
   });
 }
 
-function hasProtectedCraftSession(): boolean {
+function hasProtectedWizardSession(): boolean {
   if (solveResult.value === null) return false;
   if (wizardRef.value?.hasProtectedSession()) return true;
   const prog = restoredWizardProgress.value;
@@ -4536,6 +4639,14 @@ function hasProtectedCraftSession(): boolean {
   );
 }
 
+function hasProtectedSimulatorSandbox(): boolean {
+  return Boolean(craftSimulatorRef.value?.hasProtectedSandbox?.());
+}
+
+function hasProtectedCraftSession(): boolean {
+  return hasProtectedWizardSession() || hasProtectedSimulatorSandbox();
+}
+
 function hasProtectedManualStartItem(): boolean {
   return (
     craftMode.value === 'continue' &&
@@ -4544,9 +4655,17 @@ function hasProtectedManualStartItem(): boolean {
   );
 }
 
-function getClipboardProtectionReason(): 'wizard' | 'manual' | null {
-  if (hasProtectedCraftSession()) return 'wizard';
+function getClipboardProtectionReason(): 'wizard' | 'manual' | 'simulator' | null {
+  if (
+    workbenchView.value === 'results' &&
+    resultsTab.value === 'simulator' &&
+    hasProtectedSimulatorSandbox()
+  ) {
+    return 'simulator';
+  }
+  if (hasProtectedWizardSession()) return 'wizard';
   if (hasProtectedManualStartItem()) return 'manual';
+  if (hasProtectedSimulatorSandbox()) return 'simulator';
   return null;
 }
 
@@ -4557,6 +4676,8 @@ defineExpose({
   },
   applyPreparedHistoryResume,
   applyServerSession,
+  openSimulator,
+  leaveSimulatorToCraft,
   hasProtectedManualStartItem,
   hasModifiedManualStartItem: isManualStartItemModified,
   hasProtectedCraftSession,
@@ -4567,6 +4688,11 @@ defineExpose({
     continueSource.value = 'clipboard';
     if (props.liveClipboard) {
       pinClipboardAffixes(props.liveClipboard);
+    }
+    if (workbenchView.value === 'results' && resultsTab.value === 'simulator') {
+      resultsTab.value = lastCraftSubTab.value;
+      void switchWorkbenchView('editor');
+      emit('activate-main-tab', 'craft');
     }
   },
   applyManualClipboardItem,
@@ -7266,24 +7392,6 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
               </svg>
               <span>{{ solving ? 'РАСЧЁТ…' : 'РАССЧИТАТЬ ОПТИМАЛЬНЫЙ КРАФТ' }}</span>
             </button>
-            <button
-              type="button"
-              class="btn sim-cta-btn lab-icon-btn"
-              title="Открыть интерактивный симулятор и авто-тестер стратегий"
-              @click="handleOpenSimulator"
-            >
-              <svg class="lab-inline-icon" viewBox="0 0 24 24" aria-hidden="true">
-                <path
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.75"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  d="M9 3h6M10 3v5.5L5.2 17a2.5 2.5 0 0 0 2.2 3.7h9.2a2.5 2.5 0 0 0 2.2-3.7L14 8.5V3M7.5 14h9"
-                />
-              </svg>
-              <span>Симулятор</span>
-            </button>
           </div>
 
           <div v-if="solveError" class="alert alert-error" style="margin-top: 8px">
@@ -7531,59 +7639,121 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
       <!-- RIGHT FULL-HEIGHT 4-TAB WORKBENCH PANE (v-show preserves CraftMasterWizard & Simulator state!) -->
       <section v-show="workbenchView === 'results'" class="stage-results-pane">
-        <div class="results-tabs-bar" role="tablist" aria-label="Режимы результатов крафта">
-          <button
-            :ref="(el) => setResultsTabBtnRef(0, el)"
-            type="button"
-            role="tab"
-            :aria-selected="resultsTab === 'wizard'"
-            :tabindex="resultsTab === 'wizard' ? 0 : -1"
-            class="res-tab-btn"
-            :class="{ active: resultsTab === 'wizard' }"
-            @click="resultsTab = 'wizard'"
-            @keydown="onResultsTabKeyDown($event, 0)"
-          >
-            Пошаговый мастер
-          </button>
-          <button
-            :ref="(el) => setResultsTabBtnRef(1, el)"
-            type="button"
-            role="tab"
-            :aria-selected="resultsTab === 'plan'"
-            :tabindex="resultsTab === 'plan' ? 0 : -1"
-            class="res-tab-btn"
-            :class="{ active: resultsTab === 'plan' }"
-            @click="resultsTab = 'plan'"
-            @keydown="onResultsTabKeyDown($event, 1)"
-          >
-            Полный план и Валюта
-          </button>
-          <button
-            :ref="(el) => setResultsTabBtnRef(2, el)"
-            type="button"
-            role="tab"
-            :aria-selected="resultsTab === 'graph'"
-            :tabindex="resultsTab === 'graph' ? 0 : -1"
-            class="res-tab-btn"
-            :class="{ active: resultsTab === 'graph' }"
-            @click="resultsTab = 'graph'"
-            @keydown="onResultsTabKeyDown($event, 2)"
-          >
-            Граф крафта
-          </button>
-          <button
-            :ref="(el) => setResultsTabBtnRef(3, el)"
-            type="button"
-            role="tab"
-            :aria-selected="resultsTab === 'simulator'"
-            :tabindex="resultsTab === 'simulator' ? 0 : -1"
-            class="res-tab-btn"
-            :class="{ active: resultsTab === 'simulator' }"
-            @click="resultsTab = 'simulator'"
-            @keydown="onResultsTabKeyDown($event, 3)"
-          >
-            Симулятор крафта
-          </button>
+        <div class="results-tabs-bar">
+          <div class="results-tabs-group" role="tablist" aria-label="Режимы результатов крафта">
+            <button
+              :ref="(el) => setResultsTabBtnRef(0, el)"
+              type="button"
+              role="tab"
+              :aria-selected="resultsTab === 'wizard'"
+              :tabindex="resultsTab === 'wizard' ? 0 : -1"
+              class="res-tab-btn"
+              :class="{ active: resultsTab === 'wizard' }"
+              @click="selectResultsTab('wizard')"
+              @keydown="onResultsTabKeyDown($event, 0)"
+            >
+              Пошаговый мастер
+            </button>
+            <button
+              :ref="(el) => setResultsTabBtnRef(1, el)"
+              type="button"
+              role="tab"
+              :aria-selected="resultsTab === 'plan'"
+              :tabindex="resultsTab === 'plan' ? 0 : -1"
+              class="res-tab-btn"
+              :class="{ active: resultsTab === 'plan' }"
+              @click="selectResultsTab('plan')"
+              @keydown="onResultsTabKeyDown($event, 1)"
+            >
+              Полный план и Валюта
+            </button>
+            <button
+              :ref="(el) => setResultsTabBtnRef(2, el)"
+              type="button"
+              role="tab"
+              :aria-selected="resultsTab === 'graph'"
+              :tabindex="resultsTab === 'graph' ? 0 : -1"
+              class="res-tab-btn"
+              :class="{ active: resultsTab === 'graph' }"
+              @click="selectResultsTab('graph')"
+              @keydown="onResultsTabKeyDown($event, 2)"
+            >
+              Граф крафта
+            </button>
+            <button
+              :ref="(el) => setResultsTabBtnRef(3, el)"
+              type="button"
+              role="tab"
+              :aria-selected="resultsTab === 'simulator'"
+              :tabindex="resultsTab === 'simulator' ? 0 : -1"
+              class="res-tab-btn"
+              :class="{ active: resultsTab === 'simulator' }"
+              @click="selectResultsTab('simulator')"
+              @keydown="onResultsTabKeyDown($event, 3)"
+            >
+              Симулятор крафта
+            </button>
+          </div>
+
+          <template v-if="resultsTab === 'simulator'">
+            <span class="results-bar-divider" aria-hidden="true" />
+            <div class="sim-submode-tabs" role="group" aria-label="Режим симулятора">
+              <button
+                type="button"
+                class="sim-submode-btn"
+                :class="{ active: simSubMode === 'sandbox' }"
+                :aria-pressed="simSubMode === 'sandbox'"
+                @click="simSubMode = 'sandbox'"
+              >
+                <svg class="lab-inline-icon sim-submode-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.75"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M9 3h6M10 3v5.5L5.2 17a2.5 2.5 0 0 0 2.2 3.7h9.2a2.5 2.5 0 0 0 2.2-3.7L14 8.5V3M7.5 14h9"
+                  />
+                </svg>
+                <span>Верстак крафта (Песочница)</span>
+              </button>
+              <button
+                type="button"
+                class="sim-submode-btn"
+                :class="{ active: simSubMode === 'strategy' }"
+                :aria-pressed="simSubMode === 'strategy'"
+                @click="simSubMode = 'strategy'"
+              >
+                <svg class="lab-inline-icon sim-submode-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.75"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M13 2 4.5 13.5h6.5L9.8 22l9.7-12h-6.5L13 2Z"
+                  />
+                </svg>
+                <span>Тест стратегии решателя</span>
+              </button>
+            </div>
+
+            <div class="results-bar-sim-meta">
+              <span v-if="simHasGoal" class="pill live">
+                Цель: <strong>{{ simGoalSummaryCount }} мод(ов)</strong>
+              </span>
+              <span v-else class="pill">Свободный крафт</span>
+              <button
+                type="button"
+                class="btn btn-sm sim-edit-goal-btn"
+                :disabled="solving"
+                :title="solving ? 'Дождитесь завершения расчёта' : 'Вернуться к редактору цели крафта'"
+                @click="handleEditGoalFromSimulator"
+              >
+                Изменить цель
+              </button>
+            </div>
+          </template>
         </div>
 
         <!-- SHARED LIVE SOLVE PROGRESS PANEL (precedes empty states on wizard/plan/graph while solving && !solveResult) -->
@@ -8892,8 +9062,10 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         <!-- TAB 4: INTERACTIVE CRAFT SIMULATOR & STRATEGY TESTER (v-show keeps Undo & sandbox state alive!) -->
         <div v-show="resultsTab === 'simulator'" class="results-pane-canvas">
           <CraftSimulatorTab
+            ref="craftSimulatorRef"
             v-if="catalog && (simulatorEverOpened || resultsTab === 'simulator')"
             :active="props.active && workbenchView === 'results' && resultsTab === 'simulator'"
+            :sub-mode="simSubMode"
             :catalog="catalog"
             :item-classes="itemClasses"
             :selected-class-id="selectedClassId"
@@ -8903,9 +9075,9 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
             :lang="modLang"
             :div-rate="divRate"
             :solving="solving"
+            @update:sub-mode="(m) => (simSubMode = m)"
             @update:strategy-kind="(k) => (selectedStrategyKind = k)"
             @select-class="handleSimClassSelect"
-            @edit-goal="switchWorkbenchView('editor')"
           />
         </div>
       </section>
@@ -9588,16 +9760,8 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
 
 /* Editor Bottom CTA Bar */
 .editor-cta-bar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 7px;
+  display: flex;
   align-items: stretch;
-}
-
-.sim-cta-btn {
-  padding: 0 12px;
-  white-space: nowrap;
-  font-size: 0.82rem;
 }
 
 /* Docked Left Results Sidebar */
@@ -10605,20 +10769,29 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   flex-shrink: 0;
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  align-items: center;
+  gap: 6px;
   padding-bottom: 6px;
   border-bottom: 1px solid rgba(90, 70, 44, 0.45);
 }
 
+.results-tabs-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
 .res-tab-btn {
-  padding: 6px 13px;
+  padding: 5px 11px;
   background: linear-gradient(180deg, #1b1611, #120f0c);
   border: 1px solid #4c3b25;
   color: var(--text-muted);
   cursor: pointer;
   font-family: var(--font-display);
-  font-size: 0.82rem;
+  font-size: 0.8rem;
   letter-spacing: 0.04em;
+  white-space: nowrap;
   transition: all 0.14s ease;
 }
 
@@ -10632,6 +10805,82 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
   border-color: var(--border-bright);
   color: #fff2d1;
   box-shadow: 0 0 12px rgba(200, 164, 100, 0.22);
+}
+
+.results-bar-divider {
+  width: 1px;
+  height: 22px;
+  margin: 0 2px;
+  flex-shrink: 0;
+  background: rgba(154, 122, 74, 0.4);
+}
+
+.sim-submode-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.sim-submode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid #483825;
+  border-radius: var(--radius-sm);
+  background: linear-gradient(180deg, #1b1612, #120f0c);
+  color: var(--text-muted);
+  font-family: var(--font-display);
+  font-size: 0.8rem;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.sim-submode-icon {
+  color: var(--text-gold);
+}
+
+.sim-submode-btn:hover {
+  border-color: var(--border-gold);
+  color: var(--text-main);
+}
+
+.sim-submode-btn.active {
+  border-color: var(--border-bright);
+  background: linear-gradient(180deg, #342718, #1c150e);
+  color: var(--text-gold);
+  box-shadow: 0 0 10px rgba(200, 164, 100, 0.2);
+}
+
+.results-bar-sim-meta {
+  margin-left: auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.sim-edit-goal-btn {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 0.76rem;
+  border-color: var(--border-gold);
+  background: linear-gradient(180deg, #2b2114, #18120c);
+  color: var(--border-bright);
+  white-space: nowrap;
+}
+
+@media (max-width: 1180px) {
+  .results-bar-divider {
+    display: none;
+  }
+
+  .results-bar-sim-meta {
+    margin-left: 0;
+  }
 }
 
 .results-two-col {

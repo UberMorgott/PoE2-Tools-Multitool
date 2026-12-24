@@ -55,7 +55,15 @@ import type {
   WorkspaceStatePayload,
 } from './types';
 
-const VALID_TABS: readonly TabId[] = ['craft', 'history', 'trade', 'wallet', 'data', 'settings'];
+const VALID_TABS: readonly TabId[] = [
+  'craft',
+  'history',
+  'simulator',
+  'trade',
+  'wallet',
+  'data',
+  'settings',
+];
 const VALID_LANGS: readonly ModLangMode[] = ['ru', 'en', 'both'];
 
 const {
@@ -148,7 +156,7 @@ const pendingClipboardSwitch = ref<{
   seq: number;
   payload: ClipboardMatchResponse;
   targetClassId: string;
-  reason: 'wizard' | 'manual';
+  reason: 'wizard' | 'manual' | 'simulator';
 } | null>(null);
 const liveScan = ref<WalletScanResponse | null>(null);
 const customEntryOffers = ref<CustomEntryOfferInput[]>([]);
@@ -182,11 +190,13 @@ const craftLabRef = ref<{
   prepareHistoryResume: () => void;
   clearHistoryResumeSuppression: () => void;
   applyPreparedHistoryResume: (entry: CraftHistoryEntryDto) => void;
-  applyServerSession: (state: InitialCraftRestoreState) => void;
+  applyServerSession: (state: InitialCraftRestoreState, openInSimulator?: boolean) => void;
+  openSimulator: () => void;
+  leaveSimulatorToCraft: () => void;
   hasProtectedManualStartItem: () => boolean;
   hasModifiedManualStartItem: () => boolean;
   hasProtectedCraftSession: () => boolean;
-  getClipboardProtectionReason: () => 'wizard' | 'manual' | null;
+  getClipboardProtectionReason: () => 'wizard' | 'manual' | 'simulator' | null;
   openClipboardSource: () => void;
   applyManualClipboardItem: (payload: ClipboardMatchResponse) => void;
   handlePassiveClipboardItem: (payload: ClipboardMatchResponse) => void;
@@ -318,23 +328,14 @@ function applyLocalWorkspaceToUi(ws: ResolvedLocalWorkspace): Promise<void> {
     try {
       craftLabRef.value?.prepareHistoryResume();
       const s = ws.state;
-      if (VALID_TABS.includes(s.active_tab)) {
-        activeTab.value = s.active_tab;
-      }
-      if (VALID_LANGS.includes(s.mod_lang)) {
-        modLang.value = s.mod_lang;
-      }
+      const nextActiveTab = VALID_TABS.includes(s.active_tab) ? s.active_tab : activeTab.value;
+      const nextModLang = VALID_LANGS.includes(s.mod_lang) ? s.mod_lang : modLang.value;
       const nextClass =
         resolveClassIdWithShieldMigration(
           s.selected_class_id,
           s.craft?.selected_base_keys,
           itemClasses.value,
         ) ?? selectedClassId.value;
-      customEntryOffers.value = Array.isArray(s.custom_entry_offers)
-        ? filterOffersForLeague(s.custom_entry_offers, resolveActiveLeague(), false)
-        : [];
-      latestCraftDraft.value = s.craft ?? null;
-      tradeFilterDraft.value = s.trade_filter ?? null;
 
       if (nextClass !== selectedClassId.value) {
         const prevClass = selectedClassId.value;
@@ -349,7 +350,7 @@ function applyLocalWorkspaceToUi(ws: ResolvedLocalWorkspace): Promise<void> {
         lastSolve.value = null;
         pendingTradeSearch.value = null;
       }
-      liveClipboard.value = await reconcileRestoredClipboard(
+      const restoredClipboard = await reconcileRestoredClipboard(
         s.live_clipboard ?? null,
         catalog.value,
       );
@@ -379,6 +380,14 @@ function applyLocalWorkspaceToUi(ws: ResolvedLocalWorkspace): Promise<void> {
       }
       if (mySeq !== localUiApplySeq) return;
 
+      activeTab.value = nextActiveTab;
+      modLang.value = nextModLang;
+      customEntryOffers.value = Array.isArray(s.custom_entry_offers)
+        ? filterOffersForLeague(s.custom_entry_offers, resolveActiveLeague(), false)
+        : [];
+      latestCraftDraft.value = s.craft ?? null;
+      tradeFilterDraft.value = s.trade_filter ?? null;
+      liveClipboard.value = restoredClipboard;
       activeHistoryId.value = ws.activeHistoryId;
       tradeTabRef.value?.applyFilterDraft(tradeFilterDraft.value);
       const nextCraftState: InitialCraftRestoreState = {
@@ -387,7 +396,7 @@ function applyLocalWorkspaceToUi(ws: ResolvedLocalWorkspace): Promise<void> {
         activeHistoryId: ws.activeHistoryId,
       };
       initialCraftState.value = nextCraftState;
-      craftLabRef.value?.applyServerSession(nextCraftState);
+      craftLabRef.value?.applyServerSession(nextCraftState, activeTab.value === 'simulator');
       applied = true;
     } catch (err) {
       sessionNotice.value = formatErrorForState(err);
@@ -832,9 +841,19 @@ async function refreshCatalogOnly(propagateError = false): Promise<void> {
 function setActiveTab(tab: TabId): void {
   if (activeTab.value === tab) return;
   activeTab.value = tab;
-  if (tab === 'history') {
+  if (tab === 'simulator') {
+    craftLabRef.value?.openSimulator();
+  } else if (tab === 'craft') {
+    craftLabRef.value?.leaveSimulatorToCraft();
+  } else if (tab === 'history') {
     void loadHistory();
   }
+  syncCtrl.scheduleWorkspaceSave(true);
+}
+
+function handleActivateMainTab(tab: 'craft' | 'simulator'): void {
+  if (activeTab.value === tab) return;
+  activeTab.value = tab;
   syncCtrl.scheduleWorkspaceSave(true);
 }
 
@@ -909,7 +928,7 @@ async function retryConnection(): Promise<void> {
   }
 }
 
-function getClipboardProtectionReason(): 'wizard' | 'manual' | null {
+function getClipboardProtectionReason(): 'wizard' | 'manual' | 'simulator' | null {
   return (
     craftLabRef.value?.getClipboardProtectionReason?.() ??
     (craftLabRef.value?.hasProtectedManualStartItem?.() ? 'manual' : null)
@@ -1468,23 +1487,14 @@ async function handleConflictReloadFromServer(): Promise<void> {
 
     if (session.exists && session.state) {
       const s = session.state;
-      if (VALID_TABS.includes(s.active_tab)) {
-        activeTab.value = s.active_tab;
-      }
-      if (VALID_LANGS.includes(s.mod_lang)) {
-        modLang.value = s.mod_lang;
-      }
+      const nextActiveTab = VALID_TABS.includes(s.active_tab) ? s.active_tab : activeTab.value;
+      const nextModLang = VALID_LANGS.includes(s.mod_lang) ? s.mod_lang : modLang.value;
       const nextClass =
         resolveClassIdWithShieldMigration(
           s.selected_class_id,
           s.craft?.selected_base_keys,
           itemClasses.value,
         ) ?? selectedClassId.value;
-      customEntryOffers.value = Array.isArray(s.custom_entry_offers)
-        ? filterOffersForLeague(s.custom_entry_offers, resolveActiveLeague(), false)
-        : [];
-      latestCraftDraft.value = s.craft ?? null;
-      tradeFilterDraft.value = s.trade_filter ?? null;
 
       if (nextClass !== selectedClassId.value) {
         const prevClass = selectedClassId.value;
@@ -1498,10 +1508,19 @@ async function handleConflictReloadFromServer(): Promise<void> {
         lastSolve.value = null;
         pendingTradeSearch.value = null;
       }
-      liveClipboard.value = await reconcileRestoredClipboard(
+      const restoredClipboard = await reconcileRestoredClipboard(
         s.live_clipboard ?? null,
         catalog.value,
       );
+
+      activeTab.value = nextActiveTab;
+      modLang.value = nextModLang;
+      customEntryOffers.value = Array.isArray(s.custom_entry_offers)
+        ? filterOffersForLeague(s.custom_entry_offers, resolveActiveLeague(), false)
+        : [];
+      latestCraftDraft.value = s.craft ?? null;
+      tradeFilterDraft.value = s.trade_filter ?? null;
+      liveClipboard.value = restoredClipboard;
 
       tradeTabRef.value?.applyFilterDraft(tradeFilterDraft.value);
       const nextCraftState: InitialCraftRestoreState = {
@@ -1510,7 +1529,7 @@ async function handleConflictReloadFromServer(): Promise<void> {
         activeHistoryId: session.active_history_id ?? null,
       };
       initialCraftState.value = nextCraftState;
-      craftLabRef.value?.applyServerSession(nextCraftState);
+      craftLabRef.value?.applyServerSession(nextCraftState, activeTab.value === 'simulator');
       appliedSession = true;
     } else {
       lastSolve.value = null;
@@ -1519,11 +1538,14 @@ async function handleConflictReloadFromServer(): Promise<void> {
       latestCraftDraft.value = null;
       tradeFilterDraft.value = null;
       tradeTabRef.value?.applyFilterDraft(null);
-      craftLabRef.value?.applyServerSession({
-        draft: null,
-        activeHistory: null,
-        activeHistoryId: null,
-      });
+      craftLabRef.value?.applyServerSession(
+        {
+          draft: null,
+          activeHistory: null,
+          activeHistoryId: null,
+        },
+        activeTab.value === 'simulator',
+      );
       appliedSession = true;
     }
 
@@ -1703,17 +1725,30 @@ onUnmounted(() => {
           :ref="(el) => setMainTabBtnRef(2, el)"
           type="button"
           role="tab"
+          :aria-selected="activeTab === 'simulator'"
+          :tabindex="activeTab === 'simulator' ? 0 : -1"
+          class="topbar-nav-btn"
+          :class="{ active: activeTab === 'simulator' }"
+          @click="setActiveTab('simulator')"
+          @keydown="onMainTabKeyDown($event, 2)"
+        >
+          Симулятор
+        </button>
+        <button
+          :ref="(el) => setMainTabBtnRef(3, el)"
+          type="button"
+          role="tab"
           :aria-selected="activeTab === 'trade'"
           :tabindex="activeTab === 'trade' ? 0 : -1"
           class="topbar-nav-btn"
           :class="{ active: activeTab === 'trade' }"
           @click="setActiveTab('trade')"
-          @keydown="onMainTabKeyDown($event, 2)"
+          @keydown="onMainTabKeyDown($event, 3)"
         >
           Рынок
         </button>
         <button
-          :ref="(el) => setMainTabBtnRef(3, el)"
+          :ref="(el) => setMainTabBtnRef(4, el)"
           type="button"
           role="tab"
           :aria-selected="activeTab === 'wallet'"
@@ -1721,12 +1756,12 @@ onUnmounted(() => {
           class="topbar-nav-btn"
           :class="{ active: activeTab === 'wallet' }"
           @click="setActiveTab('wallet')"
-          @keydown="onMainTabKeyDown($event, 3)"
+          @keydown="onMainTabKeyDown($event, 4)"
         >
           Кошелёк
         </button>
         <button
-          :ref="(el) => setMainTabBtnRef(4, el)"
+          :ref="(el) => setMainTabBtnRef(5, el)"
           type="button"
           role="tab"
           :aria-selected="activeTab === 'data'"
@@ -1734,12 +1769,12 @@ onUnmounted(() => {
           class="topbar-nav-btn"
           :class="{ active: activeTab === 'data' }"
           @click="setActiveTab('data')"
-          @keydown="onMainTabKeyDown($event, 4)"
+          @keydown="onMainTabKeyDown($event, 5)"
         >
           База и Веса
         </button>
         <button
-          :ref="(el) => setMainTabBtnRef(5, el)"
+          :ref="(el) => setMainTabBtnRef(6, el)"
           type="button"
           role="tab"
           :aria-selected="activeTab === 'settings'"
@@ -1747,7 +1782,7 @@ onUnmounted(() => {
           class="topbar-nav-btn"
           :class="{ active: activeTab === 'settings' }"
           @click="setActiveTab('settings')"
-          @keydown="onMainTabKeyDown($event, 5)"
+          @keydown="onMainTabKeyDown($event, 6)"
         >
           Настройки
         </button>
@@ -1885,7 +1920,9 @@ onUnmounted(() => {
           {{
             pendingClipboardSwitch.reason === 'wizard'
               ? 'Текущая сессия Пошагового мастера сохранена.'
-              : 'Текущая база в «Конструкторе базы» сохранена.'
+              : pendingClipboardSwitch.reason === 'simulator'
+                ? 'При переключении класса текущий предмет и история симулятора будут сброшены.'
+                : 'Текущая база в «Конструкторе базы» сохранена.'
           }}
         </span>
         <div class="row-wrap" style="gap: 8px">
@@ -1921,8 +1958,9 @@ onUnmounted(() => {
     <main>
       <CraftLabTab
         ref="craftLabRef"
-        v-show="activeTab === 'craft'"
-        :active="activeTab === 'craft'"
+        v-show="activeTab === 'craft' || activeTab === 'simulator'"
+        :active="activeTab === 'craft' || activeTab === 'simulator'"
+        :simulator-tab-active="activeTab === 'simulator'"
         :catalog="catalog"
         :item-classes="itemClasses"
         :selected-class-id="selectedClassId"
@@ -1958,6 +1996,7 @@ onUnmounted(() => {
         @solve-id-changed="handleSolveIdChanged"
         @remove-custom-offer="handleRemoveCustomOffer"
         @clear-custom-offers="handleClearCustomOffers"
+        @activate-main-tab="handleActivateMainTab"
       />
 
       <HistoryTab
