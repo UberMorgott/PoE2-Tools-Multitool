@@ -10,6 +10,7 @@ import {
   formatCompactCellPrice,
   formatPoe2ItemClipboard,
   getOmenDef,
+  inferEssenceTier,
   isMarkOfAbyssalLordSpecial,
   isPendingDesecrateSpecial,
   isPendingForgemarkSpecial,
@@ -17,6 +18,8 @@ import {
   primaryIconForAction,
   resolveActionForCell,
   resolveDisplaySockets,
+  romanTierBadge,
+  stripTierPrefix,
   toggleOmenSet,
   type BenchTab,
   type CellMatcher,
@@ -477,6 +480,10 @@ const forgemarkTierFilter = ref<0 | 1 | 2 | 3 | 4>(0);
 const catalystExaltTier = ref<1 | 2 | 3>(1);
 const catalystQualityPref = ref<number | null>(null);
 const unavailableMode = ref<UnavailableDisplayMode>('dim');
+type TrayCategoryFilter = 'all' | 'essences' | 'alloys' | 'runes' | 'bones' | 'catalysts';
+type TrayCategory = Exclude<TrayCategoryFilter, 'all'>;
+const trayCategory = ref<TrayCategoryFilter>('all');
+const traySearch = ref('');
 const activeOmens = ref<Set<string>>(new Set());
 const costPopoverOpen = ref(false);
 const isBaseFading = ref(false);
@@ -610,14 +617,6 @@ const sandboxQualityBadge = computed(() => {
 const footprintCols = computed(() => Math.max(1, Math.min(2, props.catalog.slot_cols ?? 1)));
 const footprintRows = computed(() => Math.max(1, Math.min(4, props.catalog.slot_rows ?? 3)));
 const footprintCellCount = computed(() => footprintCols.value * footprintRows.value);
-const footprintCellPx = computed(() => {
-  const cols = footprintCols.value;
-  const rows = footprintRows.value;
-  if (cols === 1 && rows === 1) return 56;
-  if (cols === 2 && rows === 1) return 52;
-  if (cols === 2 && rows === 2) return 46;
-  return 42;
-});
 
 function handleClassSelectChange(ev: Event): void {
   const selectEl = ev.target as HTMLSelectElement;
@@ -1128,25 +1127,25 @@ const rightWingSpecialCells = computed(() => {
   };
 });
 
-// --- TAB 2: ESSENCES & ALLOYS ---
+// --- TAB 2: ESSENCES & ALLOYS (decoupled raw collections + tab-local search filter) ---
 interface EssenceEntry {
   currencyId: string;
   isAlloy: boolean;
+  tier: 1 | 2 | 3;
   matcher: CellMatcher;
   cell: ResolvedBenchCell;
 }
 
-const essenceAndAlloyEntries = computed(() => {
-  const seen = new Map<string, { isAlloy: boolean; sample: SimActionDto }>();
+const rawEssenceAndAlloyEntries = computed(() => {
+  const seen = new Map<string, { isAlloy: boolean }>();
   for (const act of sandboxActions.value) {
     const p = act.preview;
     if (!p || p.base_family !== 'essence' || !p.currency_id) continue;
     if (!seen.has(p.currency_id)) {
-      seen.set(p.currency_id, { isAlloy: Boolean(p.is_alloy), sample: act });
+      seen.set(p.currency_id, { isAlloy: Boolean(p.is_alloy) });
     }
   }
 
-  const q = benchSearch.value.trim().toLowerCase();
   const essences: EssenceEntry[] = [];
   const alloys: EssenceEntry[] = [];
 
@@ -1162,17 +1161,35 @@ const essenceAndAlloyEntries = computed(() => {
       activeOmens.value,
       props.catalog.currencies,
     );
-    if (q) {
-      const hay =
-        `${cell.nameRu} ${cell.nameEn} ${cid} ${cell.displayAction?.effect_ru ?? ''} ${cell.displayAction?.effect_en ?? ''}`.toLowerCase();
-      if (!hay.includes(q)) continue;
-    }
-    const entry: EssenceEntry = { currencyId: cid, isAlloy: info.isAlloy, matcher, cell };
+    const entry: EssenceEntry = {
+      currencyId: cid,
+      isAlloy: info.isAlloy,
+      tier: inferEssenceTier(cid, cell.nameEn),
+      matcher,
+      cell,
+    };
     if (info.isAlloy) alloys.push(entry);
     else essences.push(entry);
   }
 
   return { essences, alloys };
+});
+
+const rawEssenceItems = computed(() => rawEssenceAndAlloyEntries.value.essences);
+const rawAlloyItems = computed(() => rawEssenceAndAlloyEntries.value.alloys);
+
+const essenceAndAlloyEntries = computed(() => {
+  const q = benchSearch.value.trim().toLowerCase();
+  if (!q) return rawEssenceAndAlloyEntries.value;
+  const matchEntry = (entry: EssenceEntry) => {
+    const hay =
+      `${entry.cell.nameRu} ${entry.cell.nameEn} ${entry.currencyId} ${entry.cell.displayAction?.effect_ru ?? ''} ${entry.cell.displayAction?.effect_en ?? ''}`.toLowerCase();
+    return hay.includes(q);
+  };
+  return {
+    essences: rawEssenceItems.value.filter(matchEntry),
+    alloys: rawAlloyItems.value.filter(matchEntry),
+  };
 });
 
 // --- TAB 3: RUNES & FORGEMARKS ---
@@ -1248,33 +1265,26 @@ const hasPendingForgemark = computed(() =>
   affixLines.value.some((l) => isPendingForgemarkSpecial(l.special)),
 );
 
-const forgemarkEntries = computed(() => {
-  const q = benchSearch.value.trim().toLowerCase();
-  const tf = forgemarkTierFilter.value;
-  const out: Array<{
-    tier: number;
-    targetModGroup: string;
-    matcher: CellMatcher;
-    cell: ResolvedBenchCell;
-    targetLine: SimAffixLine | null;
-  }> = [];
+interface ForgemarkEntry {
+  tier: number;
+  targetModGroup: string;
+  matcher: CellMatcher;
+  cell: ResolvedBenchCell;
+  targetLine: SimAffixLine | null;
+}
 
+const rawForgemarkItems = computed<ForgemarkEntry[]>(() => {
+  const out: ForgemarkEntry[] = [];
   for (const act of sandboxActions.value) {
     const p = act.preview;
     if (!p || p.base_family !== 'forgemark') continue;
     const tier = p.tier ?? 1;
-    if (tf !== 0 && tier !== tf) continue;
     const tmg = p.target_mod_group ?? '';
     const targetIdx = p.target_affix_indices?.[0];
     const targetLine =
       targetIdx !== undefined
         ? (affixLines.value.find((l) => l.source_index === targetIdx) ?? null)
         : null;
-    if (q) {
-      const hay =
-        `${act.name_ru} ${act.name_en} ${targetLine?.label_ru ?? ''} ${targetLine?.label_en ?? ''} ${tmg}`.toLowerCase();
-      if (!hay.includes(q)) continue;
-    }
     const matcher: CellMatcher = {
       key: `fm_t${tier}_g${tmg}`,
       baseFamily: 'forgemark',
@@ -1295,6 +1305,18 @@ const forgemarkEntries = computed(() => {
     });
   }
   return out;
+});
+
+const forgemarkEntries = computed(() => {
+  const q = benchSearch.value.trim().toLowerCase();
+  const tf = forgemarkTierFilter.value;
+  return rawForgemarkItems.value.filter((entry) => {
+    if (tf !== 0 && entry.tier !== tf) return false;
+    if (!q) return true;
+    const hay =
+      `${entry.cell.nameRu} ${entry.cell.nameEn} ${entry.targetLine?.label_ru ?? ''} ${entry.targetLine?.label_en ?? ''} ${entry.targetModGroup}`.toLowerCase();
+    return hay.includes(q);
+  });
 });
 
 // --- TAB 4: BONES (ABYSS) ---
@@ -1423,7 +1445,330 @@ const catalystEntries = computed(() => {
   });
 });
 
-// Tab badge counts (number of legal cells per tab)
+// --- DYNAMIC "ДОСТУПНО СЕЙЧАС" LIVE AVAILABLE CURRENCY TRAY ---
+interface DynamicTrayEntry {
+  category: TrayCategory;
+  trayKey: string;
+  cell: ResolvedBenchCell;
+  matcher: CellMatcher;
+  iconKind: 'currency' | 'essence' | 'bone' | 'omen';
+  badgeTopRight: string | null;
+  badgeTopRightTier: 1 | 2 | 3 | 4 | null;
+  badgeTopRightIsQuality: boolean;
+  badgeTopLeft: 'П' | 'С' | null;
+  isClickOnlyWell: boolean;
+  isAlloy: boolean;
+  isReadyHighlight: boolean;
+  sortGroup: number;
+  baseNameEn: string;
+  tier: number;
+  targetModGroup: string;
+  sourceIndex: number;
+  searchExtra: string;
+}
+
+const TRAY_CATEGORY_PILLS: ReadonlyArray<{ id: TrayCategoryFilter; label: string }> = [
+  { id: 'all', label: 'Все' },
+  { id: 'essences', label: 'Эссенции' },
+  { id: 'alloys', label: 'Сплавы' },
+  { id: 'runes', label: 'Руны/Клейма' },
+  { id: 'bones', label: 'Кости' },
+  { id: 'catalysts', label: 'Катализ.' },
+];
+
+const frozenTrayEntries = ref<DynamicTrayEntry[] | null>(null);
+
+const dynamicTrayAllEntries = computed<DynamicTrayEntry[]>(() => {
+  // Exclude any action already shown on Left Basic Orbs or Right Top (no Artificer/Astrid dupes)
+  const shownActionIds = new Set<string>();
+  for (const row of orbMatrixRows.value) {
+    for (const entry of row.cells) {
+      if (entry.cell.action) shownActionIds.add(entry.cell.action.action_id);
+    }
+  }
+  for (const entry of rightWingModCells.value) {
+    if (entry.cell.action) shownActionIds.add(entry.cell.action.action_id);
+  }
+  const sp = rightWingSpecialCells.value;
+  for (const item of [sp.sanctify, sp.lock, sp.artificer, sp.astrid]) {
+    if (item.cell.action) shownActionIds.add(item.cell.action.action_id);
+  }
+
+  const seenTrayActionIds = new Set<string>();
+  const out: DynamicTrayEntry[] = [];
+
+  const pushIfLegal = (
+    cell: ResolvedBenchCell,
+    matcher: CellMatcher,
+    meta: Omit<DynamicTrayEntry, 'trayKey' | 'cell' | 'matcher'>,
+  ): void => {
+    if (!cell.legal || !cell.action) return;
+    const aid = cell.action.action_id;
+    if (shownActionIds.has(aid) || seenTrayActionIds.has(aid)) return;
+    seenTrayActionIds.add(aid);
+    out.push({
+      ...meta,
+      trayKey: `tray:${cell.key}`,
+      cell,
+      matcher,
+    });
+  };
+
+  // 0. Urgent reveal actions: Well of Souls (click-only) & Varric's Bench (Reforge Forgemark)
+  pushIfLegal(wellRevealEntry.value.cell, wellRevealEntry.value.matcher, {
+    category: 'bones',
+    iconKind: 'bone',
+    badgeTopRight: '✦',
+    badgeTopRightTier: null,
+    badgeTopRightIsQuality: false,
+    badgeTopLeft: null,
+    isClickOnlyWell: true,
+    isAlloy: false,
+    isReadyHighlight: hasPendingDesecrate.value,
+    sortGroup: 0,
+    baseNameEn: '0_well_of_souls',
+    tier: 0,
+    targetModGroup: '',
+    sourceIndex: -1,
+    searchExtra: 'колодец душ бездна well of souls reveal unveil',
+  });
+
+  pushIfLegal(varricBenchCell.value.cell, varricBenchCell.value.matcher, {
+    category: 'runes',
+    iconKind: 'currency',
+    badgeTopRight: '⚒',
+    badgeTopRightTier: null,
+    badgeTopRightIsQuality: false,
+    badgeTopLeft: null,
+    isClickOnlyWell: false,
+    isAlloy: false,
+    isReadyHighlight: hasPendingForgemark.value,
+    sortGroup: 0,
+    baseNameEn: '1_varric_bench',
+    tier: 0,
+    targetModGroup: '',
+    sourceIndex: -1,
+    searchExtra: 'верстак варрика клеймо varric bench reforge forgemark',
+  });
+
+  // 1. Runes / Sockets (Artificer & active Astrid excluded via shownActionIds)
+  for (const entry of runeSocketCells.value) {
+    pushIfLegal(entry.cell, entry.matcher, {
+      category: 'runes',
+      iconKind: 'currency',
+      badgeTopRight: null,
+      badgeTopRightTier: null,
+      badgeTopRightIsQuality: false,
+      badgeTopLeft: null,
+      isClickOnlyWell: false,
+      isAlloy: false,
+      isReadyHighlight: false,
+      sortGroup: 1,
+      baseNameEn: stripTierPrefix(entry.cell.nameEn),
+      tier: 1,
+      targetModGroup: '',
+      sourceIndex: -1,
+      searchExtra: `${entry.subRu} ${entry.subEn}`,
+    });
+  }
+
+  // 2. Bones (Abyss) + Putrefaction
+  for (const entry of boneEntries.value) {
+    pushIfLegal(entry.cell, entry.matcher, {
+      category: 'bones',
+      iconKind: 'bone',
+      badgeTopRight: romanTierBadge(entry.tier),
+      badgeTopRightTier: entry.tier,
+      badgeTopRightIsQuality: false,
+      badgeTopLeft: null,
+      isClickOnlyWell: false,
+      isAlloy: false,
+      isReadyHighlight: false,
+      sortGroup: 2,
+      baseNameEn: 'abyss_bone',
+      tier: entry.tier,
+      targetModGroup: '',
+      sourceIndex: -1,
+      searchExtra: `${entry.subRu} ${entry.subEn} кость бездна bone`,
+    });
+  }
+
+  pushIfLegal(putrefactionEntry.value.cell, putrefactionEntry.value.matcher, {
+    category: 'bones',
+    iconKind: 'omen',
+    badgeTopRight: null,
+    badgeTopRightTier: null,
+    badgeTopRightIsQuality: false,
+    badgeTopLeft: null,
+    isClickOnlyWell: false,
+    isAlloy: false,
+    isReadyHighlight: false,
+    sortGroup: 2,
+    baseNameEn: 'putrefaction',
+    tier: 4,
+    targetModGroup: '',
+    sourceIndex: -1,
+    searchExtra: 'разложение putrefaction bone',
+  });
+
+  // 3. Catalysts
+  for (const entry of catalystEntries.value) {
+    const tq = entry.cell.action?.preview?.target_quality;
+    pushIfLegal(entry.cell, entry.matcher, {
+      category: 'catalysts',
+      iconKind: 'currency',
+      badgeTopRight: tq ? `+${tq}%` : romanTierBadge(catalystExaltTier.value),
+      badgeTopRightTier: tq ? null : catalystExaltTier.value,
+      badgeTopRightIsQuality: Boolean(tq),
+      badgeTopLeft: null,
+      isClickOnlyWell: false,
+      isAlloy: false,
+      isReadyHighlight: false,
+      sortGroup: 3,
+      baseNameEn: entry.opt.nameEn.toLowerCase(),
+      tier: catalystExaltTier.value,
+      targetModGroup: '',
+      sourceIndex: -1,
+      searchExtra: `${entry.opt.shortNameRu} ${entry.opt.shortNameEn} ${entry.opt.tagRu} ${entry.opt.tagEn}`,
+    });
+  }
+
+  // 4. Alloys (Verisium Alloys)
+  for (const entry of rawAlloyItems.value) {
+    pushIfLegal(entry.cell, entry.matcher, {
+      category: 'alloys',
+      iconKind: 'essence',
+      badgeTopRight: romanTierBadge(entry.tier),
+      badgeTopRightTier: entry.tier,
+      badgeTopRightIsQuality: false,
+      badgeTopLeft: null,
+      isClickOnlyWell: false,
+      isAlloy: true,
+      isReadyHighlight: false,
+      sortGroup: 4,
+      baseNameEn: stripTierPrefix(entry.cell.nameEn),
+      tier: entry.tier,
+      targetModGroup: '',
+      sourceIndex: -1,
+      searchExtra: `${entry.currencyId} сплав alloy`,
+    });
+  }
+
+  // 5. Essences
+  for (const entry of rawEssenceItems.value) {
+    pushIfLegal(entry.cell, entry.matcher, {
+      category: 'essences',
+      iconKind: 'essence',
+      badgeTopRight: romanTierBadge(entry.tier),
+      badgeTopRightTier: entry.tier,
+      badgeTopRightIsQuality: false,
+      badgeTopLeft: null,
+      isClickOnlyWell: false,
+      isAlloy: false,
+      isReadyHighlight: false,
+      sortGroup: 5,
+      baseNameEn: stripTierPrefix(entry.cell.nameEn),
+      tier: entry.tier,
+      targetModGroup: '',
+      sourceIndex: -1,
+      searchExtra: `${entry.currencyId} эссенция essence`,
+    });
+  }
+
+  // 6. Forgemarks
+  for (const entry of rawForgemarkItems.value) {
+    const slot =
+      entry.targetLine?.slot ??
+      (entry.cell.action?.preview?.side === 'prefix'
+        ? 'Prefix'
+        : entry.cell.action?.preview?.side === 'suffix'
+          ? 'Suffix'
+          : null);
+    const tierBadgeNum: 1 | 2 | 3 | 4 =
+      entry.tier === 4 ? 4 : entry.tier === 3 ? 3 : entry.tier === 2 ? 2 : 1;
+    pushIfLegal(entry.cell, entry.matcher, {
+      category: 'runes',
+      iconKind: 'currency',
+      badgeTopRight: romanTierBadge(tierBadgeNum),
+      badgeTopRightTier: tierBadgeNum,
+      badgeTopRightIsQuality: false,
+      badgeTopLeft: slot === 'Prefix' ? 'П' : slot === 'Suffix' ? 'С' : null,
+      isClickOnlyWell: false,
+      isAlloy: false,
+      isReadyHighlight: false,
+      sortGroup: 6,
+      baseNameEn: stripTierPrefix(entry.cell.nameEn),
+      tier: entry.tier,
+      targetModGroup: entry.targetModGroup,
+      sourceIndex: entry.targetLine?.source_index ?? -1,
+      searchExtra: `${entry.targetLine?.label_ru ?? ''} ${entry.targetLine?.label_en ?? ''} клеймо forgemark`,
+    });
+  }
+
+  // Deterministic order: never sort by price
+  out.sort((a, b) => {
+    if (a.sortGroup !== b.sortGroup) return a.sortGroup - b.sortGroup;
+    const nameCmp = a.baseNameEn.localeCompare(b.baseNameEn, 'en');
+    if (nameCmp !== 0) return nameCmp;
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    const grpCmp = a.targetModGroup.localeCompare(b.targetModGroup, 'en');
+    if (grpCmp !== 0) return grpCmp;
+    return a.sourceIndex - b.sourceIndex;
+  });
+
+  return out;
+});
+
+const dynamicTrayCategoryCounts = computed<Record<TrayCategory, number>>(() => {
+  const counts: Record<TrayCategory, number> = {
+    essences: 0,
+    alloys: 0,
+    runes: 0,
+    bones: 0,
+    catalysts: 0,
+  };
+  for (const entry of dynamicTrayAllEntries.value) {
+    counts[entry.category] += 1;
+  }
+  return counts;
+});
+
+const visibleTrayCategoryPills = computed(() => {
+  const total = dynamicTrayAllEntries.value.length;
+  if (total === 0) return [];
+  const counts = dynamicTrayCategoryCounts.value;
+  return TRAY_CATEGORY_PILLS.filter((p) => p.id === 'all' || counts[p.id] > 0).map((p) => ({
+    ...p,
+    count: p.id === 'all' ? total : counts[p.id],
+  }));
+});
+
+watch(dynamicTrayCategoryCounts, (counts) => {
+  if (trayCategory.value !== 'all' && counts[trayCategory.value] === 0) {
+    trayCategory.value = 'all';
+  }
+});
+
+const dynamicTrayFilteredEntries = computed<DynamicTrayEntry[]>(() => {
+  const cat = trayCategory.value;
+  const q = traySearch.value.trim().toLowerCase();
+  return dynamicTrayAllEntries.value.filter((entry) => {
+    if (cat !== 'all' && entry.category !== cat) return false;
+    if (!q) return true;
+    const hay =
+      `${entry.cell.nameRu} ${entry.cell.nameEn} ${entry.cell.displayAction?.effect_ru ?? ''} ${entry.cell.displayAction?.effect_en ?? ''} ${entry.searchExtra}`.toLowerCase();
+    return hay.includes(q);
+  });
+});
+
+// Freeze tray snapshot while a pointer drag gesture is active so cells never shift mid-drag
+const renderedTrayEntries = computed<DynamicTrayEntry[]>(() =>
+  dragState.value?.active && frozenTrayEntries.value !== null
+    ? frozenTrayEntries.value
+    : dynamicTrayFilteredEntries.value,
+);
+
+// Tab badge counts (number of legal cells per tab, decoupled from tab-local search)
 const tabCounts = computed(() => {
   let orbs = 0;
   for (const row of orbMatrixRows.value) {
@@ -1441,13 +1786,13 @@ const tabCounts = computed(() => {
   if (sp.astrid.cell.legal) orbs += 1;
 
   const essences =
-    essenceAndAlloyEntries.value.essences.filter((e) => e.cell.legal).length +
-    essenceAndAlloyEntries.value.alloys.filter((e) => e.cell.legal).length;
+    rawEssenceItems.value.filter((e) => e.cell.legal).length +
+    rawAlloyItems.value.filter((e) => e.cell.legal).length;
 
   const runes =
     runeSocketCells.value.filter((e) => e.cell.legal).length +
     (varricBenchCell.value.cell.legal ? 1 : 0) +
-    forgemarkEntries.value.filter((e) => e.cell.legal).length;
+    rawForgemarkItems.value.filter((e) => e.cell.legal).length;
 
   const bones =
     boneEntries.value.filter((e) => e.cell.legal).length +
@@ -2539,6 +2884,8 @@ function cancelActiveDrag(suppressTrailingClick: boolean): void {
   dragState.value = null;
   dropOverPedestal.value = false;
   layoutFrozen.value = false;
+  frozenTrayEntries.value = null;
+  clearHoverTooltip();
 }
 
 function disarmCursor(suppressTrailingClick = false): void {
@@ -2598,8 +2945,9 @@ function handleCellPointerDown(cell: ResolvedBenchCell, matcher: CellMatcher, ev
 
   if (!cell.legal || !cell.action) return;
 
-  // Freeze hidden-cell layout during pointer gesture so cells never shift under cursor!
+  // Freeze hidden-cell & dynamic tray layout during pointer gesture so cells never shift under cursor!
   layoutFrozen.value = true;
+  frozenTrayEntries.value = [...dynamicTrayFilteredEntries.value];
   pointerPos.value = { x: ev.clientX, y: ev.clientY };
   try {
     target?.setPointerCapture(ev.pointerId);
@@ -2661,8 +3009,10 @@ function handleCellPointerUp(ev: PointerEvent): void {
   dragState.value = null;
   dropOverPedestal.value = false;
   layoutFrozen.value = false;
+  frozenTrayEntries.value = null;
 
   if (wasDragging || wasCancelled) {
+    clearHoverTooltip();
     suppressedClickGesture = { id: gid, pointerId: ev.pointerId, el: target };
     scheduleClearSuppressedClick(gid);
     if (overPed && act && ds.cell.legal) {
@@ -2696,11 +3046,23 @@ function handleCellClick(cell: ResolvedBenchCell, matcher: CellMatcher, ev?: Mou
 
   // Clicking Reveal at Well of Souls while a collapsed Well transaction is open reopens it!
   if (matcher.baseFamily === 'reveal_well' && pendingUnveil.value !== null) {
+    disarmCursor();
     wellPanelCollapsed.value = false;
     return;
   }
 
   if (pendingUnveil.value !== null || sandboxBusy.value) return;
+
+  // Reveal at Well of Souls is a direct click action (never RMB-armed): disarm any previous orb and open it.
+  if (matcher.baseFamily === 'reveal_well') {
+    disarmCursor();
+    if (!cell.legal || !cell.action) {
+      if (cell.disabledReason) pushToast(cell.disabledReason, true);
+      return;
+    }
+    void executeSandboxStep(cell.action.action_id);
+    return;
+  }
 
   // When cursor is armed via RMB, plain LMB on a currency cell switches/re-arms or disarms
   // instead of silently applying that cell (Ctrl+LMB applies directly via pointerdown).
@@ -3284,6 +3646,9 @@ watch(
     activeLockPreviews.value = [];
     lockPickerOpen.value = false;
     modPickerSlot.value = null;
+    trayCategory.value = 'all';
+    traySearch.value = '';
+    frozenTrayEntries.value = null;
     activeOmens.value = new Set();
     currentItem.value = makeCleanWhiteItem(selectedBaseId.value, selectedIlvl.value);
     affixLines.value = [];
@@ -3787,16 +4152,12 @@ defineExpose({
             </div>
           </div>
 
-          <!-- THREE-PART SYMMETRIC STAGE (Center Pedestal NEVER shifts across tabs!) -->
-          <div class="bench-stage">
+          <!-- STAGE (Asymmetric zero-void layout on 'orbs' tab; wide wing lists on other 4 tabs) -->
+          <div class="bench-stage" :class="{ 'bench-stage--orbs': activeBenchTab === 'orbs' }">
             <!-- LEFT WING -->
             <div class="wing wing-left">
-              <!-- TAB 1: ORBS (5x3 Matrix) -->
+              <!-- TAB 1: ORBS (5x3 Matrix — column headers only, no duplicate top title) -->
               <template v-if="activeBenchTab === 'orbs'">
-                <div class="wing-header">
-                  <span>Базовые сферы · 3 тира</span>
-                  <span>Обыч. · Вел. · Сов.</span>
-                </div>
                 <div class="matrix-grid">
                   <div />
                   <div class="matrix-col-hdr">Обыч.</div>
@@ -3838,7 +4199,7 @@ defineExpose({
                       <GameIcon
                         :icon-file="entry.cell.iconFile"
                         :alt="entry.cell.nameEn"
-                        :size="34"
+                        :size="38"
                         kind="currency"
                       />
                       <span class="orb-price-tag">
@@ -4178,7 +4539,7 @@ defineExpose({
               </template>
             </div>
 
-            <!-- CENTER PEDESTAL (NEVER SHIFTS!) -->
+            <!-- CENTER PEDESTAL (1:1 PoE 2 --poe-cell scale) -->
             <div class="pedestal-wrap">
               <div
                 ref="pedestalRef"
@@ -4186,7 +4547,6 @@ defineExpose({
                 :style="{
                   '--fp-cols': footprintCols,
                   '--fp-rows': footprintRows,
-                  '--fp-cell': `${footprintCellPx}px`,
                 }"
                 :class="[
                   `rarity-${currentItem.rarity.toLowerCase()}`,
@@ -4251,7 +4611,14 @@ defineExpose({
                 <span v-if="sandboxQualityBadge" class="ped-q-tag">{{ sandboxQualityBadge }}</span>
               </div>
 
-              <div class="pedestal-caption">
+              <div
+                class="pedestal-caption"
+                :title="
+                  armedCell
+                    ? `${formatLabel(armedCell.nameEn, armedCell.nameRu, lang)} · ЛКМ / Shift+ЛКМ · ПКМ отмена`
+                    : 'ЛКМ · перетащить · ПКМ на курсор'
+                "
+              >
                 <template v-if="armedCell">
                   <strong>{{ formatLabel(armedCell.nameEn, armedCell.nameRu, lang) }}</strong>
                   · ЛКМ / Shift+ЛКМ · ПКМ отмена
@@ -4264,93 +4631,220 @@ defineExpose({
 
             <!-- RIGHT WING -->
             <div class="wing wing-right">
-              <!-- TAB 1: ORBS SPECIALS -->
+              <!-- TAB 1: ORBS TOP (Mod 5 + Special 4) + DYNAMIC "ДОСТУПНО СЕЙЧАС" TRAY -->
               <template v-if="activeBenchTab === 'orbs'">
-                <div class="wing-header">
-                  <span>Модификация</span>
-                  <span>5 сфер</span>
-                </div>
-                <div class="orb-grid mod-five">
-                  <button
-                    v-for="entry in rightWingModCells"
-                    :key="entry.cell.key"
-                    type="button"
-                    class="orb-cell"
-                    :class="[
-                      cellHiddenClass(entry.cell),
-                      {
-                        armed: armedCell?.key === entry.cell.key,
-                        'dragging-src': dragState?.dragging && dragState.cell.key === entry.cell.key,
-                      },
-                    ]"
-                    :aria-label="formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang)"
-                    @mouseenter="onCellHoverEnter(entry.cell, $event)"
-                    @mouseleave="onCellHoverLeave(entry.cell)"
-                    @focus="onCellHoverEnter(entry.cell, $event)"
-                    @blur="onCellHoverLeave(entry.cell)"
-                    @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
-                    @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
-                    @pointermove="handleCellPointerMove"
-                    @pointerup="handleCellPointerUp"
-                    @pointercancel="handleCellPointerCancel"
-                    @click="handleCellClick(entry.cell, entry.matcher, $event)"
-                  >
-                    <GameIcon
-                      :icon-file="entry.cell.iconFile"
-                      :alt="entry.cell.nameEn"
-                      :size="34"
-                      kind="currency"
-                    />
-                    <span class="orb-price-tag">
-                      {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }}
-                    </span>
-                  </button>
-                </div>
+                <div class="right-wing-fill">
+                  <div class="rw-top-card">
+                    <div class="rw-top-groups">
+                      <div class="rw-orb-group">
+                        <div class="rw-micro-lbl">Модификация</div>
+                        <div class="orb-grid mod-five">
+                          <button
+                            v-for="entry in rightWingModCells"
+                            :key="entry.cell.key"
+                            type="button"
+                            class="orb-cell"
+                            :class="[
+                              cellHiddenClass(entry.cell),
+                              {
+                                armed: armedCell?.key === entry.cell.key,
+                                'dragging-src': dragState?.dragging && dragState.cell.key === entry.cell.key,
+                              },
+                            ]"
+                            :aria-label="formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang)"
+                            @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                            @mouseleave="onCellHoverLeave(entry.cell)"
+                            @focus="onCellHoverEnter(entry.cell, $event)"
+                            @blur="onCellHoverLeave(entry.cell)"
+                            @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
+                            @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
+                            @pointermove="handleCellPointerMove"
+                            @pointerup="handleCellPointerUp"
+                            @pointercancel="handleCellPointerCancel"
+                            @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                          >
+                            <GameIcon
+                              :icon-file="entry.cell.iconFile"
+                              :alt="entry.cell.nameEn"
+                              :size="38"
+                              kind="currency"
+                            />
+                            <span class="orb-price-tag">
+                              {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
 
-                <div class="wing-divider" />
-                <div class="wing-section-lbl">Особые, Предвидение и Гнёзда</div>
-                <div class="orb-grid enh-four">
-                  <button
-                    v-for="item in [
-                      rightWingSpecialCells.sanctify,
-                      rightWingSpecialCells.lock,
-                      rightWingSpecialCells.artificer,
-                      rightWingSpecialCells.astrid,
-                    ]"
-                    :key="item.cell.key"
-                    type="button"
-                    class="orb-cell"
-                    :class="[
-                      cellHiddenClass(item.cell),
-                      {
-                        'lock-orb': item.matcher.baseFamily === 'hinekora_lock',
-                        'active-lock': item.matcher.baseFamily === 'hinekora_lock' && isLocked,
-                        armed: armedCell?.key === item.cell.key,
-                        'dragging-src': dragState?.dragging && dragState.cell.key === item.cell.key,
-                      },
-                    ]"
-                    :aria-label="formatLabel(item.cell.nameEn, item.cell.nameRu, lang)"
-                    @mouseenter="onCellHoverEnter(item.cell, $event)"
-                    @mouseleave="onCellHoverLeave(item.cell)"
-                    @focus="onCellHoverEnter(item.cell, $event)"
-                    @blur="onCellHoverLeave(item.cell)"
-                    @contextmenu="handleCellContextMenu(item.cell, item.matcher, $event)"
-                    @pointerdown="handleCellPointerDown(item.cell, item.matcher, $event)"
-                    @pointermove="handleCellPointerMove"
-                    @pointerup="handleCellPointerUp"
-                    @pointercancel="handleCellPointerCancel"
-                    @click="handleCellClick(item.cell, item.matcher, $event)"
-                  >
-                    <GameIcon
-                      :icon-file="item.cell.iconFile"
-                      :alt="item.cell.nameEn"
-                      :size="34"
-                      kind="currency"
-                    />
-                    <span class="orb-price-tag">
-                      {{ formatCompactCellPrice(item.cell.costEx, activeSandboxDivRate) }}
-                    </span>
-                  </button>
+                      <div class="rw-top-sep" aria-hidden="true" />
+
+                      <div class="rw-orb-group">
+                        <div class="rw-micro-lbl">Особые и гнёзда</div>
+                        <div class="orb-grid enh-four">
+                          <button
+                            v-for="item in [
+                              rightWingSpecialCells.sanctify,
+                              rightWingSpecialCells.lock,
+                              rightWingSpecialCells.artificer,
+                              rightWingSpecialCells.astrid,
+                            ]"
+                            :key="item.cell.key"
+                            type="button"
+                            class="orb-cell"
+                            :class="[
+                              cellHiddenClass(item.cell),
+                              {
+                                'lock-orb': item.matcher.baseFamily === 'hinekora_lock',
+                                'active-lock': item.matcher.baseFamily === 'hinekora_lock' && isLocked,
+                                armed: armedCell?.key === item.cell.key,
+                                'dragging-src': dragState?.dragging && dragState.cell.key === item.cell.key,
+                              },
+                            ]"
+                            :aria-label="formatLabel(item.cell.nameEn, item.cell.nameRu, lang)"
+                            @mouseenter="onCellHoverEnter(item.cell, $event)"
+                            @mouseleave="onCellHoverLeave(item.cell)"
+                            @focus="onCellHoverEnter(item.cell, $event)"
+                            @blur="onCellHoverLeave(item.cell)"
+                            @contextmenu="handleCellContextMenu(item.cell, item.matcher, $event)"
+                            @pointerdown="handleCellPointerDown(item.cell, item.matcher, $event)"
+                            @pointermove="handleCellPointerMove"
+                            @pointerup="handleCellPointerUp"
+                            @pointercancel="handleCellPointerCancel"
+                            @click="handleCellClick(item.cell, item.matcher, $event)"
+                          >
+                            <GameIcon
+                              :icon-file="item.cell.iconFile"
+                              :alt="item.cell.nameEn"
+                              :size="38"
+                              kind="currency"
+                            />
+                            <span class="orb-price-tag">
+                              {{ formatCompactCellPrice(item.cell.costEx, activeSandboxDivRate) }}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- DYNAMIC LIVE AVAILABLE CURRENCY TRAY -->
+                  <div class="rw-tray-card" aria-label="Доступно сейчас">
+                    <div class="rw-tray-hdr">
+                      <div class="rw-tray-title-row">
+                        <span class="rw-tray-title">Доступно сейчас</span>
+                        <span class="rw-tray-count">({{ dynamicTrayAllEntries.length }})</span>
+                      </div>
+
+                      <div class="rw-tray-controls">
+                        <div v-if="visibleTrayCategoryPills.length > 1" class="rw-tray-pills">
+                          <button
+                            v-for="pill in visibleTrayCategoryPills"
+                            :key="`tray-cat-${pill.id}`"
+                            type="button"
+                            class="mini-pill"
+                            :class="{ active: trayCategory === pill.id }"
+                            @click="trayCategory = pill.id"
+                          >
+                            {{ pill.label }}
+                            <span class="rw-pill-cnt">{{ pill.count }}</span>
+                          </button>
+                        </div>
+
+                        <input
+                          v-if="dynamicTrayAllEntries.length > 14 || traySearch.trim().length > 0"
+                          v-model="traySearch"
+                          type="search"
+                          class="rw-tray-search"
+                          placeholder="Фильтр..."
+                          aria-label="Поиск доступной валюты"
+                        />
+                      </div>
+                    </div>
+
+                    <div
+                      v-if="renderedTrayEntries.length"
+                      class="rw-tray-grid"
+                      @scroll="clearHoverTooltip"
+                    >
+                      <button
+                        v-for="entry in renderedTrayEntries"
+                        :key="entry.trayKey"
+                        type="button"
+                        class="orb-cell tray-cell"
+                        :class="[
+                          entry.badgeTopRightTier ? `tier-${Math.min(3, entry.badgeTopRightTier)}` : '',
+                          {
+                            'alloy-cell': entry.isAlloy,
+                            'well-ready': entry.isReadyHighlight && entry.isClickOnlyWell,
+                            'varric-ready': entry.isReadyHighlight && !entry.isClickOnlyWell,
+                            disabled: entry.isClickOnlyWell
+                              ? (pendingUnveil !== null && !wellPanelCollapsed) || sandboxBusy
+                              : sandboxBusy || actionsStale || pendingUnveil !== null,
+                            armed: armedCell?.key === entry.cell.key,
+                            'dragging-src': dragState?.dragging && dragState.cell.key === entry.cell.key,
+                          },
+                        ]"
+                        :aria-label="formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang)"
+                        @mouseenter="onCellHoverEnter(entry.cell, $event)"
+                        @mouseleave="onCellHoverLeave(entry.cell)"
+                        @focus="onCellHoverEnter(entry.cell, $event)"
+                        @blur="onCellHoverLeave(entry.cell)"
+                        @contextmenu="
+                          entry.isClickOnlyWell
+                            ? $event.preventDefault()
+                            : handleCellContextMenu(entry.cell, entry.matcher, $event)
+                        "
+                        @pointerdown="
+                          entry.isClickOnlyWell
+                            ? undefined
+                            : handleCellPointerDown(entry.cell, entry.matcher, $event)
+                        "
+                        @pointermove="entry.isClickOnlyWell ? undefined : handleCellPointerMove($event)"
+                        @pointerup="entry.isClickOnlyWell ? undefined : handleCellPointerUp($event)"
+                        @pointercancel="entry.isClickOnlyWell ? undefined : handleCellPointerCancel()"
+                        @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                      >
+                        <span
+                          v-if="entry.badgeTopLeft"
+                          class="orb-side-badge"
+                          :class="entry.badgeTopLeft === 'П' ? 'is-prefix' : 'is-suffix'"
+                        >
+                          {{ entry.badgeTopLeft }}
+                        </span>
+                        <span
+                          v-if="entry.badgeTopRight"
+                          class="orb-tier-badge"
+                          :class="[
+                            entry.badgeTopRightTier ? `t${entry.badgeTopRightTier}` : '',
+                            entry.badgeTopRightIsQuality ? 'is-qual' : '',
+                          ]"
+                        >
+                          {{ entry.badgeTopRight }}
+                        </span>
+                        <GameIcon
+                          :icon-file="entry.cell.iconFile"
+                          :alt="entry.cell.nameEn"
+                          :size="38"
+                          :kind="entry.iconKind"
+                        />
+                        <span class="orb-price-tag">
+                          {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div v-else class="rw-tray-empty">
+                      <template v-if="dynamicTrayAllEntries.length === 0">
+                        Нет доп. доступной валюты для текущего состояния
+                      </template>
+                      <template v-else-if="traySearch.trim().length > 0">
+                        Ничего не найдено по запросу «{{ traySearch.trim() }}»
+                      </template>
+                      <template v-else>
+                        Нет доступных позиций в выбранной категории
+                      </template>
+                    </div>
+                  </div>
                 </div>
               </template>
 
@@ -4649,7 +5143,7 @@ defineExpose({
                 @click="handleToggleOmen(om.id)"
               >
                 <span class="omen-on-badge">ON</span>
-                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="24" kind="omen" />
+                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="28" kind="omen" />
                 <span class="omen-info">
                   <span class="omen-name">{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
                   <span class="omen-sub">
@@ -4674,7 +5168,7 @@ defineExpose({
                 @click="handleToggleOmen(om.id)"
               >
                 <span class="omen-on-badge">ON</span>
-                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="24" kind="omen" />
+                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="28" kind="omen" />
                 <span class="omen-info">
                   <span class="omen-name">{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
                   <span class="omen-sub">
@@ -6188,8 +6682,8 @@ defineExpose({
   --text-emerald: #4fd18b;
   --radius-sm: 2px;
   --radius-md: 3px;
-  --cell-size: 56px;
-  --fp-cell: 38px;
+  --poe-cell: 54px;
+  --fp-cell: var(--poe-cell);
   height: 100%;
   min-height: 0;
   display: flex;
@@ -6767,13 +7261,25 @@ defineExpose({
   color: var(--text-emerald);
 }
 
-/* Three-Part Symmetric Stage */
+/* Three-Part Stage (wide lists on tabs 2-5; asymmetric zero-void on 'orbs' tab) */
 .bench-stage {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 156px minmax(0, 1fr);
   gap: 10px;
   align-items: stretch;
   min-height: 306px;
+}
+
+.bench-stage--orbs {
+  grid-template-columns: auto auto minmax(0, 1fr);
+  align-items: stretch;
+  min-height: 0;
+}
+
+@media (min-width: 961px) and (max-width: 1279px) {
+  .bench-stage--orbs {
+    min-height: 320px;
+  }
 }
 
 .wing {
@@ -6787,6 +7293,192 @@ defineExpose({
   flex-direction: column;
   gap: 7px;
   min-width: 0;
+}
+
+.bench-stage--orbs .wing-left {
+  min-height: 0;
+  max-height: none;
+  justify-content: center;
+  padding: 8px 9px;
+}
+
+.bench-stage--orbs .wing-right {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+  padding: 0;
+  background: transparent;
+  border: none;
+}
+
+/* Zero-CLS right wing fill: height is 100% locked to the left 5-row Basic Orbs matrix */
+.right-wing-fill {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+}
+
+.rw-top-card {
+  background: rgba(10, 9, 8, 0.56);
+  border: 1px solid var(--border-bronze-dim);
+  border-radius: var(--radius-md);
+  padding: 7px 9px;
+  min-width: 0;
+}
+
+.rw-top-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.rw-orb-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.rw-micro-lbl {
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  line-height: 1.2;
+}
+
+.rw-top-sep {
+  height: 1px;
+  width: 100%;
+  background: linear-gradient(90deg, transparent, var(--border-bronze), transparent);
+  flex-shrink: 0;
+}
+
+@container (min-width: 560px) {
+  .rw-top-groups {
+    flex-direction: row;
+    align-items: flex-end;
+    gap: 8px;
+  }
+
+  .rw-top-sep {
+    width: 1px;
+    height: var(--poe-cell);
+    align-self: flex-end;
+    background: linear-gradient(180deg, transparent, var(--border-bronze), transparent);
+  }
+}
+
+.rw-tray-card {
+  background: rgba(10, 9, 8, 0.56);
+  border: 1px solid var(--border-bronze-dim);
+  border-radius: var(--radius-md);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.rw-tray-hdr {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px 8px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid rgba(90, 70, 44, 0.45);
+}
+
+.rw-tray-title-row {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.rw-tray-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--border-bright);
+}
+
+.rw-tray-count {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.rw-tray-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.rw-tray-pills {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.rw-pill-cnt {
+  opacity: 0.72;
+  margin-left: 2px;
+  font-size: 9.5px;
+}
+
+.rw-tray-search {
+  height: 22px;
+  width: 118px;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-bronze);
+  background: var(--bg-slot);
+  color: var(--text-main);
+  font-size: 11px;
+  outline: none;
+}
+
+.rw-tray-search:focus {
+  border-color: var(--border-gold);
+}
+
+.rw-tray-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, var(--poe-cell));
+  gap: 4px;
+  align-content: start;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding-right: 2px;
+}
+
+.rw-tray-empty {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  padding: 10px 8px;
 }
 
 .wing-header {
@@ -6834,14 +7526,14 @@ defineExpose({
   flex-shrink: 0;
 }
 
-/* 5x3 Tiered Matrix */
+/* 5x3 Tiered Matrix (1:1 --poe-cell) */
 .matrix-grid {
   display: grid;
-  grid-template-columns: 72px repeat(3, var(--cell-size));
+  grid-template-columns: 68px repeat(3, var(--poe-cell));
   gap: 5px;
   align-items: center;
   justify-content: center;
-  margin: auto 0;
+  margin: 0;
 }
 
 .matrix-col-hdr {
@@ -6850,6 +7542,7 @@ defineExpose({
   font-weight: 700;
   color: var(--text-muted);
   letter-spacing: 0.04em;
+  padding-bottom: 2px;
 }
 
 .matrix-col-hdr.t2 {
@@ -6876,36 +7569,25 @@ defineExpose({
   font-weight: 400;
 }
 
-/* Right Wing Grids (zero orphan wrap!) */
+/* Right Wing Top Orb Grids (exact 1:1 --poe-cell, zero orphan wrap) */
 .orb-grid.mod-five {
   display: grid;
-  grid-template-columns: repeat(5, minmax(42px, var(--cell-size)));
-  gap: 5px;
-  justify-content: center;
-}
-
-.orb-grid.mod-five .orb-cell {
-  width: 100%;
-  height: var(--cell-size);
+  grid-template-columns: repeat(5, var(--poe-cell));
+  gap: 4px;
 }
 
 .orb-grid.enh-four {
   display: grid;
-  grid-template-columns: repeat(4, minmax(44px, var(--cell-size)));
-  gap: 6px;
-  justify-content: center;
+  grid-template-columns: repeat(4, var(--poe-cell));
+  gap: 4px;
 }
 
-.orb-grid.enh-four .orb-cell {
-  width: 100%;
-  height: var(--cell-size);
-}
-
-/* Orb Cell Button */
+/* Orb Cell Button (exact --poe-cell × --poe-cell) */
 .orb-cell {
   position: relative;
-  width: var(--cell-size);
-  height: var(--cell-size);
+  width: var(--poe-cell);
+  height: var(--poe-cell);
+  box-sizing: border-box;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-bronze);
   background: var(--bg-slot);
@@ -6913,11 +7595,22 @@ defineExpose({
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 3px;
+  padding: 2px 2px 10px;
   cursor: pointer;
   user-select: none;
   touch-action: none;
   transition: border-color 110ms, background 110ms, opacity 110ms, filter 110ms;
+}
+
+.orb-cell:not(.wide) :deep(.game-icon) {
+  width: calc(var(--poe-cell) * 0.72) !important;
+  height: calc(var(--poe-cell) * 0.72) !important;
+}
+
+.orb-cell:not(.wide) :deep(.game-icon img),
+.orb-cell:not(.wide) :deep(.game-icon svg) {
+  width: 100%;
+  height: 100%;
 }
 
 .orb-cell.wide {
@@ -7013,17 +7706,20 @@ defineExpose({
   position: absolute;
   top: 2px;
   right: 2px;
+  z-index: 2;
   font-family: var(--font-display);
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 700;
   line-height: 1;
   padding: 1px 3px;
   border-radius: 2px;
+  background: rgba(14, 11, 9, 0.88);
+  color: var(--border-bright);
   pointer-events: none;
 }
 
 .orb-tier-badge.t1 {
-  background: #14110e;
+  background: rgba(20, 17, 14, 0.9);
   color: var(--text-dim);
 }
 
@@ -7039,18 +7735,59 @@ defineExpose({
   border: 1px solid var(--border-gold);
 }
 
+.orb-tier-badge.t4 {
+  background: #2a1833;
+  color: #e0b8ff;
+  border: 1px solid #8a5ec4;
+}
+
+.orb-tier-badge.is-qual {
+  font-family: inherit;
+  font-size: 8px;
+  padding: 1px 2px;
+  background: rgba(28, 22, 14, 0.92);
+  color: #f0d07c;
+  border: 1px solid rgba(184, 148, 86, 0.65);
+}
+
+.orb-side-badge {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  z-index: 2;
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1;
+  padding: 1px 3px;
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.orb-side-badge.is-prefix {
+  background: rgba(26, 36, 64, 0.92);
+  color: #9bb8ff;
+  border: 1px solid rgba(121, 152, 248, 0.55);
+}
+
+.orb-side-badge.is-suffix {
+  background: rgba(46, 34, 15, 0.92);
+  color: #f0d07c;
+  border: 1px solid rgba(200, 155, 94, 0.6);
+}
+
 .orb-price-tag {
   position: absolute;
   bottom: 1px;
   left: 2px;
   right: 2px;
+  z-index: 2;
   text-align: center;
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 700;
-  color: #d9c7a3;
-  background: rgba(10, 9, 8, 0.82);
+  color: #e2cfa9;
+  background: rgba(10, 9, 8, 0.86);
   border-radius: 2px;
-  line-height: 1.2;
+  line-height: 1.18;
   pointer-events: none;
   white-space: nowrap;
   overflow: hidden;
@@ -7071,6 +7808,16 @@ defineExpose({
 
 .orb-cell.hidden-compact {
   display: none;
+}
+
+/* Preserve CSS Grid tier & fixed-slot column alignment when unavailableMode === 'hide' (including during drag) */
+.matrix-grid .orb-cell.hidden-compact,
+.matrix-grid .orb-cell.frozen-placeholder,
+.rw-top-card .orb-cell.hidden-compact,
+.rw-top-card .orb-cell.frozen-placeholder {
+  display: flex;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .orb-cell.frozen-placeholder {
@@ -7145,7 +7892,7 @@ defineExpose({
   gap: 5px;
 }
 
-/* CENTER PEDESTAL */
+/* CENTER PEDESTAL (1:1 PoE 2 --poe-cell scale: 2x4 = 126x234 at 1080p) */
 .pedestal-wrap {
   width: 156px;
   display: flex;
@@ -7156,11 +7903,16 @@ defineExpose({
   justify-self: center;
 }
 
+.bench-stage--orbs .pedestal-wrap {
+  width: 148px;
+  min-width: 148px;
+}
+
 .pedestal {
   position: relative;
   width: auto;
   height: auto;
-  padding: 13px;
+  padding: 8px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-gold);
   background-color: #0d0b09;
@@ -7185,20 +7937,20 @@ defineExpose({
 .pedestal::after {
   content: '';
   position: absolute;
-  left: 8px;
-  right: 8px;
+  left: 6px;
+  right: 6px;
   height: 1px;
   background: var(--border-bronze);
-  opacity: 0.65;
+  opacity: 0.55;
   pointer-events: none;
 }
 
 .pedestal::before {
-  top: 5px;
+  top: 3px;
 }
 
 .pedestal::after {
-  bottom: 5px;
+  bottom: 3px;
 }
 
 .pedestal.rarity-magic {
@@ -7258,14 +8010,15 @@ defineExpose({
 }
 
 .item-grid-footprint {
+  --fp-cell: var(--poe-cell);
   position: relative;
   display: grid;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 2px;
+  gap: 0;
+  padding: 0;
+  border-radius: 1px;
   background: #090807;
-  border: 1px solid var(--border-gold);
-  transition: opacity 140ms ease, transform 140ms ease, border-color 140ms ease;
+  border: 0;
+  transition: opacity 140ms ease, transform 140ms ease;
 }
 
 .item-grid-footprint.fading {
@@ -7274,21 +8027,21 @@ defineExpose({
 }
 
 .footprint-cell {
+  box-sizing: border-box;
   width: var(--fp-cell);
   height: var(--fp-cell);
   border: 1px solid rgba(143, 113, 65, 0.42);
   background: #171310;
-  border-radius: 1px;
 }
 
 .item-footprint-art {
   position: absolute;
-  inset: 4px;
-  width: calc(100% - 8px);
-  height: calc(100% - 8px);
+  inset: 7%;
+  width: 86%;
+  height: 86%;
   object-fit: contain;
   pointer-events: none;
-  filter: drop-shadow(0 0 8px rgba(228, 197, 128, 0.2)) brightness(1.12) contrast(1.05);
+  filter: drop-shadow(0 0 8px rgba(228, 197, 128, 0.22)) brightness(1.12) contrast(1.05);
 }
 
 .socket-overlay {
@@ -7392,6 +8145,12 @@ defineExpose({
 }
 
 .pedestal-caption {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  max-width: 100%;
   font-size: 10.5px;
   color: var(--text-muted);
   text-align: center;
@@ -7433,7 +8192,7 @@ defineExpose({
   position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   padding: 4px 7px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-bronze-dim);
@@ -7441,7 +8200,7 @@ defineExpose({
   cursor: pointer;
   text-align: left;
   transition: border-color 110ms, background 110ms;
-  min-height: 38px;
+  min-height: 42px;
 }
 
 .omen-info {
@@ -7677,6 +8436,10 @@ defineExpose({
   border-radius: var(--radius-md);
 }
 
+.item-card-panel .poe-tooltip-name {
+  font-size: 15px;
+}
+
 .poe-body {
   padding: 7px 10px 9px;
   display: flex;
@@ -7873,9 +8636,9 @@ defineExpose({
 }
 
 .mod-stat {
-  font-size: 12px;
+  font-size: 13px;
   color: #93b0ff;
-  line-height: 1.25;
+  line-height: 1.28;
 }
 
 .mod-row.fractured .mod-stat {
@@ -8454,10 +9217,10 @@ defineExpose({
   margin-top: 2px;
 }
 
-/* Responsive Breakpoints (1366x768, 1920x1080, 2560x1440) */
-@media (max-width: 1460px), (max-height: 820px) {
+/* Unified 1:1 PoE 2 Scale Breakpoints (>=1520px: 54px, <=1519px: 46px, <=1279px: 42px) */
+@media (max-width: 1519px) {
   .sim-root {
-    --cell-size: 48px;
+    --poe-cell: 46px;
   }
 
   .bench-workspace {
@@ -8465,26 +9228,81 @@ defineExpose({
     gap: 8px;
   }
 
-  .bench-stage {
+  .bench-stage:not(.bench-stage--orbs) {
     grid-template-columns: minmax(0, 1fr) 144px minmax(0, 1fr);
     gap: 7px;
     min-height: 266px;
   }
 
-  .pedestal-wrap {
+  .bench-stage:not(.bench-stage--orbs) .pedestal-wrap {
     width: 144px;
   }
 
-  .wing {
+  .bench-stage:not(.bench-stage--orbs) .wing {
     min-height: 260px;
     max-height: 318px;
     padding: 7px;
     gap: 5px;
   }
 
+  .bench-stage--orbs {
+    gap: 8px;
+  }
+
+  .bench-stage--orbs .pedestal-wrap {
+    width: 124px;
+    min-width: 124px;
+  }
+
   .matrix-grid {
-    grid-template-columns: 62px repeat(3, var(--cell-size));
+    grid-template-columns: 60px repeat(3, var(--poe-cell));
     gap: 4px;
+  }
+
+  @container (min-width: 490px) {
+    .rw-top-groups {
+      flex-direction: row;
+      align-items: flex-end;
+      gap: 8px;
+    }
+
+    .rw-top-sep {
+      width: 1px;
+      height: var(--poe-cell);
+      align-self: flex-end;
+      background: linear-gradient(180deg, transparent, var(--border-bronze), transparent);
+    }
+  }
+}
+
+@media (max-width: 1279px) {
+  .sim-root {
+    --poe-cell: 42px;
+  }
+
+  .bench-stage--orbs .pedestal-wrap {
+    width: 116px;
+    min-width: 116px;
+  }
+
+  .matrix-grid {
+    grid-template-columns: 56px repeat(3, var(--poe-cell));
+    gap: 4px;
+  }
+
+  @container (min-width: 455px) {
+    .rw-top-groups {
+      flex-direction: row;
+      align-items: flex-end;
+      gap: 8px;
+    }
+
+    .rw-top-sep {
+      width: 1px;
+      height: var(--poe-cell);
+      align-self: flex-end;
+      background: linear-gradient(180deg, transparent, var(--border-bronze), transparent);
+    }
   }
 }
 
@@ -8495,6 +9313,26 @@ defineExpose({
 
   .item-card-panel {
     position: static;
+  }
+}
+
+@media (max-width: 960px) {
+  .bench-stage--orbs {
+    grid-template-columns: 1fr;
+  }
+
+  .bench-stage--orbs .pedestal-wrap {
+    width: 100%;
+    min-width: 0;
+  }
+
+  .bench-stage--orbs .right-wing-fill {
+    position: static;
+    grid-template-rows: auto auto;
+  }
+
+  .bench-stage--orbs .rw-tray-grid {
+    max-height: 240px;
   }
 }
 

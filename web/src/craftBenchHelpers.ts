@@ -546,6 +546,38 @@ export function forgemarkKindLabel(kind: 0 | 1 | 2, lang: ModLangMode): string {
   return formatLabel('Forgemark', 'Клеймо кузни', lang);
 }
 
+/** Roman numeral tier label (`I`..`IV`) for compact orb / tray micro-badges. */
+export function romanTierBadge(tier: number | null | undefined): 'I' | 'II' | 'III' | 'IV' | null {
+  switch (tier) {
+    case 1:
+      return 'I';
+    case 2:
+      return 'II';
+    case 3:
+      return 'III';
+    case 4:
+      return 'IV';
+    default:
+      return null;
+  }
+}
+
+/** Infers PoE 2 tier (1=Lesser/base, 2=Greater, 3=Perfect) from currency slug or EN name. */
+export function inferEssenceTier(currencyId: string, nameEn: string): 1 | 2 | 3 {
+  const s = `${currencyId} ${nameEn}`.toLowerCase();
+  if (/\bperfect\b|perfect-/.test(s)) return 3;
+  if (/\bgreater\b|greater-/.test(s)) return 2;
+  return 1;
+}
+
+/** Strips leading tier word (`Lesser`/`Greater`/`Perfect`/`Upgrading`) for deterministic grouping. */
+export function stripTierPrefix(nameEn: string): string {
+  return nameEn
+    .replace(/^(?:lesser|greater|perfect|upgrading)\s+/i, '')
+    .trim()
+    .toLowerCase();
+}
+
 /** Compact price string for orb cells (e.g. `1.0 Ex`, `2.5 Div`, `0 Ex`). */
 export function formatCompactCellPrice(costEx: number, divRate: number): string {
   if (!Number.isFinite(costEx) || costEx <= 0) return '0 Ex';
