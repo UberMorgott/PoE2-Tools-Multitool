@@ -1330,6 +1330,7 @@ function serializeManualStartSnapshot(item: CurrentItemInput): string {
     astrid_socketed: Boolean(item.astrid_socketed),
     has_open_augment_socket: Boolean(item.has_open_augment_socket),
     can_add_augment_socket: item.can_add_augment_socket !== false,
+    augment_socket_slots: item.augment_socket_slots ?? null,
     unidentified: Boolean(item.unidentified),
     import_unresolved_reasons: item.import_unresolved_reasons ?? [],
     affixes: (item.affixes ?? []).map((a) => ({
@@ -2124,9 +2125,49 @@ function normalizePendingBonesForCorrupted(item: CurrentItemInput): void {
   }
 }
 
+function onManualStartAstridChange(): void {
+  const item = manualStartItem.value;
+  if (!item || !item.augment_socket_slots) return;
+  const maxBase = props.catalog?.max_augment_sockets ?? 0;
+  const maxAllowed = maxBase + (item.corrupted && maxBase > 0 ? 1 : 0);
+  const slots = [...item.augment_socket_slots];
+  if (item.astrid_socketed) {
+    if (!slots.includes('Astrid')) {
+      const emptyIdx = slots.indexOf('Empty');
+      if (emptyIdx >= 0) {
+        slots[emptyIdx] = 'Astrid';
+      } else if (slots.length < maxAllowed) {
+        slots.push('Astrid');
+      } else if (slots.length > 0) {
+        const replaceIdx = slots.findIndex((s) => s === 'Unknown' || s === 'Occupied');
+        slots[replaceIdx >= 0 ? replaceIdx : 0] = 'Astrid';
+      }
+    }
+  } else {
+    for (let i = 0; i < slots.length; i++) {
+      if (slots[i] === 'Astrid') slots[i] = 'Empty';
+    }
+  }
+  item.augment_socket_slots = slots;
+  item.has_open_augment_socket = slots.includes('Empty');
+  item.can_add_augment_socket = !item.corrupted && !item.mirrored && slots.length < maxBase;
+}
+
 function onManualStartCorruptedChange(): void {
-  if (!manualStartItem.value) return;
-  normalizePendingBonesForCorrupted(manualStartItem.value);
+  const item = manualStartItem.value;
+  if (!item) return;
+  normalizePendingBonesForCorrupted(item);
+  if (item.augment_socket_slots) {
+    const maxBase = props.catalog?.max_augment_sockets ?? 0;
+    const maxAllowed = maxBase + (item.corrupted && maxBase > 0 ? 1 : 0);
+    if (item.augment_socket_slots.length > maxAllowed) {
+      item.augment_socket_slots = item.augment_socket_slots.slice(0, maxAllowed);
+    }
+    item.astrid_socketed = item.augment_socket_slots.includes('Astrid');
+    item.has_open_augment_socket = item.augment_socket_slots.includes('Empty');
+    item.can_add_augment_socket =
+      !item.corrupted && !item.mirrored && item.augment_socket_slots.length < maxBase;
+  }
 }
 
 function addPendingDesecrateAffix(slot: AffixSlot): void {
@@ -6426,6 +6467,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
                   <input
                     v-model="manualStartItem.astrid_socketed"
                     type="checkbox"
+                    @change="onManualStartAstridChange"
                   />
                   Астрид
                 </label>
@@ -8823,6 +8865,7 @@ function tradeCheckBadgeText(chk: TradeCandidateCheckDto): string {
         <div v-show="resultsTab === 'simulator'" class="results-pane-canvas">
           <CraftSimulatorTab
             v-if="catalog && (simulatorEverOpened || resultsTab === 'simulator')"
+            :active="props.active && workbenchView === 'results' && resultsTab === 'simulator'"
             :catalog="catalog"
             :solve-request="publishedSolveRequest"
             :solve-result="solveResult"

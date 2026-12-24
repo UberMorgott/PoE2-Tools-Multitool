@@ -45,6 +45,8 @@ pub struct ItemClassSpec {
     pub primary_base_tag: &'static str,
     pub abyssal_bone_keys: &'static [&'static str],
     pub clipboard_aliases: &'static [&'static str],
+    pub slot_cols: u8,
+    pub slot_rows: u8,
 }
 
 /// Maximum integer roll reachable via `Omen of Sanctification` (`* 0.78..=1.22`, round-to-nearest).
@@ -233,6 +235,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "wand",
         abyssal_bone_keys: JAWBONE_KEYS,
         clipboard_aliases: &["Wand", "Wands", "Жезл", "Жезлы"],
+        slot_cols: 1,
+        slot_rows: 3,
     },
     ItemClassSpec {
         id: "Staff",
@@ -242,6 +246,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "staff",
         abyssal_bone_keys: JAWBONE_KEYS,
         clipboard_aliases: &["Staff", "Staves", "Посох", "Посохи"],
+        slot_cols: 2,
+        slot_rows: 4,
     },
     ItemClassSpec {
         id: "Sceptre",
@@ -251,6 +257,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "sceptre",
         abyssal_bone_keys: JAWBONE_KEYS,
         clipboard_aliases: &["Sceptre", "Sceptres", "Скипетр", "Скипетры"],
+        slot_cols: 1,
+        slot_rows: 3,
     },
     ItemClassSpec {
         id: "Focus",
@@ -260,6 +268,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "focus",
         abyssal_bone_keys: RIB_KEYS,
         clipboard_aliases: &["Focus", "Foci", "Фокус", "Фокусы"],
+        slot_cols: 2,
+        slot_rows: 2,
     },
     ItemClassSpec {
         id: "Ring",
@@ -269,6 +279,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "ring",
         abyssal_bone_keys: COLLARBONE_KEYS,
         clipboard_aliases: &["Ring", "Rings", "Кольцо", "Кольца"],
+        slot_cols: 1,
+        slot_rows: 1,
     },
     ItemClassSpec {
         id: "Amulet",
@@ -278,6 +290,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "amulet",
         abyssal_bone_keys: COLLARBONE_KEYS,
         clipboard_aliases: &["Amulet", "Amulets", "Амулет", "Амулеты"],
+        slot_cols: 1,
+        slot_rows: 1,
     },
     ItemClassSpec {
         id: "Belt",
@@ -287,6 +301,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "belt",
         abyssal_bone_keys: COLLARBONE_KEYS,
         clipboard_aliases: &["Belt", "Belts", "Пояс", "Пояса"],
+        slot_cols: 2,
+        slot_rows: 1,
     },
     ItemClassSpec {
         id: "Bow",
@@ -296,6 +312,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "bow",
         abyssal_bone_keys: JAWBONE_KEYS,
         clipboard_aliases: &["Bow", "Bows", "Лук", "Луки"],
+        slot_cols: 2,
+        slot_rows: 4,
     },
     ItemClassSpec {
         id: "Crossbow",
@@ -305,6 +323,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "crossbow",
         abyssal_bone_keys: JAWBONE_KEYS,
         clipboard_aliases: &["Crossbow", "Crossbows", "Арбалет", "Арбалеты"],
+        slot_cols: 2,
+        slot_rows: 4,
     },
     ItemClassSpec {
         id: "Warstaff",
@@ -320,6 +340,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
             "Боевой посох",
             "Боевые посохи",
         ],
+        slot_cols: 2,
+        slot_rows: 4,
     },
     ItemClassSpec {
         id: "Helmet",
@@ -329,6 +351,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "helmet",
         abyssal_bone_keys: RIB_KEYS,
         clipboard_aliases: &["Helmet", "Helmets", "Шлем", "Шлемы"],
+        slot_cols: 2,
+        slot_rows: 2,
     },
     ItemClassSpec {
         id: "Body Armour",
@@ -344,6 +368,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
             "Доспехи",
             "Нательные доспехи",
         ],
+        slot_cols: 2,
+        slot_rows: 3,
     },
     ItemClassSpec {
         id: "Gloves",
@@ -353,6 +379,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "gloves",
         abyssal_bone_keys: RIB_KEYS,
         clipboard_aliases: &["Gloves", "Перчатки"],
+        slot_cols: 2,
+        slot_rows: 2,
     },
     ItemClassSpec {
         id: "Boots",
@@ -362,6 +390,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "boots",
         abyssal_bone_keys: RIB_KEYS,
         clipboard_aliases: &["Boots", "Сапоги", "Обувь"],
+        slot_cols: 2,
+        slot_rows: 2,
     },
     ItemClassSpec {
         id: "Quiver",
@@ -371,6 +401,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "quiver",
         abyssal_bone_keys: JAWBONE_KEYS,
         clipboard_aliases: &["Quiver", "Quivers", "Колчан", "Колчаны"],
+        slot_cols: 2,
+        slot_rows: 3,
     },
     // PoE 2 1.0.0.1 split the former `Shield` class; names mirror live `ItemClasses.datc64`.
     // Legacy `Item Class: Shields` clipboard text resolves via base-type lookup first, then falls
@@ -388,6 +420,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
             "Ростовой щит",
             "Ростовые щиты",
         ],
+        slot_cols: 2,
+        slot_rows: 3,
     },
     ItemClassSpec {
         id: "CrestShield",
@@ -402,6 +436,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
             "Гербовый щит",
             "Гербовые щиты",
         ],
+        slot_cols: 2,
+        slot_rows: 3,
     },
     ItemClassSpec {
         id: "Targe",
@@ -411,6 +447,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "shield",
         abyssal_bone_keys: RIB_KEYS,
         clipboard_aliases: &["Targe", "Targes", "Тарджет", "Тарджеты"],
+        slot_cols: 2,
+        slot_rows: 3,
     },
     ItemClassSpec {
         id: "Buckler",
@@ -420,6 +458,8 @@ pub const ITEM_CLASS_SPECS: &[ItemClassSpec] = &[
         primary_base_tag: "shield",
         abyssal_bone_keys: RIB_KEYS,
         clipboard_aliases: &["Buckler", "Bucklers", "Баклер", "Баклеры"],
+        slot_cols: 2,
+        slot_rows: 2,
     },
 ];
 
@@ -856,6 +896,12 @@ pub struct WandCatalogDto {
     pub item_class_name_ru: String,
     #[serde(default = "default_wand_trade_cat")]
     pub trade_category: String,
+    #[serde(default)]
+    pub slot_cols: u8,
+    #[serde(default)]
+    pub slot_rows: u8,
+    #[serde(default)]
+    pub max_augment_sockets: u8,
     pub bases: Vec<WandBaseDto>,
     pub families: Vec<WandModFamilyDto>,
     pub currencies: Vec<CatalogCurrencyDto>,
@@ -981,6 +1027,15 @@ pub struct CurrentAffixInput {
     pub slot: Option<AffixSlot>,
 }
 
+/// Per-socket occupancy tracked for sandbox and UI display without touching `poe2-core` `ItemKey`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SandboxSocketSlot {
+    Empty,
+    Astrid,
+    Occupied,
+    Unknown,
+}
+
 /// Optional starting item state (e.g. from `Ctrl+C` clipboard parser).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
@@ -1002,6 +1057,8 @@ pub struct CurrentItemInput {
     pub has_open_augment_socket: bool,
     #[serde(default = "default_true")]
     pub can_add_augment_socket: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub augment_socket_slots: Option<Vec<SandboxSocketSlot>>,
     #[serde(default)]
     pub quality: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1014,6 +1071,95 @@ pub struct CurrentItemInput {
         with = "crate::simulator::serde_opt_u64_string"
     )]
     pub lock_seed: Option<u64>,
+}
+
+/// Validates client-supplied `augment_socket_slots` / `astrid_socketed` against `class_id`.
+///
+/// # Errors
+/// Returns [`AppError::BadRequest`] when the socket list exceeds the class limit (including at
+/// most 1 extra Vaal socket on corrupted socketable classes), contains more than one `Astrid`
+/// rune, or specifies `Astrid` on a class without augment sockets.
+pub fn validate_sandbox_sockets(
+    item: &CurrentItemInput,
+    class_id: &str,
+    class_name_ru: &str,
+) -> Result<(), AppError> {
+    let max_sockets = usize::from(item_class_max_augment_sockets(class_id));
+    let max_allowed = max_sockets + usize::from(item.corrupted && max_sockets > 0);
+    if let Some(slots) = item.augment_socket_slots.as_ref() {
+        let astrid_count = slots
+            .iter()
+            .filter(|s| **s == SandboxSocketSlot::Astrid)
+            .count();
+        if astrid_count > 0 && !item_class_supports_astrid(class_id) {
+            return Err(AppError::BadRequest(format!(
+                "Изобретательность Астрид нельзя вставить в предметы класса «{class_name_ru}» ({class_id}) — нет гнёзд усилений."
+            )));
+        }
+        if astrid_count > 1 {
+            return Err(AppError::BadRequest(
+                "Изобретательность Астрид может быть вставлена не более одного раза.".to_owned(),
+            ));
+        }
+        if slots.len() > max_allowed {
+            return Err(AppError::BadRequest(format!(
+                "Слишком много гнёзд усилений для класса «{class_name_ru}» ({class_id}): {} (максимум {max_allowed}).",
+                slots.len()
+            )));
+        }
+    } else if item.astrid_socketed && !item_class_supports_astrid(class_id) {
+        return Err(AppError::BadRequest(format!(
+            "Изобретательность Астрид нельзя вставить в предметы класса «{class_name_ru}» ({class_id}) — нет гнёзд усилений."
+        )));
+    }
+    Ok(())
+}
+
+/// Keeps `item.augment_socket_slots` and the 3 legacy socket booleans (`astrid_socketed`,
+/// `has_open_augment_socket`, `can_add_augment_socket`) 100% consistent for `class_id`.
+pub fn normalize_sandbox_sockets(item: &mut CurrentItemInput, class_id: &str) {
+    let max_sockets = usize::from(item_class_max_augment_sockets(class_id));
+    if max_sockets == 0 {
+        item.astrid_socketed = false;
+        item.has_open_augment_socket = false;
+        item.can_add_augment_socket = false;
+        if let Some(slots) = item.augment_socket_slots.as_mut() {
+            slots.clear();
+        }
+        return;
+    }
+    let max_allowed = max_sockets + usize::from(item.corrupted);
+    if let Some(slots) = item.augment_socket_slots.as_mut() {
+        slots.truncate(max_allowed);
+        item.astrid_socketed = slots.contains(&SandboxSocketSlot::Astrid);
+        item.has_open_augment_socket = slots.contains(&SandboxSocketSlot::Empty);
+        item.can_add_augment_socket =
+            !item.corrupted && !item.mirrored && slots.len() < max_sockets;
+        return;
+    }
+    // Legacy callers/tests without explicit `augment_socket_slots`: infer cleanly from booleans.
+    let mut inferred = Vec::with_capacity(max_allowed);
+    if item.astrid_socketed {
+        inferred.push(SandboxSocketSlot::Astrid);
+    }
+    if item.has_open_augment_socket {
+        inferred.push(SandboxSocketSlot::Empty);
+    }
+    if !item.corrupted && !item.mirrored && !item.can_add_augment_socket {
+        let fill = if inferred.is_empty() {
+            SandboxSocketSlot::Occupied
+        } else {
+            SandboxSocketSlot::Unknown
+        };
+        while inferred.len() < max_sockets {
+            inferred.push(fill);
+        }
+    }
+    inferred.truncate(max_allowed);
+    item.astrid_socketed = inferred.contains(&SandboxSocketSlot::Astrid);
+    item.has_open_augment_socket = inferred.contains(&SandboxSocketSlot::Empty);
+    item.can_add_augment_socket = !item.corrupted && !item.mirrored && inferred.len() < max_sockets;
+    item.augment_socket_slots = Some(inferred);
 }
 
 /// Request body for `POST /api/solve`.
@@ -1319,6 +1465,24 @@ pub fn existing_icon_filename(data_dir: &Path, dds_icon: Option<&str>) -> Option
     } else {
         None
     }
+}
+
+fn find_extracted_icon_by_prefix(data_dir: &Path, prefix_lower: &str) -> Option<String> {
+    let dir = data_dir.join("assets").join("icons");
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut matches: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let lower = name.to_ascii_lowercase();
+            let is_png = Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+            (lower.starts_with(prefix_lower) && is_png).then_some(name)
+        })
+        .collect();
+    matches.sort();
+    matches.into_iter().next()
 }
 
 /// Maps `PoE` 2 mod tags to solver `u64` tag bitmask for Homogenising Exaltation.
@@ -2976,6 +3140,9 @@ pub fn build_item_catalog_dto(
         item_class_name_en: spec.name_en.to_owned(),
         item_class_name_ru: spec.name_ru.to_owned(),
         trade_category: spec.trade_category.to_owned(),
+        slot_cols: spec.slot_cols,
+        slot_rows: spec.slot_rows,
+        max_augment_sockets: item_class_max_augment_sockets(spec.id),
         bases,
         families,
         currencies,
@@ -3050,13 +3217,17 @@ fn build_currency_dtos(
             .map(clean_ggg_ru_text)
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| c.name_en.clone());
+        let mut icon_file = existing_icon_filename(data_dir, c.dds_icon.as_deref());
+        if icon_file.is_none() && slug == "artificers-orb" {
+            icon_file = find_extracted_icon_by_prefix(data_dir, "currencyaddequipmentsocket_");
+        }
         out.push(CatalogCurrencyDto {
             id: slug,
             base_item_id: c.base_item_id.clone(),
             name_en: c.name_en.clone(),
             name_ru,
             category: category.to_owned(),
-            icon_file: existing_icon_filename(data_dir, c.dds_icon.as_deref()),
+            icon_file,
             price_ex,
             price_div,
             price_status,
@@ -3137,6 +3308,23 @@ fn build_currency_dtos(
                 });
             }
         }
+    }
+
+    // Ensure `Artificer's Orb` is always exposed in Wallet / Simulator DTOs with its extracted icon.
+    if seen_ids.insert("artificers-orb".to_owned()) {
+        let (price_ex, price_div, price_status) =
+            resolve_quote("artificers-orb", "Artificer's Orb");
+        out.push(CatalogCurrencyDto {
+            id: "artificers-orb".to_owned(),
+            base_item_id: "Metadata/Items/Currency/CurrencyAddEquipmentSocket".to_owned(),
+            name_en: "Artificer's Orb".to_owned(),
+            name_ru: "Сфера ремесленника".to_owned(),
+            category: "Currency".to_owned(),
+            icon_file: find_extracted_icon_by_prefix(data_dir, "currencyaddequipmentsocket_"),
+            price_ex,
+            price_div,
+            price_status,
+        });
     }
 
     // Ensure `Astrid's Creativity` rune (`Runes` category) is always exposed in Wallet / UI DTOs.
@@ -3558,6 +3746,9 @@ pub fn resolve_action_icons_for_class<S: std::hash::BuildHasher>(
             } else {
                 push_slug_icon(&mut out, currency_icons, gnawed_bone_slug);
             }
+        }
+        "artificer_orb" | "artificers-orb" => {
+            push_slug_icon(&mut out, currency_icons, "artificers-orb");
         }
         "socket_astrids_creativity" => {
             push_slug_icon(&mut out, currency_icons, "astrids-creativity");
@@ -4265,7 +4456,7 @@ fn detect_mod_lich_target(raw_mod: &ModRecord) -> LichTarget {
     }
 }
 
-fn is_verisium_alloy_essence(ess: &poe2_data::EssenceRecord) -> bool {
+pub(crate) fn is_verisium_alloy_essence(ess: &poe2_data::EssenceRecord) -> bool {
     ess.base_item_id.contains("VerisiumAlloy")
         || ess.base_item_id.contains("Alloy")
         || ess.name_en.to_ascii_lowercase().contains("alloy")
@@ -7241,13 +7432,8 @@ pub fn select_optimal_base_and_ilvl_with_progress(
             class_spec.name_ru
         )));
     }
-    if req.current_item.as_ref().is_some_and(|c| c.astrid_socketed)
-        && !item_class_supports_astrid(class_spec.id)
-    {
-        return Err(AppError::BadRequest(format!(
-            "Изобретательность Астрид нельзя вставить в предметы класса «{}» ({}) — нет гнёзд усилений",
-            class_spec.name_ru, class_spec.id
-        )));
+    if let Some(cur) = req.current_item.as_ref() {
+        validate_sandbox_sockets(cur, class_spec.id, class_spec.name_ru)?;
     }
     let considered_bases_count = candidate_bases.len();
 
@@ -9435,6 +9621,7 @@ pub fn parse_trade_listing_to_offer(
         can_add_augment_socket: listing_can_add_socket,
         quality: 0,
         catalyst_type: None,
+        augment_socket_slots: None,
         lock_seed: None,
     };
 
@@ -10504,6 +10691,7 @@ fn format_copilot_step_response(
                     can_add_augment_socket: o.next_can_add_augment_socket,
                     quality: next_quality,
                     catalyst_type: next_catalyst_type,
+                    augment_socket_slots: None,
                     lock_seed: None,
                 })
             };
@@ -10810,6 +10998,10 @@ fn encode_current_item(
     rule_profile: RuleProfile,
     allow_fracturing: bool,
 ) -> Result<(Option<ItemKey>, Vec<AffixDef>), AppError> {
+    validate_sandbox_sockets(cur, class_id, class_name_ru)?;
+    let mut normalized = cur.clone();
+    normalize_sandbox_sockets(&mut normalized, class_id);
+    let cur = &normalized;
     if let Some(catalog_dto) = dto {
         validate_current_item_roll_bounds(cur, catalog_dto)?;
     }
@@ -11888,7 +12080,26 @@ pub fn parse_and_match_clipboard(
         && !parsed.corrupted
         && parsed.augment_sockets < max_class_sockets;
     let starting_item = if can_use_as_start {
-        Some(CurrentItemInput {
+        let start_socket_slots = if supports_astrid_class {
+            let count = usize::from(parsed.augment_sockets);
+            let mut slots = Vec::with_capacity(count.max(usize::from(start_astrid)));
+            if parsed.has_open_augment_socket && !start_astrid {
+                slots.resize(count, SandboxSocketSlot::Empty);
+            } else if count > 0 || start_astrid {
+                if start_astrid {
+                    slots.push(SandboxSocketSlot::Astrid);
+                } else {
+                    slots.push(SandboxSocketSlot::Occupied);
+                }
+                while slots.len() < count {
+                    slots.push(SandboxSocketSlot::Unknown);
+                }
+            }
+            Some(slots)
+        } else {
+            None
+        };
+        let mut item = CurrentItemInput {
             rarity: parsed.rarity.unwrap_or(Rarity::Rare),
             base_id: matched_base.map(|b| b.base_id),
             ilvl: parsed.item_level,
@@ -11910,10 +12121,13 @@ pub fn parse_and_match_clipboard(
             astrid_socketed: start_astrid,
             has_open_augment_socket: start_usable_socket,
             can_add_augment_socket: start_can_add_socket,
+            augment_socket_slots: start_socket_slots,
             quality: parsed.quality,
             catalyst_type: parsed.catalyst_type,
             lock_seed: None,
-        })
+        };
+        normalize_sandbox_sockets(&mut item, target_class_id);
+        Some(item)
     } else {
         None
     };
@@ -13041,6 +13255,7 @@ mod tests {
             can_add_augment_socket: true,
             quality: 0,
             catalyst_type: None,
+            augment_socket_slots: None,
             lock_seed: None,
         });
         let locked_sel =
@@ -14937,6 +15152,7 @@ mod tests {
             can_add_augment_socket: true,
             quality: 0,
             catalyst_type: None,
+            augment_socket_slots: None,
             lock_seed: None,
         };
         let (enc_key, enc_defs) = encode_current_item(
@@ -15353,6 +15569,7 @@ mod tests {
             can_add_augment_socket: false,
             quality: 0,
             catalyst_type: None,
+            augment_socket_slots: None,
             lock_seed: None,
         };
         let ring_err = encode_current_item(
@@ -16313,6 +16530,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             can_add_augment_socket: true,
             quality: 0,
             catalyst_type: None,
+            augment_socket_slots: None,
             lock_seed: None,
         });
 
@@ -16566,6 +16784,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             can_add_augment_socket: true,
             quality: 0,
             catalyst_type: None,
+            augment_socket_slots: None,
             lock_seed: None,
         };
         let make_opt = |diff_en: &str, diff_ru: &str, prob: f64, next_act: &str, tier: u8| {
@@ -16767,6 +16986,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             can_add_augment_socket: true,
             quality: 0,
             catalyst_type: None,
+            augment_socket_slots: None,
             lock_seed: None,
         };
         let target_opt = CopilotOutcomeOption {
@@ -17948,6 +18168,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             can_add_augment_socket: true,
             quality: 0,
             catalyst_type: None,
+            augment_socket_slots: None,
             lock_seed: None,
         });
         let Ok((pool_cur, _)) = build_solve_inputs_for_base_at_ilvl(
@@ -18271,6 +18492,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             can_add_augment_socket: false,
             quality: 0,
             catalyst_type: None,
+            augment_socket_slots: None,
             lock_seed: None,
             astrid_socketed: false,
             affixes: vec![CurrentAffixInput {
@@ -18486,6 +18708,7 @@ Socket-bound: +15% increased Spell Damage (rune)
             can_add_augment_socket: false,
             quality: 0,
             catalyst_type: None,
+            augment_socket_slots: None,
             lock_seed: None,
             astrid_socketed: false,
             affixes: vec![
@@ -18638,6 +18861,7 @@ Socket-bound: +15% increased Spell Damage (rune)
                 can_add_augment_socket: false,
                 quality: 0,
                 catalyst_type: None,
+                augment_socket_slots: None,
                 lock_seed: None,
                 astrid_socketed: false,
                 affixes: vec![CurrentAffixInput {
@@ -18855,6 +19079,7 @@ Socket-bound: +15% increased Spell Damage (rune)
                 can_add_augment_socket: false,
                 quality: 0,
                 catalyst_type: None,
+                augment_socket_slots: None,
                 lock_seed: None,
                 astrid_socketed: false,
                 affixes,
@@ -21877,6 +22102,9 @@ Item Level: 81
             item_class_name_en: "Foci".to_owned(),
             item_class_name_ru: "Фокусы".to_owned(),
             trade_category: "armour.focus".to_owned(),
+            slot_cols: 2,
+            slot_rows: 2,
+            max_augment_sockets: 1,
             bases: vec![],
             families: vec![
                 // 100: Base cast speed (excl 10), T1 20..25, T2 15..19, T3 10..14.
@@ -22949,6 +23177,7 @@ Item Level: 81
             can_add_augment_socket: true,
             quality: 0,
             catalyst_type: None,
+            augment_socket_slots: None,
             lock_seed: None,
         };
 
@@ -23560,6 +23789,7 @@ Item Level: 82
             can_add_augment_socket: false,
             quality: 20,
             catalyst_type: Some(CatalystKind::Life),
+            augment_socket_slots: None,
             lock_seed: None,
         };
         assert!(validate_current_item_roll_bounds(&mk_neg(-24, false), &dto).is_ok());
@@ -23704,6 +23934,7 @@ Item Level: 82
                 can_add_augment_socket: false,
                 quality: q,
                 catalyst_type: cat_kind,
+                augment_socket_slots: None,
                 lock_seed: None,
             });
             req.required = vec![
@@ -24009,6 +24240,7 @@ Item Level: 82
             can_add_augment_socket: false,
             quality: 20,
             catalyst_type: Some(CatalystKind::Life),
+            augment_socket_slots: None,
             lock_seed: None,
         };
 
@@ -24217,6 +24449,7 @@ Item Level: 82
             can_add_augment_socket: true,
             quality: 20,
             catalyst_type: Some(CatalystKind::Life),
+            augment_socket_slots: None,
             lock_seed: None,
         };
         let Some(scratch_cop) = evaluate_copilot_step_cached(
@@ -24468,6 +24701,7 @@ Item Level: 82
             can_add_augment_socket: false,
             quality: 65,
             catalyst_type: Some(CatalystKind::Life),
+            augment_socket_slots: None,
             lock_seed: None,
         };
         assert!(
@@ -24547,6 +24781,7 @@ Item Level: 82
             can_add_augment_socket: false,
             quality: 20,
             catalyst_type: Some(CatalystKind::Life),
+            augment_socket_slots: None,
             lock_seed: None,
         };
         let mut req: SolveRequest = serde_json::from_value(serde_json::json!({})).unwrap();
@@ -24756,6 +24991,7 @@ Item Level: 82
             can_add_augment_socket: false,
             quality: 20,
             catalyst_type: Some(CatalystKind::Life),
+            augment_socket_slots: None,
             lock_seed: None,
         };
         let mut solve_req: SolveRequest = serde_json::from_value(serde_json::json!({})).unwrap();
@@ -24850,6 +25086,59 @@ Item Level: 82
         assert!(
             next_cop.done,
             "subsequent Copilot lookup on revealed next_item (displayed 120 at +20% -> base 100 >= 95) must preserve achieved threshold and report done=true"
+        );
+    }
+
+    #[test]
+    fn encode_current_item_normalizes_augment_socket_slots() {
+        let item = CurrentItemInput {
+            rarity: Rarity::Normal,
+            affixes: Vec::new(),
+            astrid_socketed: false,
+            has_open_augment_socket: false,
+            can_add_augment_socket: false,
+            augment_socket_slots: Some(vec![SandboxSocketSlot::Astrid]),
+            quality: 0,
+            catalyst_type: None,
+            corrupted: false,
+            mirrored: false,
+            base_id: None,
+            ilvl: None,
+            lock_seed: None,
+        };
+        let Ok((Some(key), _defs)) = encode_current_item(
+            &item,
+            "Wand",
+            "Жезл",
+            None,
+            &[],
+            &HashMap::new(),
+            RuleProfile::Patch05,
+            false,
+        ) else {
+            panic!("Wand supports Astrid socket via augment_socket_slots");
+        };
+        assert_eq!(
+            key.flags().augment_socket_state(),
+            AugmentSocketState::AstridSocketed,
+            "encode_current_item must set AstridSocketed from augment_socket_slots"
+        );
+
+        let Err(err) = encode_current_item(
+            &item,
+            "Ring",
+            "Кольцо",
+            None,
+            &[],
+            &HashMap::new(),
+            RuleProfile::Patch05,
+            false,
+        ) else {
+            panic!("Ring does not support augment sockets");
+        };
+        assert!(
+            matches!(err, AppError::BadRequest(_)),
+            "expected BadRequest for Ring with Astrid socket"
         );
     }
 }

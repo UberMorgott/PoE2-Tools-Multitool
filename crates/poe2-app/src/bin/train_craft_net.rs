@@ -3250,6 +3250,7 @@ fn build_problem_suite(
                             astrid_socketed: false,
                             has_open_augment_socket: false,
                             can_add_augment_socket: item_class_supports_astrid(class_id),
+                            augment_socket_slots: None,
                             quality: 0,
                             catalyst_type: None,
                             lock_seed: None,

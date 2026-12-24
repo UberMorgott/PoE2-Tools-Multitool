@@ -319,9 +319,18 @@ export function isPendingDesecrateSpecial(special: AffixSpecial | undefined): bo
   );
 }
 
+export function isPendingForgemarkSpecial(special: AffixSpecial | undefined): boolean {
+  return (
+    typeof special === 'object' &&
+    special !== null &&
+    'PendingForgemark' in special
+  );
+}
+
 export function isSpecialAffix(a: CurrentAffixInput): boolean {
   return (
     isPendingDesecrateSpecial(a.special) ||
+    isPendingForgemarkSpecial(a.special) ||
     a.special === 'MarkOfAbyssalLord' ||
     a.mod_group >= 65534
   );
@@ -339,6 +348,13 @@ function cloneAffixSpecial(special: AffixSpecial | undefined): AffixSpecial | un
       },
     };
   }
+  if (typeof special === 'object' && special !== null && 'PendingForgemark' in special) {
+    return {
+      PendingForgemark: {
+        kind: special.PendingForgemark.kind,
+      },
+    };
+  }
   return 'None';
 }
 
@@ -346,6 +362,9 @@ export function cloneCurrentItem(item: CurrentItemInput | null | undefined): Cur
   if (!item) return null;
   return {
     ...item,
+    ...(item.augment_socket_slots
+      ? { augment_socket_slots: [...item.augment_socket_slots] }
+      : {}),
     ...(item.import_unresolved_reasons
       ? { import_unresolved_reasons: [...item.import_unresolved_reasons] }
       : {}),
@@ -416,6 +435,9 @@ export function stripStartItemMetadata(item: CurrentItemInput): CurrentItemInput
     astrid_socketed: Boolean(item.astrid_socketed),
     has_open_augment_socket: Boolean(item.has_open_augment_socket),
     can_add_augment_socket: item.can_add_augment_socket !== false,
+    ...(item.augment_socket_slots
+      ? { augment_socket_slots: [...item.augment_socket_slots] }
+      : {}),
     ...(item.lock_seed != null ? { lock_seed: item.lock_seed } : {}),
   };
 }
@@ -814,15 +836,19 @@ export function sanitizePersistedStartItem(
         }
         if (slot === 'Prefix') prefixCount += 1;
         else suffixCount += 1;
+        const isPendingDesc = isPendingDesecrateSpecial(raw.special);
+        const isPendingFm = isPendingForgemarkSpecial(raw.special);
         affixes.push({
-          mod_group: isPendingDesecrateSpecial(raw.special) ? 65535 : 65534,
-          tier: 1,
+          mod_group: isPendingDesc ? 65535 : isPendingFm ? 65533 : 65534,
+          tier: isPendingFm ? 0 : 1,
           roll_class: 0,
-          provenance: isPendingDesecrateSpecial(raw.special)
+          provenance: isPendingDesc
             ? 'Desecrated'
-            : raw.provenance === 'Fractured'
-              ? 'Fractured'
-              : 'Essence',
+            : isPendingFm
+              ? 'Normal'
+              : raw.provenance === 'Fractured'
+                ? 'Fractured'
+                : 'Essence',
           rolled_value: null,
           is_crafted: raw.special === 'MarkOfAbyssalLord',
           special: cloneAffixSpecial(raw.special) ?? 'None',
@@ -920,6 +946,12 @@ export function sanitizePersistedStartItem(
         .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
         .map((s) => s.trim())
     : [];
+  const validSocketSlots = Array.isArray(item.augment_socket_slots)
+    ? item.augment_socket_slots.filter(
+        (s): s is NonNullable<CurrentItemInput['augment_socket_slots']>[number] =>
+          s === 'Empty' || s === 'Astrid' || s === 'Occupied' || s === 'Unknown',
+      )
+    : null;
 
   return {
     item: {
@@ -935,6 +967,7 @@ export function sanitizePersistedStartItem(
       astrid_socketed: astridSocketed,
       has_open_augment_socket: Boolean(item.has_open_augment_socket),
       can_add_augment_socket: item.can_add_augment_socket !== false,
+      ...(validSocketSlots ? { augment_socket_slots: validSocketSlots } : {}),
       ...(unidentified ? { unidentified: true } : {}),
       ...(importUnresolvedReasons.length > 0
         ? { import_unresolved_reasons: importUnresolvedReasons }

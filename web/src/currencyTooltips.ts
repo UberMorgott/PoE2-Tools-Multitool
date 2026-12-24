@@ -846,6 +846,10 @@ export function resolveActionSlugs(actionId: string, itemClassId?: string): stri
       pushUnique(out, 'omen-of-putrefaction');
       pushUnique(out, preservedBone);
       return out;
+    case 'artificer_orb':
+    case 'artificers-orb':
+      pushUnique(out, 'artificers-orb');
+      return out;
     case 'socket_astrids_creativity':
       pushUnique(out, 'astrids-creativity');
       return out;

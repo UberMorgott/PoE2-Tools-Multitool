@@ -1,25 +1,59 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { api, formatCost, formatDivShort, formatLabel, makeSolveId } from '../api';
+import {
+  addStepToBreakdown,
+  computeAffixDiff,
+  deriveRarityForAffixes,
+  findCurrencyDto,
+  forgemarkKindLabel,
+  formatCompactCellPrice,
+  formatPoe2ItemClipboard,
+  getOmenDef,
+  isMarkOfAbyssalLordSpecial,
+  isPendingDesecrateSpecial,
+  isPendingForgemarkSpecial,
+  OMEN_CATALOG,
+  primaryIconForAction,
+  resolveActionForCell,
+  resolveDisplaySockets,
+  toggleOmenSet,
+  type BenchTab,
+  type CellMatcher,
+  type CostBreakdownRow,
+  type HistoryEntry,
+  type OmenDef,
+  type ResolvedBenchCell,
+} from '../craftBenchHelpers';
 import {
   formatCurrencyTooltip,
   resolveActionIconTooltips,
   type CurrencyTooltipInfo,
 } from '../currencyTooltips';
-import { deduplicateStrategies } from '../modSearch';
-import { findEntryOfferById, isMarketPurchaseStep, isWhiteBasePlanStep, normalizeQuality } from '../sessionPersistence';
-import { getCatalystOption, isCatalystKind } from '../types';
+import { deduplicateStrategies, matchesModQuery } from '../modSearch';
+import {
+  findEntryOfferById,
+  isMarketPurchaseStep,
+  isWhiteBasePlanStep,
+  normalizeQuality,
+} from '../sessionPersistence';
+import { CATALYST_OPTIONS, getCatalystOption, isCatalystKind } from '../types';
 import type {
+  AffixSlot,
   AffixSpecial,
   CatalystKind,
+  CurrentAffixInput,
   CurrentItemInput,
   CustomEntryOfferInput,
   ModLangMode,
   PlanStep,
+  Provenance,
   Rarity,
+  SandboxSocketSlot,
   SimActionDto,
   SimActionsRequest,
   SimAffixLine,
+  SimLockPreviewDto,
   SimPendingUnveil,
   SimStepRequest,
   SimStrategyMode,
@@ -30,18 +64,27 @@ import type {
   StrategyKind,
   WandBaseDto,
   WandCatalogDto,
+  WandModFamilyDto,
+  WandModTierDto,
 } from '../types';
 import GameIcon from './GameIcon.vue';
 
-const props = defineProps<{
-  catalog: WandCatalogDto;
-  solveRequest: SolveRequest | null;
-  solveResult: SolveResponse | null;
-  activeStrategyKind: StrategyKind;
-  lang: ModLangMode;
-  divRate: number;
-  solving?: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    catalog: WandCatalogDto;
+    solveRequest: SolveRequest | null;
+    solveResult: SolveResponse | null;
+    activeStrategyKind: StrategyKind;
+    lang: ModLangMode;
+    divRate: number;
+    solving?: boolean;
+    active?: boolean;
+  }>(),
+  {
+    solving: false,
+    active: true,
+  },
+);
 
 const emit = defineEmits<{
   (e: 'update:strategyKind', kind: StrategyKind): void;
@@ -49,35 +92,22 @@ const emit = defineEmits<{
 
 type SimSubMode = 'sandbox' | 'strategy';
 type PlaybackSpeed = '1x' | '5x' | 'instant';
+type UnavailableDisplayMode = 'dim' | 'hide';
 
-interface SandboxLogEntry {
+interface ToastMsg {
   id: number;
-  step: number;
-  icons: string[];
+  text: string;
+  err: boolean;
+}
+
+interface ArmedCellState {
+  matcher: CellMatcher;
+  key: string;
+  iconFile: string | null;
+  nameRu: string;
+  nameEn: string;
   actionId: string;
-  textRu: string;
-  textEn: string;
-  costEx: number;
 }
-
-interface SandboxUndoSnapshot {
-  item: CurrentItemInput;
-  affixLines: SimAffixLine[];
-  goalAchieved: boolean;
-  spentEx: number;
-  stepCount: number;
-  log: SandboxLogEntry[];
-  baseId: number;
-  ilvl: number;
-}
-
-const CATEGORY_ORDER = [
-  'Базовые сферы',
-  'Предзнаменования + Сферы',
-  'Бездна / Осквернение',
-  'Сущности и Сплавы',
-  'Особые',
-] as const;
 
 const STRATEGY_OPTIONS: Array<{ kind: StrategyKind; label: string }> = [
   { kind: 'Cheapest', label: 'Дешевле' },
@@ -110,7 +140,6 @@ const visibleStrategyOptions = computed(() => {
 });
 
 const BATCH_PRESETS = [10, 50, 100, 200] as const;
-
 const subMode = ref<SimSubMode>('sandbox');
 
 // ---------------------------------------------------------------------------
@@ -120,7 +149,7 @@ const subMode = ref<SimSubMode>('sandbox');
 const effectiveDivRate = computed(() => {
   if (props.divRate > 0) return props.divRate;
   if (props.catalog.divine_to_exalted > 0) return props.catalog.divine_to_exalted;
-  return 120;
+  return 0;
 });
 
 const hasGoal = computed(() => {
@@ -138,7 +167,10 @@ const goalSummaryCount = computed(() => {
 function isAbortError(err: unknown): boolean {
   return (
     (err instanceof DOMException && err.name === 'AbortError') ||
-    (typeof err === 'object' && err !== null && 'name' in err && (err as { name?: string }).name === 'AbortError')
+    (typeof err === 'object' &&
+      err !== null &&
+      'name' in err &&
+      (err as { name?: string }).name === 'AbortError')
   );
 }
 
@@ -151,12 +183,16 @@ function cloneItem(item: CurrentItemInput): CurrentItemInput {
   return JSON.parse(JSON.stringify(item)) as CurrentItemInput;
 }
 
+function cloneAffixLines(lines: readonly SimAffixLine[]): SimAffixLine[] {
+  return JSON.parse(JSON.stringify(lines)) as SimAffixLine[];
+}
+
 function isPendingDesecrate(special: AffixSpecial): boolean {
-  return typeof special === 'object' && special !== null && 'PendingDesecrate' in special;
+  return isPendingDesecrateSpecial(special);
 }
 
 function isMarkOfAbyssalLord(special: AffixSpecial): boolean {
-  return special === 'MarkOfAbyssalLord';
+  return isMarkOfAbyssalLordSpecial(special);
 }
 
 function rarityHeaderClass(rarity: Rarity): string {
@@ -190,14 +226,18 @@ function rarityLabelRu(rarity: Rarity): string {
 
 function affixLineClass(line: SimAffixLine): string {
   if (isMarkOfAbyssalLord(line.special)) return 'sim-affix--mark';
+  if (isPendingForgemarkSpecial(line.special)) return 'sim-affix--forgemark';
   if (line.is_crafted) return 'sim-affix--crafted';
   if (line.provenance === 'Fractured') return 'sim-affix--fractured';
-  if (line.provenance === 'Desecrated' || isPendingDesecrate(line.special)) return 'sim-affix--desecrated';
+  if (line.provenance === 'Desecrated' || isPendingDesecrate(line.special)) {
+    return 'sim-affix--desecrated';
+  }
   return 'sim-affix--normal';
 }
 
 function affixTierBadge(line: SimAffixLine): string {
   if (isPendingDesecrate(line.special)) return 'Бездна';
+  if (isPendingForgemarkSpecial(line.special)) return '⚒';
   if (isMarkOfAbyssalLord(line.special)) return 'Метка';
   return `T${line.tier}`;
 }
@@ -242,7 +282,12 @@ function iconKindForFile(
   if (aid.includes('white_base') || aid.includes('restart') || aid.includes('buy_')) return 'wand';
   if (aid.includes('essence')) return 'essence';
   if (aid.includes('bone') || aid.includes('reveal') || aid.includes('desecrat')) return 'bone';
-  if (aid.includes('omen') || aid.includes('sinistral') || aid.includes('dextral') || aid.includes('whittling')) {
+  if (
+    aid.includes('omen') ||
+    aid.includes('sinistral') ||
+    aid.includes('dextral') ||
+    aid.includes('whittling')
+  ) {
     return 'omen';
   }
   return 'currency';
@@ -289,13 +334,17 @@ function resolveBaseIdFromName(baseName: string | null | undefined): number | nu
   if (!baseName) return null;
   const low = baseName.toLowerCase();
   const found = props.catalog.bases.find(
-    (b) => b.name_en.toLowerCase() === low || b.name_ru.toLowerCase() === low || b.id === baseName,
+    (b) =>
+      b.name_en.toLowerCase() === low || b.name_ru.toLowerCase() === low || b.id === baseName,
   );
   return found?.base_id ?? null;
 }
 
 function strategyStartsFromCurrentItem(): boolean {
-  return Boolean(props.solveRequest?.current_item) && !isMarketPurchaseStep(selectedStrategyStep1.value);
+  return (
+    Boolean(props.solveRequest?.current_item) &&
+    !isMarketPurchaseStep(selectedStrategyStep1.value)
+  );
 }
 
 function defaultBaseId(): number {
@@ -349,41 +398,187 @@ function makeCleanWhiteItem(
 }
 
 // ---------------------------------------------------------------------------
-// Mode 1: Manual Craft Sandbox state & handlers
+// Mode 1: PoE 2 Crafting Bench Sandbox state
 // ---------------------------------------------------------------------------
 
 const selectedBaseId = ref<number>(defaultBaseId());
 const selectedIlvl = ref<number>(defaultIlvl());
-const currentItem = ref<CurrentItemInput>(makeCleanWhiteItem(selectedBaseId.value, selectedIlvl.value));
+const currentItem = ref<CurrentItemInput>(
+  makeCleanWhiteItem(selectedBaseId.value, selectedIlvl.value),
+);
 const affixLines = ref<SimAffixLine[]>([]);
 const sandboxGoalAchieved = ref(false);
 const sandboxActions = ref<SimActionDto[]>([]);
+interface WellBreakdownStep {
+  key: string;
+  labelRu: string;
+  labelEn: string;
+  iconFile: string | null;
+  costEx: number;
+}
+
 const pendingUnveil = ref<SimPendingUnveil | null>(null);
-const sandboxSpentEx = ref(0);
-const sandboxStepCount = ref(0);
-const sandboxLog = ref<SandboxLogEntry[]>([]);
-const undoStack = ref<SandboxUndoSnapshot[]>([]);
+const wellPanelCollapsed = ref(false);
+const wellTxnCostEx = ref(0);
+const wellTxnBreakdown = ref<WellBreakdownStep[]>([]);
+const wellTxnActionId = ref('');
+const wellTxnLabelRu = ref('');
+const wellTxnLabelEn = ref('');
+const wellTxnIcons = ref<string[]>([]);
+const wellTxnBeforeLines = ref<SimAffixLine[]>([]);
+
+function clearWellTransaction(): void {
+  pendingUnveil.value = null;
+  wellPanelCollapsed.value = false;
+  wellTxnCostEx.value = 0;
+  wellTxnBreakdown.value = [];
+  wellTxnActionId.value = '';
+  wellTxnLabelRu.value = '';
+  wellTxnLabelEn.value = '';
+  wellTxnIcons.value = [];
+  wellTxnBeforeLines.value = [];
+}
+
+const activeLockPreviews = ref<SimLockPreviewDto[]>([]);
+const lockPickerOpen = ref(false);
+
 const sandboxDivRate = ref<number | null>(null);
 const sandboxLoading = ref(false);
 const sandboxStepping = ref(false);
-const sandboxBusy = computed(() => sandboxStepping.value || sandboxLoading.value);
+const sandboxPasting = ref(false);
+const manualEditing = ref(false);
+const sandboxBusy = computed(
+  () => sandboxStepping.value || sandboxLoading.value || manualEditing.value || sandboxPasting.value,
+);
 const sandboxError = ref<string | null>(null);
-const actionSearch = ref('');
-const onlyLegalActions = ref(true);
 const actionsStale = ref(false);
 
-let nextLogId = 1;
+let sandboxRevision = 0;
+function bumpSandboxRevision(): number {
+  sandboxRevision += 1;
+  return sandboxRevision;
+}
+
+// Bench UI controls
+const activeBenchTab = ref<BenchTab>('orbs');
+const benchSearch = ref('');
+const forgemarkTierFilter = ref<0 | 1 | 2 | 3 | 4>(0);
+const catalystExaltTier = ref<1 | 2 | 3>(1);
+const catalystQualityPref = ref<number | null>(null);
+const unavailableMode = ref<UnavailableDisplayMode>('dim');
+const activeOmens = ref<Set<string>>(new Set());
+const costPopoverOpen = ref(false);
+const isBaseFading = ref(false);
+const pedestalFlash = ref<'gold' | 'crimson' | 'emerald' | null>(null);
+let pedestalFlashTimer: ReturnType<typeof setTimeout> | null = null;
+let baseFadeTimer: ReturnType<typeof setTimeout> | null = null;
+
+// Unified History (history[] + historyIndex)
+let nextHistoryId = 1;
+const history = ref<HistoryEntry[]>([]);
+const historyIndex = ref(0);
+const historyStripRef = ref<HTMLElement | null>(null);
+const pedestalRef = ref<HTMLElement | null>(null);
+
+// Hover / Focus / Armed / Drag interaction state
+const hoveredCell = ref<ResolvedBenchCell | null>(null);
+const armedCell = ref<ArmedCellState | null>(null);
+const pointerPos = ref({ x: 0, y: 0 });
+const dragState = ref<{
+  active: boolean;
+  dragging: boolean;
+  cancelled: boolean;
+  gestureId: number;
+  pointerId: number;
+  sourceEl: HTMLElement | null;
+  startX: number;
+  startY: number;
+  cell: ResolvedBenchCell;
+  matcher: CellMatcher;
+} | null>(null);
+const dropOverPedestal = ref(false);
+const layoutFrozen = ref(false);
+
+let nextGestureId = 1;
+let suppressedClickGesture: {
+  id: number;
+  pointerId: number;
+  el: HTMLElement | null;
+} | null = null;
+let suppressClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleClearSuppressedClick(gestureId: number): void {
+  if (suppressClearTimer) clearTimeout(suppressClearTimer);
+  suppressClearTimer = setTimeout(() => {
+    if (suppressedClickGesture?.id === gestureId) {
+      suppressedClickGesture = null;
+    }
+    suppressClearTimer = null;
+  }, 0);
+}
+
+// Inline 2-Click Manual Mod Editor state
+const modPickerSlot = ref<AffixSlot | null>(null);
+const modPickerSearch = ref('');
+
+// Toasts
+let nextToastId = 1;
+const toasts = ref<ToastMsg[]>([]);
+function pushToast(text: string, err = false): void {
+  const id = nextToastId++;
+  toasts.value = [...toasts.value.slice(-3), { id, text, err }];
+  setTimeout(() => {
+    toasts.value = toasts.value.filter((t) => t.id !== id);
+  }, 2800);
+}
+
 let actionsAbort: AbortController | null = null;
 let stepAbort: AbortController | null = null;
 
 const activeSandboxDivRate = computed(() =>
-  sandboxDivRate.value && sandboxDivRate.value > 0 ? sandboxDivRate.value : effectiveDivRate.value,
+  sandboxDivRate.value && sandboxDivRate.value > 0
+    ? sandboxDivRate.value
+    : effectiveDivRate.value,
 );
 
 const sandboxBaseDto = computed(() => baseById(selectedBaseId.value));
-const sandboxSortedAffixes = computed(() => sortedAffixes(affixLines.value));
-const sandboxPrefixCount = computed(() => countBySlot(affixLines.value, 'Prefix'));
-const sandboxSuffixCount = computed(() => countBySlot(affixLines.value, 'Suffix'));
+const sandboxPrefixLines = computed(() =>
+  affixLines.value.filter((l) => l.slot === 'Prefix').sort((a, b) => a.tier - b.tier),
+);
+const sandboxSuffixLines = computed(() =>
+  affixLines.value.filter((l) => l.slot === 'Suffix').sort((a, b) => a.tier - b.tier),
+);
+const sandboxPrefixCount = computed(() => sandboxPrefixLines.value.length);
+const sandboxSuffixCount = computed(() => sandboxSuffixLines.value.length);
+
+const currentHistoryEntry = computed<HistoryEntry | null>(
+  () => history.value[historyIndex.value] ?? null,
+);
+const sandboxSpentEx = computed(() => currentHistoryEntry.value?.totalCostEx ?? 0);
+const sandboxStepCount = computed(() => currentHistoryEntry.value?.step ?? 0);
+const costBreakdownRows = computed<CostBreakdownRow[]>(() => {
+  const map = currentHistoryEntry.value?.costBreakdown ?? {};
+  return Object.values(map).sort((a, b) => b.costEx - a.costEx);
+});
+
+const canUndo = computed(
+  () => historyIndex.value > 0 && !sandboxBusy.value && pendingUnveil.value === null,
+);
+const canRedo = computed(
+  () =>
+    historyIndex.value < history.value.length - 1 &&
+    !sandboxBusy.value &&
+    pendingUnveil.value === null,
+);
+
+const isLocked = computed(() => currentItem.value.lock_seed != null);
+const manualEditDisabledReason = computed<string | null>(() => {
+  if (pendingUnveil.value !== null) return 'Сначала завершите выбор в Колодце душ.';
+  if (isLocked.value) return 'Редактирование модов недоступно при активном предвидении Хинекоры.';
+  if (sandboxBusy.value || manualEditing.value) return 'Выполняется операция…';
+  return null;
+});
+
 const sandboxQualityBadge = computed(() => {
   const q = normalizeQuality(currentItem.value.quality);
   if (q <= 0) return '';
@@ -396,6 +591,30 @@ const sandboxQualityBadge = computed(() => {
   }
   return `Кач. +${q}%`;
 });
+
+const footprintCols = computed(() => Math.max(1, Math.min(2, props.catalog.slot_cols ?? 1)));
+const footprintRows = computed(() => Math.max(1, Math.min(4, props.catalog.slot_rows ?? 3)));
+const footprintCellCount = computed(() => footprintCols.value * footprintRows.value);
+const maxAugmentSockets = computed(() => Math.max(0, props.catalog.max_augment_sockets ?? 0));
+const displaySockets = computed<SandboxSocketSlot[]>(() =>
+  resolveDisplaySockets(currentItem.value, maxAugmentSockets.value),
+);
+const displayMaxSockets = computed(() =>
+  Math.max(maxAugmentSockets.value, displaySockets.value.length),
+);
+
+function socketTooltip(slot: SandboxSocketSlot): string {
+  switch (slot) {
+    case 'Astrid':
+      return "Изобретательность Астрид (Astrid's Creativity): +1 лимит крафтовых/сплавных модов";
+    case 'Empty':
+      return 'Пустое гнездо для руны / ядра души';
+    case 'Occupied':
+      return 'Занятое гнездо';
+    case 'Unknown':
+      return 'Гнездо (содержимое неизвестно)';
+  }
+}
 
 const currencyTooltipOpts = computed(() => ({
   currencies: props.catalog.currencies,
@@ -425,145 +644,1019 @@ function simCurrencyTip(currencyId: string, nameEn: string): CurrencyTooltipInfo
   );
 }
 
-function actionEffectText(act: SimActionDto): string {
-  const ru = act.effect_ru?.trim() ?? '';
-  const en = act.effect_en?.trim() ?? '';
-  if (!ru && !en) return '';
-  return formatLabel(en || ru, ru || en, props.lang);
+function iconSrc(iconFile: string | null | undefined): string {
+  return iconFile ? `/assets/game/icons/${encodeURIComponent(iconFile)}` : '';
 }
 
-function actionDetailText(act: SimActionDto): string {
-  const ru = act.detail_ru?.trim() ?? '';
-  const en = act.detail_en?.trim() ?? '';
-  if (!ru && !en) return '';
-  return formatLabel(en || ru, ru || en, props.lang);
+function triggerPedestalFlash(kind: 'gold' | 'crimson' | 'emerald'): void {
+  if (pedestalFlashTimer) clearTimeout(pedestalFlashTimer);
+  pedestalFlash.value = null;
+  void nextTick(() => {
+    pedestalFlash.value = kind;
+    pedestalFlashTimer = setTimeout(() => {
+      pedestalFlash.value = null;
+    }, 400);
+  });
 }
 
-function actionTooltip(act: SimActionDto): string {
-  if (pendingUnveil.value !== null) {
-    return 'Сначала выберите аффикс в Колодце душ выше';
-  }
-  const lines = [
-    `${formatLabel(act.name_en, act.name_ru, props.lang)} (${act.cost_ex.toFixed(1)} Ex)`,
-  ];
-  const effect = actionEffectText(act);
-  if (effect) lines.push(effect);
-  const detail = actionDetailText(act);
-  if (detail) lines.push(detail);
-  if (act.disabled_reason) lines.push(`Недоступно: ${act.disabled_reason}`);
-  return lines.join('\n');
+function scrollHistoryToEnd(): void {
+  void nextTick(() => {
+    const el = historyStripRef.value;
+    if (el) {
+      el.scrollLeft = el.scrollWidth;
+    }
+  });
 }
 
-const filteredActionGroups = computed(() => {
-  const query = actionSearch.value.trim().toLowerCase();
-  const byCat = new Map<string, SimActionDto[]>();
+// ---------------------------------------------------------------------------
+// Dynamic Bench Resolution (100% driven by SimActionDto.preview!)
+// ---------------------------------------------------------------------------
 
-  for (const act of sandboxActions.value) {
-    if (onlyLegalActions.value && !act.legal) continue;
-    if (query) {
-      const hay =
-        `${act.name_ru} ${act.name_en} ${act.category_ru} ${act.action_id} ${act.effect_ru ?? ''} ${act.effect_en ?? ''} ${act.detail_ru ?? ''} ${act.detail_en ?? ''}`.toLowerCase();
-      if (!hay.includes(query)) continue;
-    }
-    const bucket = byCat.get(act.category_ru);
-    if (bucket) {
-      bucket.push(act);
-    } else {
-      byCat.set(act.category_ru, [act]);
+/** Set of all omen IDs actually emitted by backend for the current class/profile. */
+const availableOmenIds = computed<Set<string>>(() => {
+  const set = new Set<string>();
+  for (const a of sandboxActions.value) {
+    for (const oid of a.preview?.omen_ids ?? []) {
+      set.add(oid);
     }
   }
-
-  const ordered: Array<{ category: string; actions: SimActionDto[] }> = [];
-  for (const cat of CATEGORY_ORDER) {
-    const list = byCat.get(cat);
-    if (list?.length) {
-      ordered.push({ category: cat, actions: list });
-      byCat.delete(cat);
-    }
-  }
-  for (const [cat, list] of byCat.entries()) {
-    if (list.length) ordered.push({ category: cat, actions: list });
-  }
-  return ordered;
+  return set;
 });
 
-function buildSandboxCommonPayload() {
+function omenIconFile(def: OmenDef): string | null {
+  const cur = findCurrencyDto(props.catalog.currencies, def.currencySlug);
+  if (cur?.icon_file) return cur.icon_file;
+  const act = sandboxActions.value.find((a) => a.preview?.omen_ids?.includes(def.id));
+  return act?.icon_files?.[0] ?? null;
+}
+
+function omenPriceEx(def: OmenDef): number {
+  const cur = findCurrencyDto(props.catalog.currencies, def.currencySlug);
+  return cur?.price_ex ?? 0;
+}
+
+/** Filters Omen row definitions to those emitted by backend (and not hidden legacy disabled). */
+function visibleOmensForSection(section: OmenDef['section']): OmenDef[] {
+  const avail = availableOmenIds.value;
+  return OMEN_CATALOG.filter((o) => {
+    if (o.section !== section) return false;
+    if (!avail.has(o.id)) return false;
+    // Hide corruption omen toggle unless legacy omens are enabled
+    if (o.id === 'corruption' && !(props.solveRequest?.allow_legacy_omens ?? false)) {
+      return false;
+    }
+    return true;
+  });
+}
+
+const benchOmensRow1 = computed(() => visibleOmensForSection('bench_row1'));
+const benchOmensRow2 = computed(() => visibleOmensForSection('bench_row2'));
+const essenceOmens = computed(() => visibleOmensForSection('essences'));
+const boneSideOmens = computed(() => visibleOmensForSection('bones_side'));
+const boneLichOmens = computed(() => visibleOmensForSection('bones_lich'));
+const boneEchoOmens = computed(() => visibleOmensForSection('bones_echo'));
+
+const activeOmenDefs = computed<OmenDef[]>(() =>
+  OMEN_CATALOG.filter((o) => activeOmens.value.has(o.id)),
+);
+
+function handleToggleOmen(omenId: string): void {
+  if (pendingUnveil.value !== null) return;
+  activeOmens.value = toggleOmenSet(activeOmens.value, omenId);
+  const curSnap = history.value[historyIndex.value];
+  if (curSnap) {
+    curSnap.activeOmens = [...activeOmens.value];
+  }
+  // If cursor is armed, re-resolve armed cell with updated omens; disarm if now illegal
+  if (armedCell.value) {
+    const resolved = resolveActionForCell(
+      sandboxActions.value,
+      armedCell.value.matcher,
+      activeOmens.value,
+      props.catalog.currencies,
+    );
+    if (resolved.action && resolved.legal) {
+      armedCell.value = {
+        ...armedCell.value,
+        actionId: resolved.action.action_id,
+        nameRu: resolved.nameRu,
+        nameEn: resolved.nameEn,
+        iconFile: resolved.iconFile,
+      };
+    } else {
+      disarmCursor();
+    }
+  }
+}
+
+// --- TAB 1: ORBS (5x3 Matrix + Right Wing) ---
+const MATRIX_ROWS: ReadonlyArray<{
+  family: string;
+  labelRu: string;
+  labelEn: string;
+  subRu: string;
+  subEn: string;
+  slugs: [string, string, string];
+}> = [
+  {
+    family: 'transmute',
+    labelRu: 'Превращ.',
+    labelEn: 'Transmute',
+    subRu: 'Обыч. → Маг.',
+    subEn: 'Norm → Magic',
+    slugs: [
+      'orb-of-transmutation',
+      'greater-orb-of-transmutation',
+      'perfect-orb-of-transmutation',
+    ],
+  },
+  {
+    family: 'augment',
+    labelRu: 'Усиление',
+    labelEn: 'Augment',
+    subRu: '+1 на Маг.',
+    subEn: '+1 on Magic',
+    slugs: [
+      'orb-of-augmentation',
+      'greater-orb-of-augmentation',
+      'perfect-orb-of-augmentation',
+    ],
+  },
+  {
+    family: 'regal',
+    labelRu: 'Царей',
+    labelEn: 'Regal',
+    subRu: 'Маг. → Редк.',
+    subEn: 'Magic → Rare',
+    slugs: ['regal-orb', 'greater-regal-orb', 'perfect-regal-orb'],
+  },
+  {
+    family: 'exalt',
+    labelRu: 'Возвыш.',
+    labelEn: 'Exalt',
+    subRu: '+1 на Редк.',
+    subEn: '+1 on Rare',
+    slugs: ['exalted-orb', 'greater-exalted-orb', 'perfect-exalted-orb'],
+  },
+  {
+    family: 'chaos',
+    labelRu: 'Хаос',
+    labelEn: 'Chaos',
+    subRu: '−1 и +1 мод',
+    subEn: '−1 & +1 mod',
+    slugs: ['chaos-orb', 'greater-chaos-orb', 'perfect-chaos-orb'],
+  },
+];
+
+interface MatrixCellEntry {
+  tier: 1 | 2 | 3;
+  matcher: CellMatcher;
+  cell: ResolvedBenchCell;
+}
+
+const orbMatrixRows = computed(() =>
+  MATRIX_ROWS.map((row) => ({
+    ...row,
+    cells: ([1, 2, 3] as const).map((tier): MatrixCellEntry => {
+      const matcher: CellMatcher = {
+        key: `${row.family}_t${tier}`,
+        baseFamily: row.family,
+        tier,
+        excludeCatalyst: row.family === 'exalt',
+      };
+      return {
+        tier,
+        matcher,
+        cell: resolveActionForCell(
+          sandboxActions.value,
+          matcher,
+          activeOmens.value,
+          props.catalog.currencies,
+          { ru: row.labelRu, en: row.labelEn, currencySlug: row.slugs[tier - 1] },
+        ),
+      };
+    }),
+  })),
+);
+
+const rightWingModCells = computed(() => {
+  const specs: Array<{
+    matcher: CellMatcher;
+    ru: string;
+    en: string;
+    slug: string;
+  }> = [
+    {
+      matcher: { key: 'rw_annul', baseFamily: 'annul' },
+      ru: 'Сфера отмены',
+      en: 'Orb of Annulment',
+      slug: 'orb-of-annulment',
+    },
+    {
+      matcher: { key: 'rw_fracture', baseFamily: 'fracture' },
+      ru: 'Раскалывающая сфера',
+      en: 'Fracturing Orb',
+      slug: 'fracturing-orb',
+    },
+    {
+      matcher: { key: 'rw_alchemy', baseFamily: 'alchemy' },
+      ru: 'Сфера алхимии',
+      en: 'Orb of Alchemy',
+      slug: 'orb-of-alchemy',
+    },
+    {
+      matcher: { key: 'rw_divine', baseFamily: 'divine' },
+      ru: 'Божественная сфера',
+      en: 'Divine Orb',
+      slug: 'divine-orb',
+    },
+    {
+      matcher: { key: 'rw_vaal', baseFamily: 'vaal' },
+      ru: 'Сфера ваал',
+      en: 'Vaal Orb',
+      slug: 'vaal-orb',
+    },
+  ];
+  return specs.map((s) => ({
+    matcher: s.matcher,
+    cell: resolveActionForCell(
+      sandboxActions.value,
+      s.matcher,
+      activeOmens.value,
+      props.catalog.currencies,
+      { ru: s.ru, en: s.en, currencySlug: s.slug },
+    ),
+  }));
+});
+
+const hinekoraLockActions = computed(() =>
+  sandboxActions.value.filter((a) => a.preview?.base_family === 'hinekora_lock'),
+);
+const lockResetAction = computed(
+  () => sandboxActions.value.find((a) => a.preview?.base_family === 'blessed_reset') ?? null,
+);
+
+const rightWingSpecialCells = computed(() => {
+  const sanctifyMatcher: CellMatcher = {
+    key: 'rw_sanctify',
+    baseFamily: 'sanctify',
+    intrinsicOmens: ['sanctification'],
+  };
+  const artificerMatcher: CellMatcher = {
+    key: 'rw_artificer',
+    baseFamily: 'artificer',
+  };
+  const astridStandaloneMatcher: CellMatcher = {
+    key: 'rw_astrid_standalone',
+    baseFamily: 'socket_astrid',
+    needsArtificer: false,
+  };
+  const astridBundledMatcher: CellMatcher = {
+    key: 'rw_astrid_bundled',
+    baseFamily: 'socket_astrid',
+    needsArtificer: true,
+  };
+
+  const astridStandalone = resolveActionForCell(
+    sandboxActions.value,
+    astridStandaloneMatcher,
+    activeOmens.value,
+    props.catalog.currencies,
+    {
+      ru: 'Изобретательность Астрид',
+      en: "Astrid's Creativity",
+      currencySlug: 'astrids-creativity',
+    },
+  );
+  const astridBundled = resolveActionForCell(
+    sandboxActions.value,
+    astridBundledMatcher,
+    activeOmens.value,
+    props.catalog.currencies,
+    {
+      ru: 'Ремесленник + Астрид',
+      en: "Artificer + Astrid's Creativity",
+      currencySlug: 'astrids-creativity',
+    },
+  );
+  const astridChoice =
+    astridStandalone.legal || !astridBundled.legal
+      ? { matcher: astridStandaloneMatcher, cell: astridStandalone }
+      : { matcher: astridBundledMatcher, cell: astridBundled };
+
+  // Hinekora's Lock summary cell
+  const legalLocks = hinekoraLockActions.value.filter((a) => a.legal);
+  const repLock = legalLocks[0] ?? hinekoraLockActions.value[0] ?? null;
+  const lockCur = findCurrencyDto(props.catalog.currencies, 'hinekoras-lock');
+  const lockCell: ResolvedBenchCell = {
+    key: 'rw_hinekora_lock',
+    action: repLock,
+    displayAction: repLock,
+    legal: legalLocks.length > 0,
+    blockedByOmenConflict: false,
+    disabledReason: repLock?.disabled_reason ?? 'Нет доступных целей для Пряди Хинекоры.',
+    costEx: isLocked.value ? 0 : (repLock?.cost_ex ?? lockCur?.price_ex ?? 0),
+    iconFile: lockCur?.icon_file ?? primaryIconForAction(repLock, props.catalog.currencies),
+    nameRu: 'Прядь Хинекоры',
+    nameEn: "Hinekora's Lock",
+    activeAppliedOmens: [],
+  };
+
+  return {
+    sanctify: {
+      matcher: sanctifyMatcher,
+      cell: resolveActionForCell(
+        sandboxActions.value,
+        sanctifyMatcher,
+        activeOmens.value,
+        props.catalog.currencies,
+        {
+          ru: 'Освящение (Божественная)',
+          en: 'Omen of Sanctification + Divine',
+          currencySlug: 'omen-of-sanctification',
+        },
+      ),
+    },
+    lock: {
+      matcher: { key: 'rw_hinekora_lock', baseFamily: 'hinekora_lock' } as CellMatcher,
+      cell: lockCell,
+    },
+    artificer: {
+      matcher: artificerMatcher,
+      cell: resolveActionForCell(
+        sandboxActions.value,
+        artificerMatcher,
+        activeOmens.value,
+        props.catalog.currencies,
+        {
+          ru: 'Сфера ремесленника',
+          en: "Artificer's Orb",
+          currencySlug: 'artificers-orb',
+        },
+      ),
+    },
+    astrid: astridChoice,
+  };
+});
+
+// --- TAB 2: ESSENCES & ALLOYS ---
+interface EssenceEntry {
+  currencyId: string;
+  isAlloy: boolean;
+  matcher: CellMatcher;
+  cell: ResolvedBenchCell;
+}
+
+const essenceAndAlloyEntries = computed(() => {
+  const seen = new Map<string, { isAlloy: boolean; sample: SimActionDto }>();
+  for (const act of sandboxActions.value) {
+    const p = act.preview;
+    if (!p || p.base_family !== 'essence' || !p.currency_id) continue;
+    if (!seen.has(p.currency_id)) {
+      seen.set(p.currency_id, { isAlloy: Boolean(p.is_alloy), sample: act });
+    }
+  }
+
+  const q = benchSearch.value.trim().toLowerCase();
+  const essences: EssenceEntry[] = [];
+  const alloys: EssenceEntry[] = [];
+
+  for (const [cid, info] of seen.entries()) {
+    const matcher: CellMatcher = {
+      key: `ess_${cid}`,
+      baseFamily: 'essence',
+      currencyId: cid,
+    };
+    const cell = resolveActionForCell(
+      sandboxActions.value,
+      matcher,
+      activeOmens.value,
+      props.catalog.currencies,
+    );
+    if (q) {
+      const hay =
+        `${cell.nameRu} ${cell.nameEn} ${cid} ${cell.displayAction?.effect_ru ?? ''} ${cell.displayAction?.effect_en ?? ''}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+    const entry: EssenceEntry = { currencyId: cid, isAlloy: info.isAlloy, matcher, cell };
+    if (info.isAlloy) alloys.push(entry);
+    else essences.push(entry);
+  }
+
+  return { essences, alloys };
+});
+
+// --- TAB 3: RUNES & FORGEMARKS ---
+const runeSocketCells = computed(() => {
+  const list: Array<{ matcher: CellMatcher; cell: ResolvedBenchCell; subRu: string; subEn: string }> = [
+    {
+      matcher: { key: 'rn_artificer', baseFamily: 'artificer' },
+      cell: resolveActionForCell(
+        sandboxActions.value,
+        { key: 'rn_artificer', baseFamily: 'artificer' },
+        activeOmens.value,
+        props.catalog.currencies,
+        { ru: 'Сфера ремесленника', en: "Artificer's Orb", currencySlug: 'artificers-orb' },
+      ),
+      subRu: '+1 гнездо рун',
+      subEn: '+1 augment socket',
+    },
+    {
+      matcher: { key: 'rn_astrid_only', baseFamily: 'socket_astrid', needsArtificer: false },
+      cell: resolveActionForCell(
+        sandboxActions.value,
+        { key: 'rn_astrid_only', baseFamily: 'socket_astrid', needsArtificer: false },
+        activeOmens.value,
+        props.catalog.currencies,
+        {
+          ru: 'Изобретательность Астрид',
+          en: "Astrid's Creativity",
+          currencySlug: 'astrids-creativity',
+        },
+      ),
+      subRu: 'В открытое гнездо',
+      subEn: 'Into open socket',
+    },
+    {
+      matcher: { key: 'rn_astrid_bundle', baseFamily: 'socket_astrid', needsArtificer: true },
+      cell: resolveActionForCell(
+        sandboxActions.value,
+        { key: 'rn_astrid_bundle', baseFamily: 'socket_astrid', needsArtificer: true },
+        activeOmens.value,
+        props.catalog.currencies,
+        {
+          ru: 'Ремесленник + Астрид',
+          en: "Artificer + Astrid's Creativity",
+          currencySlug: 'astrids-creativity',
+        },
+      ),
+      subRu: 'Добавить гнездо + руну',
+      subEn: 'Add socket + rune',
+    },
+  ];
+  return list;
+});
+
+const varricBenchCell = computed(() => {
+  const matcher: CellMatcher = { key: 'rn_reforge_forgemark', baseFamily: 'reforge_forgemark' };
+  return {
+    matcher,
+    cell: resolveActionForCell(
+      sandboxActions.value,
+      matcher,
+      activeOmens.value,
+      props.catalog.currencies,
+      {
+        ru: 'Верстак Варрика (раскрыть клеймо)',
+        en: "Varric's Bench (Reveal Forgemark)",
+        disabledReason: 'На предмете нет нераскрытого клейма кузни (PendingForgemark).',
+      },
+    ),
+  };
+});
+
+const hasPendingForgemark = computed(() =>
+  affixLines.value.some((l) => isPendingForgemarkSpecial(l.special)),
+);
+
+const forgemarkEntries = computed(() => {
+  const q = benchSearch.value.trim().toLowerCase();
+  const tf = forgemarkTierFilter.value;
+  const out: Array<{
+    tier: number;
+    targetModGroup: string;
+    matcher: CellMatcher;
+    cell: ResolvedBenchCell;
+    targetLine: SimAffixLine | null;
+  }> = [];
+
+  for (const act of sandboxActions.value) {
+    const p = act.preview;
+    if (!p || p.base_family !== 'forgemark') continue;
+    const tier = p.tier ?? 1;
+    if (tf !== 0 && tier !== tf) continue;
+    const tmg = p.target_mod_group ?? '';
+    const targetIdx = p.target_affix_indices?.[0];
+    const targetLine =
+      targetIdx !== undefined
+        ? (affixLines.value.find((l) => l.source_index === targetIdx) ?? null)
+        : null;
+    if (q) {
+      const hay =
+        `${act.name_ru} ${act.name_en} ${targetLine?.label_ru ?? ''} ${targetLine?.label_en ?? ''} ${tmg}`.toLowerCase();
+      if (!hay.includes(q)) continue;
+    }
+    const matcher: CellMatcher = {
+      key: `fm_t${tier}_g${tmg}`,
+      baseFamily: 'forgemark',
+      tier,
+      targetModGroup: tmg,
+    };
+    out.push({
+      tier,
+      targetModGroup: tmg,
+      matcher,
+      cell: resolveActionForCell(
+        sandboxActions.value,
+        matcher,
+        activeOmens.value,
+        props.catalog.currencies,
+      ),
+      targetLine,
+    });
+  }
+  return out;
+});
+
+// --- TAB 4: BONES (ABYSS) ---
+const boneEntries = computed(() => {
+  const specs: Array<{ tier: 1 | 2 | 3; ru: string; en: string; subRu: string; subEn: string }> = [
+    { tier: 1, ru: 'Обглоданная кость', en: 'Gnawed Bone', subRu: 'ilvl ≤ 64', subEn: 'ilvl ≤ 64' },
+    { tier: 2, ru: 'Сохранившаяся кость', en: 'Preserved Bone', subRu: 'Любой ilvl', subEn: 'Any ilvl' },
+    { tier: 3, ru: 'Древняя кость', en: 'Ancient Bone', subRu: 'Мин. мод 40+', subEn: 'Min mod 40+' },
+  ];
+  return specs.map((s) => {
+    const matcher: CellMatcher = { key: `bone_t${s.tier}`, baseFamily: 'abyss_bone', tier: s.tier };
+    return {
+      ...s,
+      matcher,
+      cell: resolveActionForCell(
+        sandboxActions.value,
+        matcher,
+        activeOmens.value,
+        props.catalog.currencies,
+        { ru: s.ru, en: s.en },
+      ),
+    };
+  });
+});
+
+const putrefactionEntry = computed(() => {
+  const matcher: CellMatcher = {
+    key: 'bone_putrefaction',
+    baseFamily: 'putrefaction',
+    intrinsicOmens: ['putrefaction'],
+  };
+  return {
+    matcher,
+    cell: resolveActionForCell(
+      sandboxActions.value,
+      matcher,
+      activeOmens.value,
+      props.catalog.currencies,
+      {
+        ru: 'Разложение + Кость Бездны',
+        en: 'Omen of Putrefaction + Bone',
+        currencySlug: 'omen-of-putrefaction',
+      },
+    ),
+  };
+});
+
+const wellRevealEntry = computed(() => {
+  const wantEcho = activeOmens.value.has('abyssal_echoes');
+  const matcher: CellMatcher = {
+    key: wantEcho ? 'well_reveal_echo' : 'well_reveal_plain',
+    baseFamily: 'reveal_well',
+  };
+  // Prefer generic (no side) reveal action; backend auto-finds pending desecrate
+  const candidates = sandboxActions.value.filter(
+    (a) => a.preview?.base_family === 'reveal_well' && !a.preview?.side,
+  );
+  const cell = resolveActionForCell(
+    candidates,
+    matcher,
+    activeOmens.value,
+    props.catalog.currencies,
+    {
+      ru: wantEcho ? 'Колодец душ + Эхо Бездны' : 'Раскрыть в Колодце душ',
+      en: wantEcho ? 'Well of Souls + Abyssal Echoes' : 'Reveal at Well of Souls',
+      disabledReason: 'На предмете нет нераскрытого мода Бездны.',
+    },
+  );
+  return { matcher, cell };
+});
+
+const hasPendingDesecrate = computed(() =>
+  affixLines.value.some((l) => isPendingDesecrateSpecial(l.special)),
+);
+
+// --- TAB 5: CATALYSTS ---
+const availableCatalystQualities = computed<number[]>(() => {
+  const set = new Set<number>();
+  for (const a of sandboxActions.value) {
+    if (a.preview?.base_family === 'exalt' && a.preview.catalyst_kind && a.preview.target_quality) {
+      set.add(a.preview.target_quality);
+    }
+  }
+  return Array.from(set).sort((a, b) => a - b);
+});
+
+const activeCatalystQuality = computed<number | undefined>(() => {
+  const list = availableCatalystQualities.value;
+  if (!list.length) return undefined;
+  if (catalystQualityPref.value !== null && list.includes(catalystQualityPref.value)) {
+    return catalystQualityPref.value;
+  }
+  return list[list.length - 1];
+});
+
+const catalystEntries = computed(() => {
+  const tq = activeCatalystQuality.value;
+  const tier = catalystExaltTier.value;
+  return CATALYST_OPTIONS.map((opt) => {
+    const matcher: CellMatcher = {
+      key: `cat_${opt.id}_t${tier}_q${tq ?? 0}`,
+      baseFamily: 'exalt',
+      tier,
+      catalystKind: opt.id,
+      ...(tq !== undefined ? { targetQuality: tq } : {}),
+      intrinsicOmens: ['catalysing_exaltation'],
+    };
+    const cell = resolveActionForCell(
+      sandboxActions.value,
+      matcher,
+      activeOmens.value,
+      props.catalog.currencies,
+      {
+        ru: opt.nameRu,
+        en: opt.nameEn,
+        currencySlug: opt.slug,
+        disabledReason: 'Катализаторы применимы только к кольцам и амулетам с подходящим тегом.',
+      },
+    );
+    // Use catalyst's own icon for clear visual distinction on the Catalysts tab
+    const catCur = findCurrencyDto(props.catalog.currencies, opt.slug);
+    if (catCur?.icon_file) {
+      cell.iconFile = catCur.icon_file;
+    }
+    return { opt, matcher, cell };
+  });
+});
+
+// Tab badge counts (number of legal cells per tab)
+const tabCounts = computed(() => {
+  let orbs = 0;
+  for (const row of orbMatrixRows.value) {
+    for (const entry of row.cells) {
+      if (entry.cell.legal) orbs += 1;
+    }
+  }
+  for (const entry of rightWingModCells.value) {
+    if (entry.cell.legal) orbs += 1;
+  }
+  const sp = rightWingSpecialCells.value;
+  if (sp.sanctify.cell.legal) orbs += 1;
+  if (sp.lock.cell.legal) orbs += 1;
+  if (sp.artificer.cell.legal) orbs += 1;
+  if (sp.astrid.cell.legal) orbs += 1;
+
+  const essences =
+    essenceAndAlloyEntries.value.essences.filter((e) => e.cell.legal).length +
+    essenceAndAlloyEntries.value.alloys.filter((e) => e.cell.legal).length;
+
+  const runes =
+    runeSocketCells.value.filter((e) => e.cell.legal).length +
+    (varricBenchCell.value.cell.legal ? 1 : 0) +
+    forgemarkEntries.value.filter((e) => e.cell.legal).length;
+
+  const bones =
+    boneEntries.value.filter((e) => e.cell.legal).length +
+    (putrefactionEntry.value.cell.legal ? 1 : 0) +
+    (wellRevealEntry.value.cell.legal ? 1 : 0);
+
+  const catalysts = catalystEntries.value.filter((e) => e.cell.legal).length;
+  return { orbs, essences, runes, bones, catalysts };
+});
+
+// Active preview cell (dragged -> armed -> hovered -> null)
+const activePreviewCell = computed<ResolvedBenchCell | null>(() => {
+  if (dragState.value?.dragging) return dragState.value.cell;
+  if (armedCell.value) {
+    return resolveActionForCell(
+      sandboxActions.value,
+      armedCell.value.matcher,
+      activeOmens.value,
+      props.catalog.currencies,
+    );
+  }
+  return hoveredCell.value;
+});
+
+const activePreviewAction = computed<SimActionDto | null>(
+  () => activePreviewCell.value?.action ?? activePreviewCell.value?.displayAction ?? null,
+);
+
+const activePreviewTargetIndices = computed<Set<number>>(() => {
+  const act = activePreviewCell.value?.action;
+  if (!act || !act.legal) return new Set();
+  return new Set(act.preview?.target_affix_indices ?? []);
+});
+
+const activePreviewTargetKind = computed(
+  () => (activePreviewCell.value?.legal ? activePreviewAction.value?.preview?.target_kind : undefined),
+);
+
+const activePreviewAddsPrefix = computed(() => {
+  const p = activePreviewCell.value?.legal ? activePreviewAction.value?.preview : undefined;
+  return Boolean(
+    p && p.add_count_max > 0 && (p.add_side === 'prefix' || p.add_side === 'either'),
+  );
+});
+
+const activePreviewAddsSuffix = computed(() => {
+  const p = activePreviewCell.value?.legal ? activePreviewAction.value?.preview : undefined;
+  return Boolean(
+    p && p.add_count_max > 0 && (p.add_side === 'suffix' || p.add_side === 'either'),
+  );
+});
+
+function affixImpactClass(line: SimAffixLine): string[] {
+  const targets = activePreviewTargetIndices.value;
+  if (targets.size === 0) return [];
+  if (!targets.has(line.source_index)) return ['hl-shielded'];
+  switch (activePreviewTargetKind.value) {
+    case 'remove':
+    case 'corrupt':
+      return ['hl-annul'];
+    case 'whittle':
+      return ['hl-whittle'];
+    case 'reroll':
+      return ['hl-chaos'];
+    case 'fracture':
+    case 'upgrade':
+      return ['hl-fracture'];
+    case 'divine':
+      return ['hl-divine'];
+    case 'reveal':
+      return ['hl-reveal'];
+    default:
+      return [];
+  }
+}
+
+function affixImpactBadge(line: SimAffixLine): { cls: string; text: string } | null {
+  if (!activePreviewTargetIndices.value.has(line.source_index)) return null;
+  switch (activePreviewTargetKind.value) {
+    case 'remove':
+      return { cls: 'annul', text: '× Удалить' };
+    case 'whittle':
+      return { cls: 'chaos', text: '↻ Мин. iLvl' };
+    case 'reroll':
+      return { cls: 'chaos', text: '↻ Переброс' };
+    case 'fracture':
+      return { cls: 'fracture', text: '◆ Раскол' };
+    case 'upgrade':
+      return { cls: 'fracture', text: '▲ Улучшить' };
+    case 'divine':
+      return { cls: 'divine', text: '✦ Ролл' };
+    case 'reveal':
+      return { cls: 'reveal', text: '✦ Раскрыть' };
+    case 'corrupt':
+      return { cls: 'annul', text: '⚡ Осквернить' };
+    default:
+      return null;
+  }
+}
+
+function pedestalDropTone(): 'drop-additive' | 'drop-destructive' | '' {
+  const kind = activePreviewTargetKind.value;
+  if (kind === 'remove' || kind === 'corrupt') return 'drop-destructive';
+  if (activePreviewAddsPrefix.value || activePreviewAddsSuffix.value || kind === 'reveal') {
+    return 'drop-additive';
+  }
+  return '';
+}
+
+function cellHiddenClass(cell: ResolvedBenchCell): Record<string, boolean> {
+  const isWellReopen =
+    cell.key.startsWith('well_reveal_') &&
+    pendingUnveil.value !== null &&
+    wellPanelCollapsed.value;
+  const shouldHide = !isWellReopen && unavailableMode.value === 'hide' && !cell.legal;
+  return {
+    disabled: isWellReopen
+      ? sandboxBusy.value
+      : !cell.legal || sandboxBusy.value || actionsStale.value || pendingUnveil.value !== null,
+    'hidden-compact': shouldHide && !layoutFrozen.value,
+    'frozen-placeholder': shouldHide && layoutFrozen.value,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Backend API Calls & Unified History Management
+// ---------------------------------------------------------------------------
+
+function buildSandboxCommonPayload(overrideItem?: CurrentItemInput): SimActionsRequest {
   const sr = props.solveRequest;
+  const targetItem = overrideItem ?? currentItem.value;
   const resolvedBaseId =
-    typeof selectedBaseId.value === 'number' &&
-    Number.isFinite(selectedBaseId.value) &&
-    props.catalog.bases.some((b) => b.base_id === selectedBaseId.value)
-      ? selectedBaseId.value
-      : defaultBaseId();
-  const resolvedIlvl = Math.max(1, Math.min(100, Math.round(Number(selectedIlvl.value) || 82)));
+    typeof targetItem.base_id === 'number' &&
+    Number.isFinite(targetItem.base_id) &&
+    props.catalog.bases.some((b) => b.base_id === targetItem.base_id)
+      ? targetItem.base_id
+      : typeof selectedBaseId.value === 'number' &&
+          props.catalog.bases.some((b) => b.base_id === selectedBaseId.value)
+        ? selectedBaseId.value
+        : defaultBaseId();
+  const resolvedIlvl = Math.max(
+    1,
+    Math.min(100, Math.round(Number(targetItem.ilvl ?? selectedIlvl.value) || 82)),
+  );
   return {
     item_class: props.catalog.item_class_id ?? sr?.item_class ?? null,
     base_id: resolvedBaseId,
     ilvl: resolvedIlvl,
     current_item: {
-      ...currentItem.value,
+      ...targetItem,
       base_id: resolvedBaseId,
       ilvl: resolvedIlvl,
     },
     goal_required: sr?.required ?? [],
     goal_groups: sr?.groups ?? [],
-    rule_profile: sr?.rule_profile,
+    rule_profile: sr?.rule_profile ?? 'Patch10',
     allow_legacy_omens: sr?.allow_legacy_omens ?? false,
     allow_homogenising: sr?.allow_homogenising ?? false,
-    allow_astrids_creativity: sr?.allow_astrids_creativity ?? false,
-    allow_whittling: sr?.allow_whittling ?? true,
+    allow_astrids_creativity: true,
+    allow_whittling: true,
     allow_forgemark_whittling: sr?.allow_forgemark_whittling ?? false,
-    allow_fracturing: sr?.allow_fracturing ?? true,
-    allow_desecration: sr?.allow_desecration ?? true,
-    allow_essences: sr?.allow_essences ?? true,
-    allow_alloys: sr?.allow_alloys ?? true,
-    allow_catalysing: sr?.allow_catalysing ?? true,
-    allow_hinekora_lock: sr?.allow_hinekora_lock ?? true,
-    allow_putrefaction: sr?.allow_putrefaction ?? false,
-    allow_sanctification: sr?.allow_sanctification ?? false,
-    allow_vaal: sr?.allow_vaal ?? false,
-    keep_base: sr?.keep_base ?? false,
+    allow_fracturing: true,
+    allow_desecration: true,
+    allow_essences: true,
+    allow_alloys: true,
+    allow_catalysing: true,
+    allow_hinekora_lock: true,
+    allow_putrefaction: true,
+    allow_sanctification: true,
+    allow_vaal: true,
+    keep_base: false,
     white_base_price_ex: sr?.white_base_price_ex ?? null,
   };
 }
 
-function pushUndoSnapshot(): void {
-  undoStack.value.push({
+function initHistoryRoot(labelRu: string, labelEn: string): void {
+  const entry: HistoryEntry = {
+    id: nextHistoryId++,
+    step: 0,
+    actionId: 'start',
+    actionLabelRu: labelRu,
+    actionLabelEn: labelEn,
+    icons: sandboxBaseDto.value?.icon_file ? [sandboxBaseDto.value.icon_file] : [],
+    diffSummaryRu: `${rarityLabelRu(currentItem.value.rarity)} · ilvl ${selectedIlvl.value}`,
+    diffSummaryEn: `${currentItem.value.rarity} · ilvl ${selectedIlvl.value}`,
+    diffTone: 'neutral',
+    stepCostEx: 0,
+    totalCostEx: 0,
     item: cloneItem(currentItem.value),
-    affixLines: JSON.parse(JSON.stringify(affixLines.value)) as SimAffixLine[],
+    affixLines: cloneAffixLines(affixLines.value),
     goalAchieved: sandboxGoalAchieved.value,
-    spentEx: sandboxSpentEx.value,
-    stepCount: sandboxStepCount.value,
-    log: [...sandboxLog.value],
     baseId: selectedBaseId.value,
     ilvl: selectedIlvl.value,
-  });
-  if (undoStack.value.length > 100) {
-    undoStack.value.shift();
-  }
+    activeOmens: [...activeOmens.value],
+    costBreakdown: {},
+  };
+  history.value = [entry];
+  historyIndex.value = 0;
 }
 
-async function refreshSandboxActions(preserveError = false): Promise<void> {
+function commitHistoryEntry(params: {
+  actionId: string;
+  actionLabelRu: string;
+  actionLabelEn: string;
+  icons: string[];
+  beforeLines: readonly SimAffixLine[];
+  afterLines: readonly SimAffixLine[];
+  stepCostEx: number;
+  extraBreakdownSteps?: readonly WellBreakdownStep[];
+  overrideDiffRu?: string;
+  overrideDiffEn?: string;
+  overrideTone?: 'good' | 'warn' | 'bad' | 'neutral';
+}): void {
+  const prev = history.value[historyIndex.value];
+  const prevTotal = prev?.totalCostEx ?? 0;
+  const prevStep = prev?.step ?? 0;
+  const prevBreakdown = prev?.costBreakdown ?? {};
+  const diff = computeAffixDiff(params.beforeLines, params.afterLines, props.lang);
+  let nextBreakdown = prevBreakdown;
+  if (params.extraBreakdownSteps && params.extraBreakdownSteps.length > 0) {
+    for (const st of params.extraBreakdownSteps) {
+      nextBreakdown = addStepToBreakdown(
+        nextBreakdown,
+        st.key,
+        st.labelRu,
+        st.labelEn,
+        st.iconFile,
+        st.costEx,
+      );
+    }
+  } else {
+    nextBreakdown = addStepToBreakdown(
+      prevBreakdown,
+      params.actionId,
+      params.actionLabelRu,
+      params.actionLabelEn,
+      params.icons[params.icons.length - 1] ?? null,
+      params.stepCostEx,
+    );
+  }
+  const truncated = history.value.slice(0, historyIndex.value + 1);
+  const nextEntry: HistoryEntry = {
+    id: nextHistoryId++,
+    step: prevStep + 1,
+    actionId: params.actionId,
+    actionLabelRu: params.actionLabelRu,
+    actionLabelEn: params.actionLabelEn,
+    icons: [...params.icons],
+    diffSummaryRu: params.overrideDiffRu ?? diff.summaryRu,
+    diffSummaryEn: params.overrideDiffEn ?? diff.summaryEn,
+    diffTone: params.overrideTone ?? diff.tone,
+    stepCostEx: params.stepCostEx,
+    totalCostEx: prevTotal + params.stepCostEx,
+    item: cloneItem(currentItem.value),
+    affixLines: cloneAffixLines(params.afterLines),
+    goalAchieved: sandboxGoalAchieved.value,
+    baseId: selectedBaseId.value,
+    ilvl: selectedIlvl.value,
+    activeOmens: [...activeOmens.value],
+    costBreakdown: nextBreakdown,
+  };
+  // Cap history at 120 snapshots to keep memory lean
+  const combined = [...truncated, nextEntry];
+  if (combined.length > 120) {
+    combined.shift();
+  }
+  history.value = combined;
+  historyIndex.value = combined.length - 1;
+  scrollHistoryToEnd();
+}
+
+function restoreHistoryIndex(idx: number): void {
+  if (pendingUnveil.value !== null || sandboxBusy.value) return;
+  if (idx < 0 || idx >= history.value.length || idx === historyIndex.value) return;
+  const snap = history.value[idx];
+  if (!snap) return;
+  if (stepAbort) {
+    stepAbort.abort();
+    stepAbort = null;
+  }
+  bumpSandboxRevision();
+  disarmCursor();
+  modPickerSlot.value = null;
+  lockPickerOpen.value = false;
+  activeLockPreviews.value = [];
+  historyIndex.value = idx;
+  selectedBaseId.value = snap.baseId;
+  selectedIlvl.value = snap.ilvl;
+  currentItem.value = cloneItem(snap.item);
+  affixLines.value = cloneAffixLines(snap.affixLines);
+  sandboxGoalAchieved.value = snap.goalAchieved;
+  activeOmens.value = new Set(snap.activeOmens ?? []);
+  sandboxError.value = null;
+  void refreshSandboxActions();
+}
+
+function handleUndoStep(): void {
+  if (!canUndo.value) return;
+  restoreHistoryIndex(historyIndex.value - 1);
+}
+
+function handleRedoStep(): void {
+  if (!canRedo.value) return;
+  restoreHistoryIndex(historyIndex.value + 1);
+}
+
+async function refreshSandboxActions(preserveError = false): Promise<boolean> {
   if (actionsAbort) actionsAbort.abort();
   const controller = new AbortController();
   actionsAbort = controller;
+  const myRevision = sandboxRevision;
   actionsStale.value = true;
   sandboxLoading.value = true;
   try {
-    const req: SimActionsRequest = buildSandboxCommonPayload();
+    const req = buildSandboxCommonPayload();
     const resp = await api.simulatorActions(req, controller.signal);
-    if (actionsAbort !== controller) return;
+    if (actionsAbort !== controller || myRevision !== sandboxRevision) return false;
     sandboxActions.value = resp.actions;
     affixLines.value = resp.affix_lines;
     sandboxGoalAchieved.value = resp.goal_achieved;
     actionsStale.value = false;
     if (resp.divine_to_exalted > 0) sandboxDivRate.value = resp.divine_to_exalted;
     if (!preserveError) sandboxError.value = null;
+
+    // Sync initial root snapshot if history hasn't been initialized yet
+    if (history.value.length === 0) {
+      initHistoryRoot('Старт', 'Start');
+    } else if (historyIndex.value === 0 && history.value[0]?.step === 0 && history.value[0].affixLines.length === 0 && resp.affix_lines.length > 0) {
+      history.value[0].affixLines = cloneAffixLines(resp.affix_lines);
+      history.value[0].goalAchieved = resp.goal_achieved;
+    }
+    return true;
   } catch (err) {
-    if (isAbortError(err)) return;
+    if (isAbortError(err) || myRevision !== sandboxRevision) return false;
     sandboxActions.value = [];
     actionsStale.value = true;
     sandboxError.value = errorText(err, 'Не удалось загрузить действия симулятора.');
+    return false;
   } finally {
     if (actionsAbort === controller) {
       actionsAbort = null;
@@ -577,17 +1670,29 @@ async function executeSandboxStep(
   options?: {
     unveilOffer?: SimPendingUnveil | null;
     unveilChoiceIndex?: number | null;
+    keepArmedShift?: boolean;
+    isOfferRecovery?: boolean;
   },
-): Promise<void> {
+): Promise<boolean> {
   const isUnveilAction =
     options?.unveilOffer != null ||
-    (options?.unveilChoiceIndex !== null && options?.unveilChoiceIndex !== undefined);
-  if (sandboxBusy.value || (!isUnveilAction && actionsStale.value)) return;
+    (options?.unveilChoiceIndex !== null && options?.unveilChoiceIndex !== undefined) ||
+    Boolean(options?.isOfferRecovery);
+  if (sandboxBusy.value || (!isUnveilAction && actionsStale.value)) return false;
+  if (actionsAbort) {
+    actionsAbort.abort();
+    actionsAbort = null;
+    sandboxLoading.value = false;
+  }
   if (stepAbort) stepAbort.abort();
   const controller = new AbortController();
   stepAbort = controller;
+  const myRevision = bumpSandboxRevision();
   sandboxStepping.value = true;
   sandboxError.value = null;
+
+  const matchedAction = sandboxActions.value.find((a) => a.action_id === actionId) ?? null;
+  const beforeLines = cloneAffixLines(affixLines.value);
 
   try {
     const common = buildSandboxCommonPayload();
@@ -598,61 +1703,211 @@ async function executeSandboxStep(
       unveil_choice_index: options?.unveilChoiceIndex ?? null,
     };
     const resp = await api.simulatorStep(req, controller.signal);
-    if (stepAbort !== controller) return;
+    if (stepAbort !== controller || myRevision !== sandboxRevision) return false;
 
-    pushUndoSnapshot();
     const nextBaseId =
-      typeof resp.next_item.base_id === 'number' ? resp.next_item.base_id : common.base_id;
+      typeof resp.next_item.base_id === 'number' ? resp.next_item.base_id : (common.base_id ?? selectedBaseId.value);
     const nextIlvl =
-      typeof resp.next_item.ilvl === 'number' ? resp.next_item.ilvl : common.ilvl;
+      typeof resp.next_item.ilvl === 'number' ? resp.next_item.ilvl : (common.ilvl ?? selectedIlvl.value);
     selectedBaseId.value = nextBaseId;
     selectedIlvl.value = nextIlvl;
+    // IMPORTANT: Never resurrect catalyst_type or quality if backend consumed/cleared them!
     currentItem.value = {
       ...resp.next_item,
       base_id: nextBaseId,
       ilvl: nextIlvl,
-      ...(resp.next_item.quality === undefined && currentItem.value.quality !== undefined
-        ? { quality: currentItem.value.quality }
-        : {}),
-      ...(resp.next_item.catalyst_type === undefined &&
-      currentItem.value.catalyst_type !== undefined
-        ? { catalyst_type: currentItem.value.catalyst_type }
-        : {}),
     };
     affixLines.value = resp.affix_lines;
     sandboxGoalAchieved.value = resp.goal_achieved;
-    pendingUnveil.value = resp.pending_unveil;
     if (resp.divine_to_exalted > 0) sandboxDivRate.value = resp.divine_to_exalted;
 
-    sandboxSpentEx.value += resp.cost_ex;
-    sandboxStepCount.value += 1;
-    sandboxLog.value = [
-      {
-        id: nextLogId++,
-        step: sandboxStepCount.value,
-        icons: resp.icon_files,
-        actionId,
-        textRu: resp.log_line_ru,
-        textEn: resp.log_line_en,
-        costEx: resp.cost_ex,
-      },
-      ...sandboxLog.value.slice(0, 149),
-    ];
-
-    await refreshSandboxActions();
-  } catch (err) {
-    if (isAbortError(err)) return;
-    const isWellResolveAttempt =
-      (actionId === 'reveal_well' &&
-        options?.unveilChoiceIndex !== null &&
-        options?.unveilChoiceIndex !== undefined) ||
-      actionId === 'abyssal_echoes_reveal' ||
-      options?.unveilOffer != null;
-    sandboxError.value = errorText(err, 'Ошибка выполнения шага симулятора.');
-    if (isWellResolveAttempt && pendingUnveil.value !== null) {
-      pendingUnveil.value = null;
-      void refreshSandboxActions(true);
+    // Lock previews handling
+    if (resp.lock_previews && resp.lock_previews.length > 0) {
+      activeLockPreviews.value = resp.lock_previews;
+      lockPickerOpen.value = false;
+    } else if (currentItem.value.lock_seed == null) {
+      activeLockPreviews.value = [];
+      lockPickerOpen.value = false;
     }
+
+    // Record pre-step active omens on the current history snapshot BEFORE consuming them
+    // so Undo restores the exact Omen set that was active before this step.
+    if (pendingUnveil.value === null) {
+      const curSnap = history.value[historyIndex.value];
+      if (curSnap) {
+        curSnap.activeOmens = [...activeOmens.value];
+      }
+    }
+
+    // Disarm ONLY the omens actually consumed by this executed action!
+    const consumedOmens = matchedAction?.preview?.omen_ids ?? [];
+    if (!options?.isOfferRecovery && consumedOmens.length > 0) {
+      const nextOmens = new Set(activeOmens.value);
+      for (const oid of consumedOmens) nextOmens.delete(oid);
+      activeOmens.value = nextOmens;
+    }
+
+    // Atomic Well of Souls Transaction handling
+    if (resp.pending_unveil) {
+      if (!options?.isOfferRecovery) {
+        const stepIcon = resp.icon_files[resp.icon_files.length - 1] ?? null;
+        if (pendingUnveil.value === null) {
+          // Opening Well transaction — stash initial cost & snapshot, do NOT push history yet!
+          wellTxnCostEx.value = resp.cost_ex;
+          wellTxnBreakdown.value =
+            resp.cost_ex > 0
+              ? [
+                  {
+                    key: actionId,
+                    labelRu: matchedAction?.name_ru ?? 'Колодец душ',
+                    labelEn: matchedAction?.name_en ?? 'Well of Souls',
+                    iconFile: stepIcon,
+                    costEx: resp.cost_ex,
+                  },
+                ]
+              : [];
+          wellTxnActionId.value = actionId;
+          wellTxnLabelRu.value = matchedAction?.name_ru ?? 'Колодец душ';
+          wellTxnLabelEn.value = matchedAction?.name_en ?? 'Well of Souls';
+          wellTxnIcons.value = [...resp.icon_files];
+          wellTxnBeforeLines.value = beforeLines;
+        } else {
+          // Abyssal Echoes reroll inside open Well transaction
+          wellTxnCostEx.value += resp.cost_ex;
+          if (resp.cost_ex > 0) {
+            wellTxnBreakdown.value = [
+              ...wellTxnBreakdown.value,
+              {
+                key: actionId,
+                labelRu: matchedAction?.name_ru ?? 'Эхо Бездны',
+                labelEn: matchedAction?.name_en ?? 'Abyssal Echoes',
+                iconFile: stepIcon,
+                costEx: resp.cost_ex,
+              },
+            ];
+          }
+        }
+      }
+      pendingUnveil.value = resp.pending_unveil;
+      wellPanelCollapsed.value = false;
+      disarmCursor();
+      modPickerSlot.value = null;
+      triggerPedestalFlash('emerald');
+      await refreshSandboxActions();
+      return true;
+    }
+
+    // Completed step (either finishing a Well transaction or normal direct step)
+    const wasFinishingWell = pendingUnveil.value !== null && options?.unveilChoiceIndex != null;
+    if (wasFinishingWell) {
+      const totalTxnCost = wellTxnCostEx.value + resp.cost_ex;
+      const finalBreakdownSteps: WellBreakdownStep[] = [...wellTxnBreakdown.value];
+      if (resp.cost_ex > 0) {
+        finalBreakdownSteps.push({
+          key: actionId,
+          labelRu: matchedAction?.name_ru || wellTxnLabelRu.value || 'Колодец душ',
+          labelEn: matchedAction?.name_en || wellTxnLabelEn.value || 'Well of Souls',
+          iconFile: resp.icon_files[resp.icon_files.length - 1] ?? null,
+          costEx: resp.cost_ex,
+        });
+      }
+      commitHistoryEntry({
+        actionId: wellTxnActionId.value || actionId,
+        actionLabelRu: wellTxnLabelRu.value || 'Колодец душ',
+        actionLabelEn: wellTxnLabelEn.value || 'Well of Souls',
+        icons: wellTxnIcons.value.length ? wellTxnIcons.value : resp.icon_files,
+        beforeLines: wellTxnBeforeLines.value,
+        afterLines: resp.affix_lines,
+        stepCostEx: totalTxnCost,
+        extraBreakdownSteps: finalBreakdownSteps.length > 0 ? finalBreakdownSteps : undefined,
+        overrideDiffRu: resp.log_line_ru,
+        overrideDiffEn: resp.log_line_en,
+      });
+      clearWellTransaction();
+      triggerPedestalFlash('emerald');
+    } else {
+      clearWellTransaction();
+      commitHistoryEntry({
+        actionId,
+        actionLabelRu: matchedAction?.name_ru ?? resp.log_line_ru,
+        actionLabelEn: matchedAction?.name_en ?? resp.log_line_en,
+        icons: resp.icon_files,
+        beforeLines,
+        afterLines: resp.affix_lines,
+        stepCostEx: resp.cost_ex,
+      });
+      const tk = matchedAction?.preview?.target_kind;
+      triggerPedestalFlash(
+        tk === 'remove' || tk === 'corrupt'
+          ? 'crimson'
+          : resp.goal_achieved || tk === 'reveal'
+            ? 'emerald'
+            : 'gold',
+      );
+    }
+
+    const refreshed = await refreshSandboxActions();
+    if (myRevision !== sandboxRevision) return false;
+
+    // Shift-spam: keep armed ONLY if refreshed action for the same cell is still legal!
+    if (options?.keepArmedShift && armedCell.value) {
+      if (refreshed) {
+        const reResolved = resolveActionForCell(
+          sandboxActions.value,
+          armedCell.value.matcher,
+          activeOmens.value,
+          props.catalog.currencies,
+        );
+        if (reResolved.action && reResolved.legal) {
+          armedCell.value = {
+            ...armedCell.value,
+            actionId: reResolved.action.action_id,
+            nameRu: reResolved.nameRu,
+            nameEn: reResolved.nameEn,
+            iconFile: reResolved.iconFile,
+          };
+        } else {
+          disarmCursor();
+          pushToast('Сфера больше недоступна — снято с курсора');
+        }
+      } else {
+        disarmCursor();
+      }
+    } else if (!options?.keepArmedShift && armedCell.value) {
+      disarmCursor();
+    }
+
+    return true;
+  } catch (err) {
+    if (isAbortError(err) || myRevision !== sandboxRevision) return false;
+    const msg = errorText(err, 'Ошибка выполнения шага симулятора.');
+    const staleOfferErr =
+      Boolean(options?.unveilOffer) &&
+      !options?.isOfferRecovery &&
+      /offer|токен|предложени|устарел|недействител|истёк|expired|invalid/i.test(msg);
+    if (staleOfferErr && options?.unveilOffer) {
+      // Stale offer_token (e.g. lost Echo response after server rotated token): recover the
+      // server's active offer via plain reveal_well without clearing accumulated Echo cost.
+      const recoverySlot = options.unveilOffer.slot;
+      if (stepAbort === controller) {
+        stepAbort = null;
+        sandboxStepping.value = false;
+      }
+      const recovered = await executeSandboxStep(wellRevealActionId(recoverySlot, false), {
+        isOfferRecovery: true,
+      });
+      if (recovered) {
+        pushToast('Предложение Колодца Душ обновлено с сервера (стоимость Echo сохранена).');
+        return true;
+      }
+      return false;
+    }
+    sandboxError.value = msg;
+    pushToast(msg, true);
+    disarmCursor();
+    // Preserve active Well transaction (pendingUnveil, wellTxnCostEx, wellTxnBreakdown) on error
+    // so accumulated Echo cost is never lost; user can retry choice or full Reset.
+    return false;
   } finally {
     if (stepAbort === controller) {
       stepAbort = null;
@@ -661,87 +1916,109 @@ async function executeSandboxStep(
   }
 }
 
+function wellRevealActionId(slot: AffixSlot | null | undefined, echo: boolean): string {
+  if (echo) {
+    if (slot === 'Prefix') return 'abyssal_echoes_reveal_prefix';
+    if (slot === 'Suffix') return 'abyssal_echoes_reveal_suffix';
+    return 'abyssal_echoes_reveal';
+  }
+  if (slot === 'Prefix') return 'reveal_well_prefix';
+  if (slot === 'Suffix') return 'reveal_well_suffix';
+  return 'reveal_well';
+}
+
 function handlePickUnveilChoice(idx: number): void {
-  if (!pendingUnveil.value) return;
-  // Pass `pendingUnveil` verbatim so JS-safe string `offer_token` is preserved.
-  // Backend resolves Well unveil picks via `reveal_well` + `unveil_choice_index`.
-  void executeSandboxStep('reveal_well', {
+  if (!pendingUnveil.value || sandboxBusy.value) return;
+  const aid = wellRevealActionId(pendingUnveil.value.slot, false);
+  void executeSandboxStep(aid, {
     unveilOffer: pendingUnveil.value,
     unveilChoiceIndex: idx,
   });
 }
 
 function handleEchoReroll(): void {
-  if (!pendingUnveil.value || !pendingUnveil.value.can_echo_reroll || pendingUnveil.value.used_echo) {
+  if (
+    !pendingUnveil.value ||
+    !pendingUnveil.value.can_echo_reroll ||
+    pendingUnveil.value.used_echo ||
+    sandboxBusy.value
+  ) {
     return;
   }
-  void executeSandboxStep('abyssal_echoes_reveal', {
+  const aid = wellRevealActionId(pendingUnveil.value.slot, true);
+  void executeSandboxStep(aid, {
     unveilOffer: pendingUnveil.value,
     unveilChoiceIndex: null,
   });
 }
 
 function handleDismissUnveil(): void {
-  pendingUnveil.value = null;
-  void refreshSandboxActions();
+  if (!pendingUnveil.value) return;
+  wellPanelCollapsed.value = true;
+}
+
+function handleReopenUnveil(): void {
+  if (!pendingUnveil.value) return;
+  wellPanelCollapsed.value = false;
 }
 
 function handleResetWhiteBase(): void {
-  if (sandboxStepCount.value > 0 || currentItem.value.affixes.length > 0) {
-    pushUndoSnapshot();
+  if (sandboxBusy.value) return;
+  if (stepAbort) {
+    stepAbort.abort();
+    stepAbort = null;
   }
-  pendingUnveil.value = null;
+  if (actionsAbort) {
+    actionsAbort.abort();
+    actionsAbort = null;
+    sandboxLoading.value = false;
+  }
+  bumpSandboxRevision();
+  clearWellTransaction();
+  disarmCursor();
+  modPickerSlot.value = null;
+  lockPickerOpen.value = false;
+  activeLockPreviews.value = [];
+  activeOmens.value = new Set();
   currentItem.value = makeCleanWhiteItem(selectedBaseId.value, selectedIlvl.value);
   affixLines.value = [];
   sandboxGoalAchieved.value = false;
-  sandboxSpentEx.value = 0;
-  sandboxStepCount.value = 0;
-  sandboxLog.value = [];
   sandboxError.value = null;
-  void refreshSandboxActions();
-}
-
-function handleUndoStep(): void {
-  const prev = undoStack.value.pop();
-  if (!prev) return;
-  // Always clear pending_unveil on undo so a consumed or mismatched offer_token is never replayed.
-  pendingUnveil.value = null;
-  selectedBaseId.value = prev.baseId;
-  selectedIlvl.value = prev.ilvl;
-  currentItem.value = prev.item;
-  affixLines.value = prev.affixLines;
-  sandboxGoalAchieved.value = prev.goalAchieved;
-  sandboxSpentEx.value = prev.spentEx;
-  sandboxStepCount.value = prev.stepCount;
-  sandboxLog.value = prev.log;
-  sandboxError.value = null;
+  initHistoryRoot('Чистая база', 'White Base');
   void refreshSandboxActions();
 }
 
 function handleCopyGoalStart(): void {
   const sr = props.solveRequest;
-  if (!sr) return;
+  if (!sr || sandboxBusy.value || pendingUnveil.value !== null) return;
 
   const useCurrent = strategyStartsFromCurrentItem();
   const step1 = selectedStrategyStep1.value;
   const offer = useCurrent ? null : matchedStrategyStartOffer();
   if (!useCurrent && isNonWhiteTradeLotStep(step1) && !offer) {
     sandboxError.value =
-      'Выбранная стратегия начинается с покупки лота Trade2 (частичной базы или готового предмета), но описание его модов отсутствует в этом расчёте. Пересчитайте цель или соберите базу вручную — чистая белая база не подставлена.';
+      'Выбранная стратегия начинается с покупки лота Trade2 (частичной базы или готового предмета), но описание его модов отсутствует в этом расчёте. Пересчитайте цель или соберите базу вручную.';
     return;
   }
 
-  if (sandboxStepCount.value > 0 || currentItem.value.affixes.length > 0) {
-    pushUndoSnapshot();
+  if (stepAbort) {
+    stepAbort.abort();
+    stepAbort = null;
   }
-  pendingUnveil.value = null;
-  sandboxSpentEx.value = 0;
-  sandboxStepCount.value = 0;
-  sandboxLog.value = [];
+  if (actionsAbort) {
+    actionsAbort.abort();
+    actionsAbort = null;
+    sandboxLoading.value = false;
+  }
+  const myRevision = bumpSandboxRevision();
+  clearWellTransaction();
+  disarmCursor();
+  modPickerSlot.value = null;
+  lockPickerOpen.value = false;
+  activeLockPreviews.value = [];
   sandboxError.value = null;
 
   const offerBaseId = resolveBaseIdFromName(offer?.base_name);
-
   const rawIlvl = useCurrent
     ? (sr.current_item?.ilvl ?? props.solveResult?.auto_ilvl_chosen ?? sr.ilvl ?? 82)
     : (offer?.ilvl ?? props.solveResult?.auto_ilvl_chosen ?? sr.ilvl ?? 82);
@@ -789,23 +2066,783 @@ function handleCopyGoalStart(): void {
       sr.starting_catalyst,
     );
   }
-  void refreshSandboxActions();
+  history.value = [];
+  historyIndex.value = 0;
+  void refreshSandboxActions().then((ok) => {
+    if (ok && myRevision === sandboxRevision) initHistoryRoot('Старт цели', 'Goal Start');
+  });
 }
 
-function handleBaseOrIlvlChange(): void {
-  const clamped = Math.max(1, Math.min(100, Math.round(selectedIlvl.value || 82)));
-  selectedIlvl.value = clamped;
-  pendingUnveil.value = null;
-  currentItem.value = {
-    ...currentItem.value,
-    base_id: selectedBaseId.value,
-    ilvl: clamped,
+function handleBaseChange(): void {
+  void handleBaseOrIlvlChange(true);
+}
+
+async function handleBaseOrIlvlChange(animateBase = false): Promise<void> {
+  const prevBaseId =
+    typeof currentItem.value.base_id === 'number'
+      ? currentItem.value.base_id
+      : (props.catalog.bases[0]?.base_id ?? selectedBaseId.value);
+  const prevIlvl =
+    typeof currentItem.value.ilvl === 'number' ? currentItem.value.ilvl : 82;
+
+  if (pendingUnveil.value !== null || isLocked.value || sandboxBusy.value) {
+    selectedBaseId.value = prevBaseId;
+    selectedIlvl.value = prevIlvl;
+    return;
+  }
+
+  const nextBaseId = selectedBaseId.value;
+  const clampedIlvl = Math.max(1, Math.min(100, Math.round(selectedIlvl.value || prevIlvl || 82)));
+  selectedIlvl.value = clampedIlvl;
+
+  if (nextBaseId === prevBaseId && clampedIlvl === prevIlvl) return;
+
+  if (actionsAbort) {
+    actionsAbort.abort();
+    actionsAbort = null;
+    sandboxLoading.value = false;
+  }
+  const myRevision = bumpSandboxRevision();
+  manualEditing.value = true;
+  sandboxError.value = null;
+
+  const beforeLines = cloneAffixLines(affixLines.value);
+  const candidate: CurrentItemInput = {
+    ...cloneItem(currentItem.value),
+    base_id: nextBaseId,
+    ilvl: clampedIlvl,
+    lock_seed: null,
   };
-  void refreshSandboxActions();
+
+  try {
+    const resp = await api.simulatorActions(buildSandboxCommonPayload(candidate));
+    if (myRevision !== sandboxRevision) return;
+
+    if (animateBase) {
+      if (baseFadeTimer) clearTimeout(baseFadeTimer);
+      isBaseFading.value = true;
+      baseFadeTimer = setTimeout(() => {
+        isBaseFading.value = false;
+      }, 140);
+    }
+
+    disarmCursor();
+    activeLockPreviews.value = [];
+    selectedBaseId.value = nextBaseId;
+    selectedIlvl.value = clampedIlvl;
+    currentItem.value = candidate;
+    sandboxActions.value = resp.actions;
+    affixLines.value = resp.affix_lines;
+    sandboxGoalAchieved.value = resp.goal_achieved;
+    actionsStale.value = false;
+    if (resp.divine_to_exalted > 0) sandboxDivRate.value = resp.divine_to_exalted;
+
+    const nextBase = baseById(nextBaseId);
+    const baseChanged = nextBaseId !== prevBaseId;
+    const ilvlChanged = clampedIlvl !== prevIlvl;
+    const labelRu = baseChanged && ilvlChanged ? 'База / iLvl' : baseChanged ? 'Смена базы' : 'Смена iLvl';
+    const labelEn = baseChanged && ilvlChanged ? 'Base / iLvl' : baseChanged ? 'Change Base' : 'Change iLvl';
+    const diffRu = baseChanged
+      ? `${nextBase?.name_ru || nextBase?.name_en || `#${nextBaseId}`} · ilvl ${clampedIlvl}`
+      : `iLvl ${prevIlvl} → ${clampedIlvl}`;
+    const diffEn = baseChanged
+      ? `${nextBase?.name_en || `#${nextBaseId}`} · ilvl ${clampedIlvl}`
+      : `iLvl ${prevIlvl} → ${clampedIlvl}`;
+
+    commitHistoryEntry({
+      actionId: 'base_ilvl_change',
+      actionLabelRu: labelRu,
+      actionLabelEn: labelEn,
+      icons: nextBase?.icon_file ? [nextBase.icon_file] : [],
+      beforeLines,
+      afterLines: resp.affix_lines,
+      stepCostEx: 0,
+      overrideDiffRu: diffRu,
+      overrideDiffEn: diffEn,
+      overrideTone: 'neutral',
+    });
+  } catch (err) {
+    if (myRevision !== sandboxRevision) return;
+    selectedBaseId.value = prevBaseId;
+    selectedIlvl.value = prevIlvl;
+    const msg = errorText(err, 'Изменение базы или iLvl отклонено правилами предмета.');
+    sandboxError.value = msg;
+    pushToast(msg, true);
+  } finally {
+    if (myRevision === sandboxRevision) manualEditing.value = false;
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Mode 2: Strategy Auto-Tester state & playback
+// Inline 2-Click Manual Mod Editor (Validated via backend BEFORE committing!)
+// ---------------------------------------------------------------------------
+
+const presentExclusionGroups = computed<Set<number>>(() => {
+  const set = new Set<number>();
+  for (const a of currentItem.value.affixes) {
+    const fam = props.catalog.families.find((f) => f.mod_group === a.mod_group);
+    if (!fam) continue;
+    set.add(fam.mod_group);
+    for (const ex of fam.exclusion_groups) set.add(ex);
+  }
+  return set;
+});
+
+const pickerCandidateFamilies = computed<WandModFamilyDto[]>(() => {
+  const slot = modPickerSlot.value;
+  if (!slot) return [];
+  const q = modPickerSearch.value.trim();
+  const baseId = selectedBaseId.value;
+  const excl = presentExclusionGroups.value;
+  return props.catalog.families
+    .filter((f) => {
+      if (f.slot !== slot) return false;
+      if (f.compatible_base_ids?.length && !f.compatible_base_ids.includes(baseId)) return false;
+      if (excl.has(f.mod_group) || f.exclusion_groups.some((g) => excl.has(g))) return false;
+      if (q && !matchesModQuery(f, q)) return false;
+      return f.tiers.length > 0;
+    })
+    .slice(0, 45);
+});
+
+function deriveManualAffixMeta(
+  fam: WandModFamilyDto,
+  tierObj: WandModTierDto,
+  keepFractured: boolean,
+): { provenance: Provenance; is_crafted: boolean } {
+  const isPatch10Breach =
+    (props.solveRequest?.rule_profile ?? 'Patch10') === 'Patch10' &&
+    (tierObj.mod_id === 'EssenceBreach' ||
+      tierObj.essence_name_en?.toLowerCase() === 'essence of the breach');
+  if (isPatch10Breach) {
+    return { provenance: 'Fractured', is_crafted: true };
+  }
+  if (tierObj.is_desecrated || fam.is_desecrated) {
+    return { provenance: 'Desecrated', is_crafted: false };
+  }
+  if (tierObj.is_essence_only) {
+    return { provenance: keepFractured ? 'Fractured' : 'Essence', is_crafted: true };
+  }
+  return { provenance: keepFractured ? 'Fractured' : 'Normal', is_crafted: false };
+}
+
+async function commitValidatedManualEdit(
+  candidate: CurrentItemInput,
+  labelRu: string,
+  labelEn: string,
+): Promise<void> {
+  if (manualEditDisabledReason.value || sandboxBusy.value) return;
+  if (actionsAbort) {
+    actionsAbort.abort();
+    actionsAbort = null;
+    sandboxLoading.value = false;
+  }
+  const myRevision = bumpSandboxRevision();
+  manualEditing.value = true;
+  sandboxError.value = null;
+  const beforeLines = cloneAffixLines(affixLines.value);
+  try {
+    const req = buildSandboxCommonPayload(candidate);
+    const resp = await api.simulatorActions(req);
+    if (myRevision !== sandboxRevision) return;
+    currentItem.value = cloneItem(candidate);
+    sandboxActions.value = resp.actions;
+    affixLines.value = resp.affix_lines;
+    sandboxGoalAchieved.value = resp.goal_achieved;
+    actionsStale.value = false;
+    if (resp.divine_to_exalted > 0) sandboxDivRate.value = resp.divine_to_exalted;
+    modPickerSlot.value = null;
+    modPickerSearch.value = '';
+    commitHistoryEntry({
+      actionId: 'manual_edit',
+      actionLabelRu: labelRu,
+      actionLabelEn: labelEn,
+      icons: [],
+      beforeLines,
+      afterLines: resp.affix_lines,
+      stepCostEx: 0,
+    });
+  } catch (err) {
+    if (myRevision !== sandboxRevision) return;
+    const msg = errorText(err, 'Ручное изменение отклонено правилами предмета.');
+    sandboxError.value = msg;
+    pushToast(msg, true);
+  } finally {
+    if (myRevision === sandboxRevision) manualEditing.value = false;
+  }
+}
+
+function handleOpenModPicker(slot: AffixSlot): void {
+  if (manualEditDisabledReason.value) return;
+  if (slot === 'Prefix' && sandboxPrefixCount.value >= 3) return;
+  if (slot === 'Suffix' && sandboxSuffixCount.value >= 3) return;
+  modPickerSlot.value = modPickerSlot.value === slot ? null : slot;
+  modPickerSearch.value = '';
+}
+
+function handleManualAddMod(fam: WandModFamilyDto, tierNum: number): void {
+  if (manualEditDisabledReason.value || sandboxBusy.value) return;
+  const tierObj = fam.tiers.find((t) => t.tier === tierNum) ?? fam.tiers[0];
+  if (!tierObj) return;
+  const candidate = cloneItem(currentItem.value);
+  const lo = Math.min(tierObj.primary_roll_min, tierObj.primary_roll_max);
+  const hi = Math.max(tierObj.primary_roll_min, tierObj.primary_roll_max);
+  const mid = Math.round((lo + hi) / 2);
+  const meta = deriveManualAffixMeta(fam, tierObj, false);
+  const newAffix: CurrentAffixInput = {
+    mod_group: fam.mod_group,
+    tier: tierObj.tier,
+    roll_class: 0,
+    provenance: meta.provenance,
+    rolled_value: Number.isFinite(mid) ? mid : null,
+    is_crafted: meta.is_crafted,
+    special: 'None',
+    slot: fam.slot,
+  };
+  candidate.affixes.push(newAffix);
+  if (
+    candidate.rarity === 'Normal' &&
+    (meta.provenance === 'Fractured' || meta.provenance === 'Desecrated')
+  ) {
+    candidate.rarity = 'Rare';
+  }
+  candidate.rarity = deriveRarityForAffixes(candidate.rarity, candidate.affixes, props.catalog.families);
+  void commitValidatedManualEdit(
+    candidate,
+    `Ручной мод +T${tierObj.tier}`,
+    `Manual +T${tierObj.tier}`,
+  );
+}
+
+function handleManualCycleTier(line: SimAffixLine): void {
+  if (manualEditDisabledReason.value || sandboxBusy.value) return;
+  const fam = props.catalog.families.find((f) => f.mod_group === line.mod_group);
+  if (!fam || fam.tiers.length <= 1) return;
+  const eligible = fam.tiers
+    .filter((t) => t.ilvl_req <= selectedIlvl.value || t.is_essence_only)
+    .sort((a, b) => a.tier - b.tier);
+  if (eligible.length <= 1) return;
+  const curIdx = eligible.findIndex((t) => t.tier === line.tier);
+  const nextTier = eligible[(curIdx + 1) % eligible.length];
+  if (!nextTier) return;
+  const candidate = cloneItem(currentItem.value);
+  const target = candidate.affixes[line.source_index];
+  if (!target) return;
+  const lo = Math.min(nextTier.primary_roll_min, nextTier.primary_roll_max);
+  const hi = Math.max(nextTier.primary_roll_min, nextTier.primary_roll_max);
+  const meta = deriveManualAffixMeta(fam, nextTier, target.provenance === 'Fractured');
+  target.tier = nextTier.tier;
+  target.rolled_value = Math.round((lo + hi) / 2);
+  target.provenance = meta.provenance;
+  target.is_crafted = meta.is_crafted;
+  target.special = 'None';
+  void commitValidatedManualEdit(
+    candidate,
+    `Тир → T${nextTier.tier}`,
+    `Tier → T${nextTier.tier}`,
+  );
+}
+
+function handleManualToggleFracture(line: SimAffixLine): void {
+  if (manualEditDisabledReason.value || sandboxBusy.value) return;
+  const candidate = cloneItem(currentItem.value);
+  const target = candidate.affixes[line.source_index];
+  if (!target) return;
+  const fam = props.catalog.families.find((f) => f.mod_group === line.mod_group);
+  const tierObj = fam?.tiers.find((t) => t.tier === target.tier);
+  if (target.provenance === 'Fractured') {
+    if (fam && tierObj) {
+      const meta = deriveManualAffixMeta(fam, tierObj, false);
+      target.provenance = meta.provenance;
+      target.is_crafted = meta.is_crafted;
+    } else {
+      target.provenance = 'Normal';
+    }
+  } else {
+    target.provenance = 'Fractured';
+  }
+  void commitValidatedManualEdit(
+    candidate,
+    target.provenance === 'Fractured' ? 'Раскол (вручную)' : 'Снять раскол',
+    target.provenance === 'Fractured' ? 'Manual Fracture' : 'Unfracture',
+  );
+}
+
+function handleManualRemoveMod(line: SimAffixLine): void {
+  if (manualEditDisabledReason.value || sandboxBusy.value) return;
+  const candidate = cloneItem(currentItem.value);
+  if (line.source_index < 0 || line.source_index >= candidate.affixes.length) return;
+  candidate.affixes.splice(line.source_index, 1);
+  candidate.rarity = deriveRarityForAffixes(
+    candidate.rarity,
+    candidate.affixes,
+    props.catalog.families,
+  );
+  void commitValidatedManualEdit(candidate, 'Удалён мод (вручную)', 'Manual Remove Mod');
+}
+
+// ---------------------------------------------------------------------------
+// 1-to-1 PoE 2 Controls (Right-click arm, Shift-spam, Drag > 6px, Ctrl+LMB)
+// ---------------------------------------------------------------------------
+
+function cancelActiveDrag(suppressTrailingClick: boolean): void {
+  const ds = dragState.value;
+  if (ds) {
+    ds.cancelled = true;
+    try {
+      if (ds.sourceEl?.hasPointerCapture(ds.pointerId)) {
+        ds.sourceEl.releasePointerCapture(ds.pointerId);
+      }
+    } catch {
+      // Ignore if synthetic pointer event or element already released capture
+    }
+    if (suppressTrailingClick) {
+      suppressedClickGesture = {
+        id: ds.gestureId,
+        pointerId: ds.pointerId,
+        el: ds.sourceEl,
+      };
+    }
+  }
+  dragState.value = null;
+  dropOverPedestal.value = false;
+  layoutFrozen.value = false;
+}
+
+function disarmCursor(suppressTrailingClick = false): void {
+  cancelActiveDrag(suppressTrailingClick);
+  armedCell.value = null;
+}
+
+function handleCellContextMenu(cell: ResolvedBenchCell, matcher: CellMatcher, ev: MouseEvent): void {
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (pendingUnveil.value !== null || sandboxBusy.value) return;
+  // Special handling for Hinekora's Lock cell: toggle lock target picker instead of arming
+  if (matcher.baseFamily === 'hinekora_lock') {
+    lockPickerOpen.value = !lockPickerOpen.value;
+    return;
+  }
+  if (!cell.legal || !cell.action) {
+    if (cell.disabledReason) pushToast(cell.disabledReason, true);
+    return;
+  }
+  pointerPos.value = { x: ev.clientX, y: ev.clientY };
+  armedCell.value = {
+    matcher,
+    key: cell.key,
+    iconFile: cell.iconFile,
+    nameRu: cell.nameRu,
+    nameEn: cell.nameEn,
+    actionId: cell.action.action_id,
+  };
+}
+
+function handleCellPointerDown(cell: ResolvedBenchCell, matcher: CellMatcher, ev: PointerEvent): void {
+  if (ev.button !== 0) return;
+  suppressedClickGesture = null;
+  if (matcher.baseFamily === 'reveal_well' && pendingUnveil.value !== null) return;
+  if (pendingUnveil.value !== null || sandboxBusy.value) return;
+  if (matcher.baseFamily === 'hinekora_lock') return;
+
+  const target = ev.currentTarget as HTMLElement | null;
+  const gid = nextGestureId++;
+
+  // Ctrl + LMB: instant apply regardless of armed state
+  if (ev.ctrlKey) {
+    ev.preventDefault();
+    suppressedClickGesture = { id: gid, pointerId: ev.pointerId, el: target };
+    if (cell.legal && cell.action) {
+      void executeSandboxStep(cell.action.action_id);
+    } else if (cell.disabledReason) {
+      pushToast(cell.disabledReason, true);
+    }
+    return;
+  }
+
+  // While cursor is armed via RMB, plain LMB on a currency cell switches/disarms on click
+  // and must never start a drag-apply of another cell.
+  if (armedCell.value !== null) return;
+
+  if (!cell.legal || !cell.action) return;
+
+  // Freeze hidden-cell layout during pointer gesture so cells never shift under cursor!
+  layoutFrozen.value = true;
+  pointerPos.value = { x: ev.clientX, y: ev.clientY };
+  try {
+    target?.setPointerCapture(ev.pointerId);
+  } catch {
+    // Ignore if synthetic pointer event
+  }
+  dragState.value = {
+    active: true,
+    dragging: false,
+    cancelled: false,
+    gestureId: gid,
+    pointerId: ev.pointerId,
+    sourceEl: target,
+    startX: ev.clientX,
+    startY: ev.clientY,
+    cell,
+    matcher,
+  };
+}
+
+function isPointOverPedestal(x: number, y: number): boolean {
+  const el = document.elementFromPoint(x, y);
+  return Boolean(el && pedestalRef.value && (el === pedestalRef.value || pedestalRef.value.contains(el)));
+}
+
+function handleCellPointerMove(ev: PointerEvent): void {
+  const ds = dragState.value;
+  if (!ds || !ds.active || ds.cancelled || ds.pointerId !== ev.pointerId) return;
+  pointerPos.value = { x: ev.clientX, y: ev.clientY };
+  if (!ds.dragging) {
+    const dx = ev.clientX - ds.startX;
+    const dy = ev.clientY - ds.startY;
+    if (Math.hypot(dx, dy) > 6) {
+      ds.dragging = true;
+    }
+  }
+  if (ds.dragging) {
+    dropOverPedestal.value = isPointOverPedestal(ev.clientX, ev.clientY);
+  }
+}
+
+function handleCellPointerUp(ev: PointerEvent): void {
+  const ds = dragState.value;
+  if (!ds || !ds.active || ds.pointerId !== ev.pointerId) return;
+  const target = ds.sourceEl ?? (ev.currentTarget as HTMLElement | null);
+  try {
+    if (target?.hasPointerCapture(ev.pointerId)) {
+      target.releasePointerCapture(ev.pointerId);
+    }
+  } catch {
+    // Ignore
+  }
+  const wasDragging = ds.dragging;
+  const wasCancelled = ds.cancelled;
+  const gid = ds.gestureId;
+  const overPed = !wasCancelled && wasDragging && isPointOverPedestal(ev.clientX, ev.clientY);
+  const act = ds.cell.action;
+  dragState.value = null;
+  dropOverPedestal.value = false;
+  layoutFrozen.value = false;
+
+  if (wasDragging || wasCancelled) {
+    suppressedClickGesture = { id: gid, pointerId: ev.pointerId, el: target };
+    scheduleClearSuppressedClick(gid);
+    if (overPed && act && ds.cell.legal) {
+      void executeSandboxStep(act.action_id);
+    }
+  }
+}
+
+function handleCellPointerCancel(): void {
+  cancelActiveDrag(true);
+}
+
+function handleGlobalPointerEnd(ev: PointerEvent): void {
+  if (suppressedClickGesture && suppressedClickGesture.pointerId === ev.pointerId) {
+    scheduleClearSuppressedClick(suppressedClickGesture.id);
+  }
+}
+
+function handleCellClick(cell: ResolvedBenchCell, matcher: CellMatcher, ev?: MouseEvent): void {
+  if (suppressedClickGesture) {
+    const isPointerClick = !ev || ev.detail > 0;
+    const matchesTarget =
+      !suppressedClickGesture.el ||
+      !ev?.currentTarget ||
+      suppressedClickGesture.el === ev.currentTarget;
+    if (isPointerClick && matchesTarget) {
+      suppressedClickGesture = null;
+      return;
+    }
+  }
+
+  // Clicking Reveal at Well of Souls while a collapsed Well transaction is open reopens it!
+  if (matcher.baseFamily === 'reveal_well' && pendingUnveil.value !== null) {
+    wellPanelCollapsed.value = false;
+    return;
+  }
+
+  if (pendingUnveil.value !== null || sandboxBusy.value) return;
+
+  // When cursor is armed via RMB, plain LMB on a currency cell switches/re-arms or disarms
+  // instead of silently applying that cell (Ctrl+LMB applies directly via pointerdown).
+  if (armedCell.value !== null) {
+    if (matcher.baseFamily === 'hinekora_lock' || armedCell.value.key === cell.key) {
+      disarmCursor();
+      return;
+    }
+    if (!cell.legal || !cell.action) {
+      disarmCursor();
+      if (cell.disabledReason) pushToast(cell.disabledReason, true);
+      return;
+    }
+    if (ev) pointerPos.value = { x: ev.clientX, y: ev.clientY };
+    armedCell.value = {
+      matcher,
+      key: cell.key,
+      iconFile: cell.iconFile,
+      nameRu: cell.nameRu,
+      nameEn: cell.nameEn,
+      actionId: cell.action.action_id,
+    };
+    return;
+  }
+
+  if (matcher.baseFamily === 'hinekora_lock') {
+    if (!cell.legal) {
+      if (cell.disabledReason) pushToast(cell.disabledReason, true);
+      return;
+    }
+    const legalLocks = hinekoraLockActions.value.filter((a) => a.legal);
+    if (legalLocks.length === 1 && legalLocks[0]) {
+      void executeSandboxStep(legalLocks[0].action_id);
+    } else {
+      lockPickerOpen.value = !lockPickerOpen.value;
+    }
+    return;
+  }
+  if (!cell.legal || !cell.action) {
+    if (cell.disabledReason) pushToast(cell.disabledReason, true);
+    return;
+  }
+  void executeSandboxStep(cell.action.action_id);
+}
+
+function handlePedestalClick(ev: MouseEvent): void {
+  if (!armedCell.value || sandboxBusy.value || pendingUnveil.value !== null) return;
+  ev.preventDefault();
+  void executeSandboxStep(armedCell.value.actionId, {
+    keepArmedShift: ev.shiftKey,
+  });
+}
+
+function handleNonCellContextMenu(ev: MouseEvent): void {
+  if (armedCell.value) {
+    ev.preventDefault();
+    disarmCursor();
+  }
+}
+
+function handleGlobalPointerMove(ev: PointerEvent): void {
+  if (!armedCell.value && !dragState.value?.dragging) return;
+  pointerPos.value = { x: ev.clientX, y: ev.clientY };
+}
+
+function isEditableElement(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  const tag = el.tagName;
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    el.isContentEditable
+  );
+}
+
+function handleGlobalKeyDown(ev: KeyboardEvent): void {
+  if (!props.active || subMode.value !== 'sandbox') return;
+
+  if (ev.key === 'Escape') {
+    if (armedCell.value || dragState.value) {
+      disarmCursor(true);
+      ev.preventDefault();
+    } else if (modPickerSlot.value) {
+      modPickerSlot.value = null;
+      ev.preventDefault();
+    } else if (costPopoverOpen.value) {
+      costPopoverOpen.value = false;
+      ev.preventDefault();
+    } else if (lockPickerOpen.value) {
+      lockPickerOpen.value = false;
+      ev.preventDefault();
+    }
+    return;
+  }
+
+  if (isEditableElement(ev.target)) return;
+
+  if ((ev.ctrlKey || ev.metaKey) && !ev.altKey) {
+    const k = ev.key.toLowerCase();
+    if (k === 'z' && !ev.shiftKey) {
+      if (canUndo.value) {
+        ev.preventDefault();
+        handleUndoStep();
+      }
+    } else if (k === 'y' || (k === 'z' && ev.shiftKey)) {
+      if (canRedo.value) {
+        ev.preventDefault();
+        handleRedoStep();
+      }
+    }
+  }
+}
+
+function handleGlobalCopy(ev: ClipboardEvent): void {
+  if (!props.active || subMode.value !== 'sandbox') return;
+  if (isEditableElement(ev.target)) return;
+  const sel = window.getSelection()?.toString();
+  if (sel && sel.length > 0) return;
+
+  const exported = formatPoe2ItemClipboard(
+    currentItem.value,
+    affixLines.value,
+    sandboxBaseDto.value,
+    props.catalog,
+  );
+  if (!exported.ok) {
+    ev.preventDefault();
+    pushToast(exported.reasonRu, true);
+    return;
+  }
+  if (ev.clipboardData) {
+    ev.preventDefault();
+    ev.clipboardData.setData('text/plain', exported.text);
+    pushToast('Предмет скопирован в буфер (формат PoE 2)');
+  }
+}
+
+async function handleGlobalPaste(ev: ClipboardEvent): Promise<void> {
+  if (!props.active || subMode.value !== 'sandbox') return;
+  if (isEditableElement(ev.target)) return;
+  if (pendingUnveil.value !== null || sandboxBusy.value) return;
+
+  const text = ev.clipboardData?.getData('text/plain')?.trim() ?? '';
+  if (!text) return;
+  if (!/(?:^|\n)(?:Rarity:|Редкость:)/i.test(text)) return;
+
+  ev.preventDefault();
+  if (actionsAbort) {
+    actionsAbort.abort();
+    actionsAbort = null;
+    sandboxLoading.value = false;
+  }
+  const myRevision = bumpSandboxRevision();
+  sandboxPasting.value = true;
+  try {
+    const parsed = await api.parseClipboard(text);
+    if (myRevision !== sandboxRevision) return;
+    if (!parsed.can_use_as_start || !parsed.starting_item) {
+      pushToast(parsed.block_reason || 'Не удалось распознать предмет из буфера.', true);
+      return;
+    }
+    const activeClass = props.catalog.item_class_id;
+    if (
+      activeClass &&
+      parsed.detected_item_class &&
+      parsed.detected_item_class !== activeClass
+    ) {
+      pushToast(
+        `Класс предмета в буфере (${parsed.detected_item_class}) не совпадает с текущим (${activeClass}).`,
+        true,
+      );
+      return;
+    }
+    const matchedBaseId =
+      parsed.matched_base_id ??
+      parsed.starting_item.base_id ??
+      selectedBaseId.value;
+    if (!props.catalog.bases.some((b) => b.base_id === matchedBaseId)) {
+      pushToast('База предмета из буфера не найдена в текущем каталоге.', true);
+      return;
+    }
+
+    const beforeLines = cloneAffixLines(affixLines.value);
+    const nextItem: CurrentItemInput = {
+      ...cloneItem(parsed.starting_item),
+      base_id: matchedBaseId,
+      ilvl: parsed.starting_item.ilvl ?? parsed.parsed.item_level ?? selectedIlvl.value,
+      // Explicitly preserve augment_socket_slots!
+      ...(parsed.starting_item.augment_socket_slots
+        ? { augment_socket_slots: [...parsed.starting_item.augment_socket_slots] }
+        : {}),
+    };
+
+    // Validate on backend before committing
+    const resp = await api.simulatorActions(buildSandboxCommonPayload(nextItem));
+    if (myRevision !== sandboxRevision) return;
+    disarmCursor();
+    activeLockPreviews.value = [];
+    selectedBaseId.value = matchedBaseId;
+    selectedIlvl.value = nextItem.ilvl ?? selectedIlvl.value;
+    currentItem.value = nextItem;
+    sandboxActions.value = resp.actions;
+    affixLines.value = resp.affix_lines;
+    sandboxGoalAchieved.value = resp.goal_achieved;
+    actionsStale.value = false;
+    commitHistoryEntry({
+      actionId: 'clipboard_paste',
+      actionLabelRu: 'Импорт Ctrl+V',
+      actionLabelEn: 'Paste Ctrl+V',
+      icons: sandboxBaseDto.value?.icon_file ? [sandboxBaseDto.value.icon_file] : [],
+      beforeLines,
+      afterLines: resp.affix_lines,
+      stepCostEx: 0,
+      overrideDiffRu: `${parsed.matched_base_name_ru || parsed.parsed.base_type} (ilvl ${selectedIlvl.value})`,
+      overrideDiffEn: `${parsed.matched_base_name_en || parsed.parsed.base_type} (ilvl ${selectedIlvl.value})`,
+      overrideTone: 'good',
+    });
+    pushToast('Предмет загружен из буфера (Ctrl+V)');
+  } catch (err) {
+    if (myRevision !== sandboxRevision) return;
+    pushToast(errorText(err, 'Ошибка разбора предмета из буфера.'), true);
+  } finally {
+    if (myRevision === sandboxRevision) sandboxPasting.value = false;
+  }
+}
+
+function lockActionDisplayName(actionId: string): string {
+  const found = sandboxActions.value.find((a) => a.action_id === actionId);
+  return found ? formatLabel(found.name_en, found.name_ru, langLabelMode.value) : actionId;
+}
+
+const langLabelMode = computed(() => props.lang);
+
+function handleGlobalContextMenu(ev: MouseEvent): void {
+  if (!props.active || subMode.value !== 'sandbox') return;
+  if (armedCell.value) {
+    ev.preventDefault();
+    disarmCursor();
+  }
+}
+
+function handleGlobalPointerDown(ev: PointerEvent): void {
+  if (!props.active || subMode.value !== 'sandbox') return;
+  if (costPopoverOpen.value && ev.target instanceof HTMLElement && !ev.target.closest('.cost-wrap')) {
+    costPopoverOpen.value = false;
+  }
+}
+
+function handleGlobalBlur(): void {
+  if (!props.active || subMode.value !== 'sandbox') return;
+  disarmCursor(true);
+}
+
+function handleCopyButtonClick(): void {
+  const exported = formatPoe2ItemClipboard(
+    currentItem.value,
+    affixLines.value,
+    sandboxBaseDto.value,
+    props.catalog,
+  );
+  if (!exported.ok) {
+    pushToast(exported.reasonRu, true);
+    return;
+  }
+  if (navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText(exported.text).then(
+      () => pushToast('Предмет скопирован в буфер (формат PoE 2)'),
+      () => pushToast('Не удалось записать в буфер обмена', true),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mode 2: Strategy Auto-Tester state & playback (100% intact)
 // ---------------------------------------------------------------------------
 
 const seedInput = ref('');
@@ -826,7 +2863,9 @@ let playTimer: ReturnType<typeof setInterval> | null = null;
 const strategyDivRate = computed(() =>
   simResult.value && simResult.value.divine_to_exalted > 0
     ? simResult.value.divine_to_exalted
-    : effectiveDivRate.value,
+    : effectiveDivRate.value > 0
+      ? effectiveDivRate.value
+      : 120,
 );
 
 const singleTrace = computed(() => simResult.value?.single_trace ?? null);
@@ -843,7 +2882,14 @@ const currentTraceStep = computed<SimTraceStep | null>(() => {
 const simBaseDto = computed(() => baseById(simResult.value?.base_id));
 
 function deltaPct(actual: number, theoretical: number | null): number | null {
-  if (theoretical == null || !Number.isFinite(actual) || !Number.isFinite(theoretical) || theoretical <= 1e-9) return null;
+  if (
+    theoretical == null ||
+    !Number.isFinite(actual) ||
+    !Number.isFinite(theoretical) ||
+    theoretical <= 1e-9
+  ) {
+    return null;
+  }
   return ((actual - theoretical) / theoretical) * 100;
 }
 
@@ -937,7 +2983,10 @@ function parseSeedInput(): { ok: true; value: string | null } | { ok: false; err
   const trimmed = seedInput.value.trim();
   if (!trimmed) return { ok: true, value: null };
   if (!/^\d+$/.test(trimmed)) {
-    return { ok: false, error: 'Seed должен быть неотрицательным целым числом (u64), например 12345.' };
+    return {
+      ok: false,
+      error: 'Seed должен быть неотрицательным целым числом (u64), например 12345.',
+    };
   }
   return { ok: true, value: trimmed };
 }
@@ -949,7 +2998,9 @@ async function stopSampling(): Promise<void> {
   strategyError.value = null;
   try {
     if (await api.stopSampling(id)) return;
-    if (samplingId.value === id) strategyError.value = 'Не удалось остановить серию. Повторите попытку.';
+    if (samplingId.value === id) {
+      strategyError.value = 'Не удалось остановить серию. Повторите попытку.';
+    }
   } catch (err) {
     if (samplingId.value === id) strategyError.value = errorText(err, 'Ошибка остановки серии.');
   }
@@ -957,7 +3008,9 @@ async function stopSampling(): Promise<void> {
 }
 
 function cancelStrategyTest(): void {
-  if (samplingId.value && !stopping.value) void api.stopSampling(samplingId.value).catch(() => {});
+  if (samplingId.value && !stopping.value) {
+    void api.stopSampling(samplingId.value).catch(() => {});
+  }
   samplingId.value = null;
   strategyAbort?.abort();
   strategyAbort = null;
@@ -1038,7 +3091,7 @@ async function runStrategyTest(mode: SimStrategyMode): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
-// Watchers & lifecycle cleanup
+// Watchers & Lifecycle
 // ---------------------------------------------------------------------------
 
 watch(
@@ -1049,16 +3102,45 @@ watch(
 );
 
 watch(
+  () => [props.active, subMode.value] as const,
+  ([isActive, mode]) => {
+    if (!isActive || mode !== 'sandbox') {
+      disarmCursor();
+      costPopoverOpen.value = false;
+      lockPickerOpen.value = false;
+    }
+  },
+);
+
+watch(
   () => props.catalog.item_class_id,
   () => {
+    if (stepAbort) {
+      stepAbort.abort();
+      stepAbort = null;
+    }
+    if (actionsAbort) {
+      actionsAbort.abort();
+      actionsAbort = null;
+      sandboxLoading.value = false;
+    }
+    sandboxStepping.value = false;
+    manualEditing.value = false;
+    sandboxPasting.value = false;
+    bumpSandboxRevision();
+    clearWellTransaction();
+    disarmCursor();
     selectedBaseId.value = defaultBaseId();
     selectedIlvl.value = defaultIlvl();
-    pendingUnveil.value = null;
-    undoStack.value = [];
-    sandboxSpentEx.value = 0;
-    sandboxStepCount.value = 0;
-    sandboxLog.value = [];
+    activeLockPreviews.value = [];
+    lockPickerOpen.value = false;
+    modPickerSlot.value = null;
+    activeOmens.value = new Set();
     currentItem.value = makeCleanWhiteItem(selectedBaseId.value, selectedIlvl.value);
+    affixLines.value = [];
+    sandboxGoalAchieved.value = false;
+    history.value = [];
+    historyIndex.value = 0;
     void refreshSandboxActions();
   },
 );
@@ -1071,19 +3153,7 @@ watch(
       rp: props.solveRequest?.rule_profile ?? null,
       al: props.solveRequest?.allow_legacy_omens ?? false,
       ah: props.solveRequest?.allow_homogenising ?? false,
-      as: props.solveRequest?.allow_astrids_creativity ?? false,
-      aw: props.solveRequest?.allow_whittling ?? true,
       afw: props.solveRequest?.allow_forgemark_whittling ?? false,
-      af: props.solveRequest?.allow_fracturing ?? true,
-      ad: props.solveRequest?.allow_desecration ?? true,
-      ae: props.solveRequest?.allow_essences ?? true,
-      aa: props.solveRequest?.allow_alloys ?? true,
-      ac: props.solveRequest?.allow_catalysing ?? true,
-      hl: props.solveRequest?.allow_hinekora_lock ?? true,
-      ap: props.solveRequest?.allow_putrefaction ?? false,
-      sn: props.solveRequest?.allow_sanctification ?? false,
-      av: props.solveRequest?.allow_vaal ?? false,
-      kb: props.solveRequest?.keep_base ?? false,
       wb: props.solveRequest?.white_base_price_ex ?? null,
     }),
   () => {
@@ -1092,14 +3162,37 @@ watch(
 );
 
 onMounted(() => {
+  window.addEventListener('keydown', handleGlobalKeyDown);
+  window.addEventListener('copy', handleGlobalCopy);
+  window.addEventListener('paste', handleGlobalPaste);
+  window.addEventListener('blur', handleGlobalBlur);
+  window.addEventListener('pointermove', handleGlobalPointerMove);
+  window.addEventListener('pointerup', handleGlobalPointerEnd);
+  window.addEventListener('pointercancel', handleGlobalPointerEnd);
+  window.addEventListener('contextmenu', handleGlobalContextMenu);
+  window.addEventListener('pointerdown', handleGlobalPointerDown);
   void refreshSandboxActions();
 });
 
 onBeforeUnmount(() => {
+  bumpSandboxRevision();
+  window.removeEventListener('keydown', handleGlobalKeyDown);
+  window.removeEventListener('copy', handleGlobalCopy);
+  window.removeEventListener('paste', handleGlobalPaste);
+  window.removeEventListener('blur', handleGlobalBlur);
+  window.removeEventListener('pointermove', handleGlobalPointerMove);
+  window.removeEventListener('pointerup', handleGlobalPointerEnd);
+  window.removeEventListener('pointercancel', handleGlobalPointerEnd);
+  window.removeEventListener('contextmenu', handleGlobalContextMenu);
+  window.removeEventListener('pointerdown', handleGlobalPointerDown);
   stopPlayback();
+  if (pedestalFlashTimer) clearTimeout(pedestalFlashTimer);
+  if (baseFadeTimer) clearTimeout(baseFadeTimer);
+  if (suppressClearTimer) clearTimeout(suppressClearTimer);
   if (actionsAbort) {
     actionsAbort.abort();
     actionsAbort = null;
+    sandboxLoading.value = false;
   }
   if (stepAbort) {
     stepAbort.abort();
@@ -1110,7 +3203,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="sim-root">
+  <div class="sim-root" @contextmenu="handleNonCellContextMenu">
     <!-- Top Sub-Mode Switcher -->
     <div class="sim-mode-bar panel">
       <div class="sim-mode-tabs">
@@ -1130,7 +3223,7 @@ onBeforeUnmount(() => {
               d="M9 3h6M10 3v5.5L5.2 17a2.5 2.5 0 0 0 2.2 3.7h9.2a2.5 2.5 0 0 0 2.2-3.7L14 8.5V3M7.5 14h9"
             />
           </svg>
-          Ручная песочница
+          Верстак крафта (Песочница)
         </button>
         <button
           type="button"
@@ -1156,33 +3249,1398 @@ onBeforeUnmount(() => {
         <span class="pill">
           Класс:
           <strong>
-            {{ formatLabel(catalog.item_class_name_en || 'Wand', catalog.item_class_name_ru || 'Жезлы', lang) }}
+            {{
+              formatLabel(
+                catalog.item_class_name_en || 'Wand',
+                catalog.item_class_name_ru || 'Жезлы',
+                lang,
+              )
+            }}
           </strong>
         </span>
         <span v-if="hasGoal" class="pill live">
           Цель: <strong>{{ goalSummaryCount }} мод(ов)</strong>
         </span>
-        <span v-else class="pill">Цель не задана (свободный крафт)</span>
+        <span v-else class="pill">Свободный крафт</span>
       </div>
     </div>
 
     <!-- =================================================================== -->
-    <!-- MODE 1: MANUAL CRAFT SANDBOX                                        -->
+    <!-- MODE 1: AUTHENTIC POE 2 CRAFTING BENCH SANDBOX                      -->
     <!-- =================================================================== -->
-    <div v-if="subMode === 'sandbox'" class="sim-sandbox-body">
-      <!-- Left column: Item card + controls + totals + log -->
-      <aside class="sim-left-col">
-        <!-- Goal Achieved Celebratory Banner -->
-        <div v-if="sandboxGoalAchieved" class="sim-goal-banner">
-          <div class="sim-goal-title">✓ ЦЕЛЬ ДОСТИГНУТА!</div>
-          <div class="sim-goal-sub">
-            Потрачено <strong class="mono">{{ formatCost(sandboxSpentEx, activeSandboxDivRate) }}</strong>
-            за <strong class="mono">{{ sandboxStepCount }}</strong> шаг(ов)
+    <div v-if="subMode === 'sandbox'" class="bench-shell">
+      <!-- TOP BENCH CONTROL BAR -->
+      <header class="bench-topbar">
+        <div class="bench-topbar-group">
+          <label
+            class="ctrl-group"
+            :title="
+              isLocked
+                ? 'Смена базы недоступна при активном предвидении Хинекоры'
+                : 'Выбор базы предмета'
+            "
+          >
+            <span class="ctrl-label">База</span>
+            <select
+              v-model.number="selectedBaseId"
+              class="ctrl-select"
+              :disabled="sandboxBusy || pendingUnveil !== null || isLocked"
+              @change="handleBaseChange"
+            >
+              <option v-for="b in catalog.bases" :key="b.base_id" :value="b.base_id">
+                {{ formatLabel(b.name_en, b.name_ru, lang) }}
+              </option>
+            </select>
+          </label>
+
+          <label
+            class="ctrl-group"
+            :title="
+              isLocked
+                ? 'Смена iLvl недоступна при активном предвидении Хинекоры'
+                : 'Уровень предмета (1–100)'
+            "
+          >
+            <span class="ctrl-label">iLvl</span>
+            <input
+              v-model.number="selectedIlvl"
+              class="ctrl-num"
+              type="number"
+              min="1"
+              max="100"
+              :disabled="sandboxBusy || pendingUnveil !== null || isLocked"
+              @change="handleBaseOrIlvlChange()"
+            />
+          </label>
+
+          <div class="rarity-badge" :class="currentItem.rarity.toLowerCase()">
+            <span class="rarity-dot" />
+            <span>{{ rarityLabelRu(currentItem.rarity) }}</span>
           </div>
+
+          <button
+            v-if="solveRequest"
+            type="button"
+            class="bench-btn"
+            :disabled="sandboxBusy || pendingUnveil !== null"
+            title="Загрузить стартовый предмет цели или чистую целевую базу и ilvl"
+            @click="handleCopyGoalStart"
+          >
+            Скопировать цель
+          </button>
         </div>
 
-        <!-- Simulated PoE 2 Item Card -->
-        <div class="poe-tooltip sim-item-card" :class="rarityFrameClass(currentItem.rarity)">
+        <div class="bench-topbar-group">
+          <div class="unavail-toggle" role="group" aria-label="Отображение недоступных сфер">
+            <button
+              type="button"
+              :class="{ active: unavailableMode === 'dim' }"
+              @click="unavailableMode = 'dim'"
+            >
+              Приглушать недоступные
+            </button>
+            <button
+              type="button"
+              :class="{ active: unavailableMode === 'hide' }"
+              @click="unavailableMode = 'hide'"
+            >
+              Скрывать недоступные
+            </button>
+          </div>
+
+          <button
+            type="button"
+            class="bench-btn"
+            :disabled="!canUndo"
+            title="Отменить (Ctrl+Z)"
+            @click="handleUndoStep"
+          >
+            ↩
+          </button>
+          <button
+            type="button"
+            class="bench-btn"
+            :disabled="!canRedo"
+            title="Повторить (Ctrl+Y)"
+            @click="handleRedoStep"
+          >
+            ↪
+          </button>
+          <button
+            type="button"
+            class="bench-btn"
+            title="Скопировать предмет в формате PoE 2 (Ctrl+C)"
+            @click="handleCopyButtonClick"
+          >
+            Ctrl+C
+          </button>
+          <button
+            type="button"
+            class="bench-btn bench-btn--danger"
+            :disabled="sandboxBusy"
+            title="Сбросить до чистой белой базы"
+            @click="handleResetWhiteBase"
+          >
+            ↺ Сбросить
+          </button>
+
+          <!-- Cost KPI Pill + Popover -->
+          <div class="cost-wrap">
+            <button
+              type="button"
+              class="cost-pill"
+              :aria-expanded="costPopoverOpen"
+              @click="costPopoverOpen = !costPopoverOpen"
+            >
+              <span v-if="activeSandboxDivRate > 0" class="div-val">
+                {{ (sandboxSpentEx / activeSandboxDivRate).toFixed(2) }} Div
+              </span>
+              <span class="ex-val">
+                {{ activeSandboxDivRate > 0 ? '· ' : '' }}{{ sandboxSpentEx.toFixed(1) }} Ex
+              </span>
+              <span class="cost-step-cnt">({{ sandboxStepCount }})</span>
+            </button>
+
+            <div v-if="costPopoverOpen" class="cost-popover" role="dialog" aria-label="Затраты на крафт">
+              <div class="cost-pop-hdr">
+                <span class="cost-pop-title">Затраты на крафт</span>
+                <span v-if="activeSandboxDivRate > 0" class="cost-pop-rate">
+                  1 Div = {{ activeSandboxDivRate.toFixed(1) }} Ex
+                </span>
+              </div>
+              <div v-if="!costBreakdownRows.length" class="muted" style="font-size: 12px; padding: 6px 0">
+                Валюта ещё не потрачена.
+              </div>
+              <div v-else class="cost-list">
+                <div v-for="row in costBreakdownRows" :key="row.key" class="cost-row">
+                  <GameIcon
+                    :icon-file="row.iconFile"
+                    :alt="row.labelEn"
+                    :size="20"
+                    :kind="iconKindForFile(row.iconFile, row.key)"
+                  />
+                  <span class="cost-row-name">{{ formatLabel(row.labelEn, row.labelRu, lang) }}</span>
+                  <span class="cost-row-qty">×{{ row.qty }}</span>
+                  <span class="cost-row-sum">
+                    {{
+                      activeSandboxDivRate > 0
+                        ? formatDivShort(row.costEx, activeSandboxDivRate)
+                        : `${row.costEx.toFixed(1)} Ex`
+                    }}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- Error Alert -->
+      <div v-if="sandboxError" class="alert alert-error row-between bench-alert">
+        <span>{{ sandboxError }}</span>
+        <div class="row-wrap" style="gap: 6px">
+          <button
+            v-if="actionsStale && !sandboxLoading"
+            type="button"
+            class="btn btn-sm"
+            @click="refreshSandboxActions()"
+          >
+            Повторить
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            aria-label="Закрыть ошибку"
+            @click="sandboxError = null"
+          >
+            ×
+          </button>
+        </div>
+      </div>
+
+      <!-- MAIN 2-COLUMN WORKSPACE -->
+      <div class="bench-workspace">
+        <!-- LEFT / CENTER (~60%): SYMMETRIC CRAFTING BENCH -->
+        <section class="panel bench-panel" aria-label="Верстак крафта">
+          <!-- Sub-Tabs Row -->
+          <div class="bench-tabs-row">
+            <div class="bench-tabs" role="tablist">
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: activeBenchTab === 'orbs' }"
+                role="tab"
+                :aria-selected="activeBenchTab === 'orbs'"
+                @click="activeBenchTab = 'orbs'"
+              >
+                Сферы <span class="tab-count">{{ tabCounts.orbs }}</span>
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: activeBenchTab === 'essences' }"
+                role="tab"
+                :aria-selected="activeBenchTab === 'essences'"
+                @click="activeBenchTab = 'essences'"
+              >
+                Эссенции и Сплавы <span class="tab-count">{{ tabCounts.essences }}</span>
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: activeBenchTab === 'runes' }"
+                role="tab"
+                :aria-selected="activeBenchTab === 'runes'"
+                @click="activeBenchTab = 'runes'"
+              >
+                Руны и Клейма <span class="tab-count">{{ tabCounts.runes }}</span>
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: activeBenchTab === 'bones' }"
+                role="tab"
+                :aria-selected="activeBenchTab === 'bones'"
+                @click="activeBenchTab = 'bones'"
+              >
+                Кости (Бездна) <span class="tab-count">{{ tabCounts.bones }}</span>
+              </button>
+              <button
+                type="button"
+                class="tab-btn"
+                :class="{ active: activeBenchTab === 'catalysts' }"
+                role="tab"
+                :aria-selected="activeBenchTab === 'catalysts'"
+                @click="activeBenchTab = 'catalysts'"
+              >
+                Катализаторы <span class="tab-count">{{ tabCounts.catalysts }}</span>
+              </button>
+            </div>
+
+            <div
+              v-if="activeBenchTab === 'essences' || activeBenchTab === 'runes'"
+              class="bench-search-wrap"
+            >
+              <input
+                v-model="benchSearch"
+                type="search"
+                :placeholder="
+                  activeBenchTab === 'essences'
+                    ? 'Поиск эссенции / сплава (RU/EN)...'
+                    : 'Поиск клейма / мода...'
+                "
+              />
+            </div>
+
+            <span v-else-if="sandboxLoading || sandboxStepping" class="pill syncing">
+              <span class="sync-dot" />
+              <span>{{ sandboxStepping ? 'Применение…' : 'Обновление…' }}</span>
+            </span>
+          </div>
+
+          <!-- ACTIVE OMENS & HINEKORA'S LOCK STRIP -->
+          <div class="active-omens-strip" aria-live="polite">
+            <template v-if="isLocked">
+              <span class="lock-banner">
+                <GameIcon
+                  :icon-file="rightWingSpecialCells.lock.cell.iconFile"
+                  alt="Hinekora's Lock"
+                  :size="18"
+                  kind="currency"
+                />
+                <span>Предвидение Хинекоры активно</span>
+              </span>
+              <button
+                v-for="la in hinekoraLockActions"
+                :key="la.action_id"
+                type="button"
+                class="lock-preview-pill"
+                :disabled="!la.legal || sandboxBusy"
+                :title="la.disabled_reason || 'Бесплатный предпросмотр исхода (0 Ex)'"
+                @click="executeSandboxStep(la.action_id)"
+              >
+                {{ formatLabel(la.name_en, la.name_ru, lang).replace(/^Прядь Хинекоры\s*\+\s*/i, '').replace(/^Hinekora's Lock\s*\+\s*/i, '') }}
+                <span class="lock-free-tag">0 Ex</span>
+              </button>
+              <button
+                v-if="lockResetAction"
+                type="button"
+                class="lock-reset-pill"
+                :disabled="!lockResetAction.legal || sandboxBusy"
+                @click="executeSandboxStep(lockResetAction.action_id)"
+              >
+                Сбросить ({{ formatCompactCellPrice(lockResetAction.cost_ex, activeSandboxDivRate) }})
+              </button>
+            </template>
+
+            <template v-for="om in activeOmenDefs" :key="`pill-${om.id}`">
+              <span class="active-omen-chip">
+                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="16" kind="omen" />
+                <span>{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
+                <button
+                  type="button"
+                  :aria-label="`Снять ${om.shortRu}`"
+                  @click="handleToggleOmen(om.id)"
+                >
+                  ×
+                </button>
+              </span>
+            </template>
+
+            <span v-if="!isLocked && !activeOmenDefs.length" class="active-omens-empty">
+              Активные предзнаменования: нет · ПКМ по сфере — взять на курсор (Shift+ЛКМ по алтарю — серия)
+            </span>
+          </div>
+
+          <!-- Hinekora's Lock Target Chooser (when Lock clicked on Right Wing while unlocked) -->
+          <div v-if="lockPickerOpen && !isLocked" class="lock-chooser-card">
+            <div class="lock-chooser-hdr">
+              <span>Выберите сферу для предвидения Прядью Хинекоры</span>
+              <button type="button" class="mod-picker-close" @click="lockPickerOpen = false">×</button>
+            </div>
+            <div class="lock-chooser-list">
+              <button
+                v-for="la in hinekoraLockActions"
+                :key="`pick-${la.action_id}`"
+                type="button"
+                class="lock-preview-pill"
+                :disabled="!la.legal || sandboxBusy"
+                :title="la.disabled_reason || ''"
+                @click="executeSandboxStep(la.action_id)"
+              >
+                <span>{{ formatLabel(la.name_en, la.name_ru, lang) }}</span>
+                <span class="lock-cost-tag">{{ formatCompactCellPrice(la.cost_ex, activeSandboxDivRate) }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Interactive Lock Foresight Preview Card (from SimStepResponse.lock_previews) -->
+          <div v-if="isLocked && activeLockPreviews.length" class="lock-foresight-card">
+            <div v-for="lp in activeLockPreviews" :key="`lp-${lp.action_id}`" class="lock-foresight-item">
+              <div class="lock-foresight-hdr">
+                <div class="row-wrap" style="gap: 6px">
+                  <span class="lock-foresight-title">Исход: {{ lockActionDisplayName(lp.action_id) }}</span>
+                  <span class="rarity-badge rarity-badge--sm" :class="lp.item.rarity.toLowerCase()">
+                    {{ rarityLabelRu(lp.item.rarity) }}
+                  </span>
+                  <span v-if="lp.goal_achieved" class="badge badge-ok">✓ Цель достигнута!</span>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  :disabled="sandboxBusy"
+                  @click="executeSandboxStep(lp.action_id)"
+                >
+                  Применить этот шаг
+                </button>
+              </div>
+              <div class="lock-foresight-diff">
+                {{ computeAffixDiff(affixLines, lp.affix_lines, lang)[lang === 'en' ? 'summaryEn' : 'summaryRu'] }}
+              </div>
+              <div class="lock-foresight-mods">
+                <span
+                  v-for="(ml, mi) in lp.affix_lines"
+                  :key="`lpm-${mi}-${ml.mod_group}`"
+                  class="lock-mod-pill"
+                  :class="{ 'is-goal': ml.matches_goal }"
+                >
+                  {{ ml.slot === 'Prefix' ? 'П' : 'С' }} {{ affixTierBadge(ml) }}
+                  {{ formatLabel(ml.label_en, ml.label_ru, lang) }}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <!-- THREE-PART SYMMETRIC STAGE (Center Pedestal NEVER shifts across tabs!) -->
+          <div class="bench-stage">
+            <!-- LEFT WING -->
+            <div class="wing wing-left">
+              <!-- TAB 1: ORBS (5x3 Matrix) -->
+              <template v-if="activeBenchTab === 'orbs'">
+                <div class="wing-header">
+                  <span>Базовые сферы · 3 тира</span>
+                  <span>Обыч. · Вел. · Сов.</span>
+                </div>
+                <div class="matrix-grid">
+                  <div />
+                  <div class="matrix-col-hdr">Обыч.</div>
+                  <div class="matrix-col-hdr t2">Вел.</div>
+                  <div class="matrix-col-hdr t3">Сов.</div>
+                  <template v-for="row in orbMatrixRows" :key="row.family">
+                    <div class="matrix-row-lbl">
+                      {{ lang === 'en' ? row.labelEn : row.labelRu }}
+                      <small>{{ lang === 'en' ? row.subEn : row.subRu }}</small>
+                    </div>
+                    <button
+                      v-for="entry in row.cells"
+                      :key="entry.cell.key"
+                      type="button"
+                      class="orb-cell"
+                      :class="[
+                        `tier-${entry.tier}`,
+                        cellHiddenClass(entry.cell),
+                        {
+                          armed: armedCell?.key === entry.cell.key,
+                          'dragging-src': dragState?.dragging && dragState.cell.key === entry.cell.key,
+                        },
+                      ]"
+                      :aria-label="formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang)"
+                      @mouseenter="hoveredCell = entry.cell"
+                      @mouseleave="hoveredCell = null"
+                      @focus="hoveredCell = entry.cell"
+                      @blur="hoveredCell = null"
+                      @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
+                      @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
+                      @pointermove="handleCellPointerMove"
+                      @pointerup="handleCellPointerUp"
+                      @pointercancel="handleCellPointerCancel"
+                      @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                    >
+                      <span class="orb-tier-badge" :class="`t${entry.tier}`">
+                        {{ entry.tier === 1 ? 'I' : entry.tier === 2 ? 'II' : 'III' }}
+                      </span>
+                      <GameIcon
+                        :icon-file="entry.cell.iconFile"
+                        :alt="entry.cell.nameEn"
+                        :size="34"
+                        kind="currency"
+                      />
+                      <span class="orb-price-tag">
+                        {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }}
+                      </span>
+                    </button>
+                  </template>
+                </div>
+              </template>
+
+              <!-- TAB 2: ESSENCES -->
+              <template v-else-if="activeBenchTab === 'essences'">
+                <div class="wing-header">
+                  <span>Эссенции</span>
+                  <span>{{ essenceAndAlloyEntries.essences.length }}</span>
+                </div>
+                <div v-if="essenceOmens.length" class="inline-omen-strip">
+                  <button
+                    v-for="om in essenceOmens"
+                    :key="om.id"
+                    type="button"
+                    class="inline-omen-btn"
+                    :class="{ active: activeOmens.has(om.id) }"
+                    :disabled="pendingUnveil !== null"
+                    @click="handleToggleOmen(om.id)"
+                  >
+                    <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="18" kind="omen" />
+                    <span>{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
+                    <strong class="inline-omen-px">
+                      {{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}
+                    </strong>
+                  </button>
+                </div>
+                <div class="wing-scroll-list">
+                  <button
+                    v-for="entry in essenceAndAlloyEntries.essences"
+                    :key="entry.cell.key"
+                    type="button"
+                    class="orb-cell wide"
+                    :class="[
+                      cellHiddenClass(entry.cell),
+                      { armed: armedCell?.key === entry.cell.key },
+                    ]"
+                    @mouseenter="hoveredCell = entry.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = entry.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="entry.cell.iconFile"
+                      :alt="entry.cell.nameEn"
+                      :size="28"
+                      kind="essence"
+                    />
+                    <span class="orb-cell-meta">
+                      <span class="orb-cell-title">
+                        {{ formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang) }}
+                      </span>
+                      <span class="orb-cell-sub">
+                        {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }}
+                        <template v-if="entry.cell.displayAction?.effect_ru">
+                          · {{ formatLabel(entry.cell.displayAction.effect_en || '', entry.cell.displayAction.effect_ru, lang) }}
+                        </template>
+                      </span>
+                    </span>
+                  </button>
+                  <div v-if="!essenceAndAlloyEntries.essences.length" class="wing-empty">
+                    Нет подходящих эссенций по фильтру.
+                  </div>
+                </div>
+              </template>
+
+              <!-- TAB 3: RUNES & VARRIC'S BENCH -->
+              <template v-else-if="activeBenchTab === 'runes'">
+                <div class="wing-header">
+                  <span>Гнёзда, Руны и Верстак Варрика</span>
+                  <span>{{ displaySockets.length }}/{{ displayMaxSockets }}</span>
+                </div>
+                <div class="wing-scroll-list">
+                  <button
+                    v-for="entry in runeSocketCells"
+                    :key="entry.cell.key"
+                    type="button"
+                    class="orb-cell wide"
+                    :class="[
+                      cellHiddenClass(entry.cell),
+                      { armed: armedCell?.key === entry.cell.key },
+                    ]"
+                    @mouseenter="hoveredCell = entry.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = entry.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="entry.cell.iconFile"
+                      :alt="entry.cell.nameEn"
+                      :size="28"
+                      kind="currency"
+                    />
+                    <span class="orb-cell-meta">
+                      <span class="orb-cell-title">
+                        {{ formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang) }}
+                      </span>
+                      <span class="orb-cell-sub">
+                        {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }} ·
+                        {{ lang === 'en' ? entry.subEn : entry.subRu }}
+                      </span>
+                    </span>
+                  </button>
+
+                  <div class="wing-divider" />
+                  <div class="wing-section-lbl">Верстак Варрика (раскрытие клейм кузни)</div>
+                  <button
+                    type="button"
+                    class="orb-cell wide"
+                    :class="[
+                      cellHiddenClass(varricBenchCell.cell),
+                      {
+                        'varric-ready': hasPendingForgemark && varricBenchCell.cell.legal,
+                        armed: armedCell?.key === varricBenchCell.cell.key,
+                      },
+                    ]"
+                    @mouseenter="hoveredCell = varricBenchCell.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = varricBenchCell.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(varricBenchCell.cell, varricBenchCell.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(varricBenchCell.cell, varricBenchCell.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(varricBenchCell.cell, varricBenchCell.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="varricBenchCell.cell.iconFile"
+                      :alt="varricBenchCell.cell.nameEn"
+                      :size="28"
+                      kind="currency"
+                    />
+                    <span class="orb-cell-meta">
+                      <span class="orb-cell-title">
+                        ⚒ {{ formatLabel(varricBenchCell.cell.nameEn, varricBenchCell.cell.nameRu, lang) }}
+                      </span>
+                      <span class="orb-cell-sub">
+                        {{ hasPendingForgemark ? 'Готово к раскрытию (0 Ex)' : 'Требуется нераскрытое клеймо кузни' }}
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              </template>
+
+              <!-- TAB 4: BONES (ABYSS) -->
+              <template v-else-if="activeBenchTab === 'bones'">
+                <div class="wing-header">
+                  <span>Кости Бездны и Колодец</span>
+                  <span>3 тира</span>
+                </div>
+                <div class="wing-scroll-list">
+                  <button
+                    v-for="entry in boneEntries"
+                    :key="entry.cell.key"
+                    type="button"
+                    class="orb-cell wide"
+                    :class="[
+                      `tier-${entry.tier}`,
+                      cellHiddenClass(entry.cell),
+                      { armed: armedCell?.key === entry.cell.key },
+                    ]"
+                    @mouseenter="hoveredCell = entry.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = entry.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="entry.cell.iconFile"
+                      :alt="entry.cell.nameEn"
+                      :size="28"
+                      kind="bone"
+                    />
+                    <span class="orb-cell-meta">
+                      <span class="orb-cell-title">
+                        {{ formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang) }}
+                      </span>
+                      <span class="orb-cell-sub">
+                        {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }} ·
+                        {{ lang === 'en' ? entry.subEn : entry.subRu }}
+                      </span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="orb-cell wide"
+                    :class="[
+                      cellHiddenClass(putrefactionEntry.cell),
+                      { armed: armedCell?.key === putrefactionEntry.cell.key },
+                    ]"
+                    @mouseenter="hoveredCell = putrefactionEntry.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = putrefactionEntry.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(putrefactionEntry.cell, putrefactionEntry.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(putrefactionEntry.cell, putrefactionEntry.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(putrefactionEntry.cell, putrefactionEntry.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="putrefactionEntry.cell.iconFile"
+                      :alt="putrefactionEntry.cell.nameEn"
+                      :size="28"
+                      kind="omen"
+                    />
+                    <span class="orb-cell-meta">
+                      <span class="orb-cell-title">
+                        {{ formatLabel(putrefactionEntry.cell.nameEn, putrefactionEntry.cell.nameRu, lang) }}
+                      </span>
+                      <span class="orb-cell-sub">
+                        {{ formatCompactCellPrice(putrefactionEntry.cell.costEx, activeSandboxDivRate) }} · Оскверняет
+                      </span>
+                    </span>
+                  </button>
+
+                  <div class="wing-divider" />
+                  <button
+                    type="button"
+                    class="orb-cell wide"
+                    :class="[
+                      cellHiddenClass(wellRevealEntry.cell),
+                      { 'well-ready': hasPendingDesecrate && wellRevealEntry.cell.legal },
+                    ]"
+                    @mouseenter="hoveredCell = wellRevealEntry.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = wellRevealEntry.cell"
+                    @blur="hoveredCell = null"
+                    @click="handleCellClick(wellRevealEntry.cell, wellRevealEntry.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="wellRevealEntry.cell.iconFile"
+                      :alt="wellRevealEntry.cell.nameEn"
+                      :size="28"
+                      kind="bone"
+                    />
+                    <span class="orb-cell-meta">
+                      <span class="orb-cell-title">
+                        {{ formatLabel(wellRevealEntry.cell.nameEn, wellRevealEntry.cell.nameRu, lang) }}
+                      </span>
+                      <span class="orb-cell-sub">
+                        {{ formatCompactCellPrice(wellRevealEntry.cell.costEx, activeSandboxDivRate) }} · Выбор 1 из 3
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              </template>
+
+              <!-- TAB 5: CATALYSTS (Left 7) -->
+              <template v-else>
+                <div class="wing-header">
+                  <span>Катализаторы (1–7)</span>
+                  <div class="cat-tier-pills">
+                    <button
+                      v-for="t in ([1, 2, 3] as const)"
+                      :key="`ct-${t}`"
+                      type="button"
+                      class="mini-pill"
+                      :class="{ active: catalystExaltTier === t }"
+                      @click="catalystExaltTier = t"
+                    >
+                      {{ t === 1 ? 'I' : t === 2 ? 'II' : 'III' }}
+                    </button>
+                  </div>
+                </div>
+                <div class="wing-scroll-list">
+                  <button
+                    v-for="entry in catalystEntries.slice(0, 7)"
+                    :key="entry.cell.key"
+                    type="button"
+                    class="orb-cell wide"
+                    :class="[
+                      cellHiddenClass(entry.cell),
+                      { armed: armedCell?.key === entry.cell.key },
+                    ]"
+                    @mouseenter="hoveredCell = entry.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = entry.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="entry.cell.iconFile"
+                      :alt="entry.opt.nameEn"
+                      :size="28"
+                      kind="currency"
+                    />
+                    <span class="orb-cell-meta">
+                      <span class="orb-cell-title">
+                        {{ formatLabel(entry.opt.shortNameEn, entry.opt.shortNameRu, lang) }}
+                        <span class="cat-tag">({{ formatLabel(entry.opt.tagEn, entry.opt.tagRu, lang) }})</span>
+                      </span>
+                      <span class="orb-cell-sub">
+                        {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }}
+                        <template v-if="entry.cell.action?.preview?.target_quality">
+                          · +{{ entry.cell.action.preview.target_quality }}%
+                        </template>
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              </template>
+            </div>
+
+            <!-- CENTER PEDESTAL (NEVER SHIFTS!) -->
+            <div class="pedestal-wrap">
+              <div
+                ref="pedestalRef"
+                class="pedestal"
+                :class="[
+                  `rarity-${currentItem.rarity.toLowerCase()}`,
+                  {
+                    corrupted: currentItem.corrupted,
+                    'drop-active':
+                      dropOverPedestal || Boolean(armedCell),
+                    'drop-armed': Boolean(armedCell),
+                  },
+                  (dropOverPedestal || Boolean(armedCell)) ? pedestalDropTone() : '',
+                ]"
+                aria-label="Алтарь предмета — кликните при взятой сфере или перетащите сферу сюда"
+                @click="handlePedestalClick"
+              >
+                <span class="pedestal-badge-top">{{ footprintCols }}×{{ footprintRows }}</span>
+
+                <div
+                  class="item-grid-footprint"
+                  :class="{ fading: isBaseFading }"
+                  :style="{
+                    gridTemplateColumns: `repeat(${footprintCols}, var(--fp-cell))`,
+                  }"
+                >
+                  <div
+                    v-for="ci in footprintCellCount"
+                    :key="`fp-${ci}`"
+                    class="footprint-cell"
+                  />
+                  <img
+                    v-if="sandboxBaseDto?.icon_file"
+                    class="item-footprint-art"
+                    :src="iconSrc(sandboxBaseDto.icon_file)"
+                    :alt="sandboxBaseDto.name_en"
+                    decoding="async"
+                  />
+                  <div v-if="displaySockets.length" class="socket-overlay">
+                    <span
+                      v-for="(sock, si) in displaySockets"
+                      :key="`sock-${si}`"
+                      class="socket-pip"
+                      :class="`socket-pip--${sock.toLowerCase()}`"
+                      :title="socketTooltip(sock)"
+                    >
+                      <template v-if="sock === 'Astrid'">A</template>
+                      <template v-else-if="sock === 'Unknown'">?</template>
+                    </span>
+                  </div>
+                </div>
+
+                <span class="pedestal-badge-bot">
+                  <span>iLvl {{ selectedIlvl }}</span>
+                  <span v-if="sandboxQualityBadge" class="ped-q-tag">{{ sandboxQualityBadge }}</span>
+                </span>
+
+                <div
+                  class="pedestal-flash"
+                  :class="pedestalFlash ? `run-${pedestalFlash}` : ''"
+                />
+              </div>
+
+              <div class="pedestal-caption">
+                <template v-if="armedCell">
+                  <strong>{{ formatLabel(armedCell.nameEn, armedCell.nameRu, lang) }}</strong>
+                  · ЛКМ / Shift+ЛКМ · ПКМ отмена
+                </template>
+                <template v-else>
+                  ЛКМ · перетащите · ПКМ — на курсор
+                </template>
+              </div>
+            </div>
+
+            <!-- RIGHT WING -->
+            <div class="wing wing-right">
+              <!-- TAB 1: ORBS SPECIALS -->
+              <template v-if="activeBenchTab === 'orbs'">
+                <div class="wing-header">
+                  <span>Модификация</span>
+                  <span>5 сфер</span>
+                </div>
+                <div class="orb-grid mod-five">
+                  <button
+                    v-for="entry in rightWingModCells"
+                    :key="entry.cell.key"
+                    type="button"
+                    class="orb-cell"
+                    :class="[
+                      cellHiddenClass(entry.cell),
+                      {
+                        armed: armedCell?.key === entry.cell.key,
+                        'dragging-src': dragState?.dragging && dragState.cell.key === entry.cell.key,
+                      },
+                    ]"
+                    :aria-label="formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang)"
+                    @mouseenter="hoveredCell = entry.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = entry.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="entry.cell.iconFile"
+                      :alt="entry.cell.nameEn"
+                      :size="34"
+                      kind="currency"
+                    />
+                    <span class="orb-price-tag">
+                      {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }}
+                    </span>
+                  </button>
+                </div>
+
+                <div class="wing-divider" />
+                <div class="wing-section-lbl">Особые, Предвидение и Гнёзда</div>
+                <div class="orb-grid enh-four">
+                  <button
+                    v-for="item in [
+                      rightWingSpecialCells.sanctify,
+                      rightWingSpecialCells.lock,
+                      rightWingSpecialCells.artificer,
+                      rightWingSpecialCells.astrid,
+                    ]"
+                    :key="item.cell.key"
+                    type="button"
+                    class="orb-cell"
+                    :class="[
+                      cellHiddenClass(item.cell),
+                      {
+                        'lock-orb': item.matcher.baseFamily === 'hinekora_lock',
+                        'active-lock': item.matcher.baseFamily === 'hinekora_lock' && isLocked,
+                        armed: armedCell?.key === item.cell.key,
+                        'dragging-src': dragState?.dragging && dragState.cell.key === item.cell.key,
+                      },
+                    ]"
+                    :aria-label="formatLabel(item.cell.nameEn, item.cell.nameRu, lang)"
+                    @mouseenter="hoveredCell = item.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = item.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(item.cell, item.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(item.cell, item.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(item.cell, item.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="item.cell.iconFile"
+                      :alt="item.cell.nameEn"
+                      :size="34"
+                      kind="currency"
+                    />
+                    <span class="orb-price-tag">
+                      {{ formatCompactCellPrice(item.cell.costEx, activeSandboxDivRate) }}
+                    </span>
+                  </button>
+                </div>
+              </template>
+
+              <!-- TAB 2: VERISIUM ALLOYS -->
+              <template v-else-if="activeBenchTab === 'essences'">
+                <div class="wing-header">
+                  <span>Сплавы (Verisium Alloys)</span>
+                  <span>{{ essenceAndAlloyEntries.alloys.length }}</span>
+                </div>
+                <div class="wing-scroll-list">
+                  <button
+                    v-for="entry in essenceAndAlloyEntries.alloys"
+                    :key="entry.cell.key"
+                    type="button"
+                    class="orb-cell wide alloy-cell"
+                    :class="[
+                      cellHiddenClass(entry.cell),
+                      { armed: armedCell?.key === entry.cell.key },
+                    ]"
+                    @mouseenter="hoveredCell = entry.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = entry.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="entry.cell.iconFile"
+                      :alt="entry.cell.nameEn"
+                      :size="28"
+                      kind="essence"
+                    />
+                    <span class="orb-cell-meta">
+                      <span class="orb-cell-title">
+                        {{ formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang) }}
+                      </span>
+                      <span class="orb-cell-sub">
+                        {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }}
+                        <template v-if="entry.cell.displayAction?.effect_ru">
+                          · {{ formatLabel(entry.cell.displayAction.effect_en || '', entry.cell.displayAction.effect_ru, lang) }}
+                        </template>
+                      </span>
+                    </span>
+                  </button>
+                  <div v-if="!essenceAndAlloyEntries.alloys.length" class="wing-empty">
+                    Для этого класса предметов нет подходящих сплавов (или не найдено по поиску).
+                  </div>
+                </div>
+              </template>
+
+              <!-- TAB 3: FORGEMARKS -->
+              <template v-else-if="activeBenchTab === 'runes'">
+                <div class="wing-header">
+                  <span>Клейма кузни (Forgemarks)</span>
+                  <div class="cat-tier-pills">
+                    <button
+                      v-for="opt in [
+                        { v: 0, l: 'Все' },
+                        { v: 1, l: 'Обыч' },
+                        { v: 2, l: 'Вел' },
+                        { v: 3, l: 'Сов' },
+                        { v: 4, l: 'Апгр' },
+                      ] as const"
+                      :key="`fm-f-${opt.v}`"
+                      type="button"
+                      class="mini-pill"
+                      :class="{ active: forgemarkTierFilter === opt.v }"
+                      @click="forgemarkTierFilter = opt.v"
+                    >
+                      {{ opt.l }}
+                    </button>
+                  </div>
+                </div>
+                <div class="wing-scroll-list">
+                  <button
+                    v-for="entry in forgemarkEntries"
+                    :key="entry.cell.key"
+                    type="button"
+                    class="orb-cell wide"
+                    :class="[
+                      `tier-${Math.min(3, entry.tier)}`,
+                      cellHiddenClass(entry.cell),
+                      { armed: armedCell?.key === entry.cell.key },
+                    ]"
+                    @mouseenter="hoveredCell = entry.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = entry.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="entry.cell.iconFile"
+                      :alt="entry.cell.nameEn"
+                      :size="28"
+                      kind="currency"
+                    />
+                    <span class="orb-cell-meta">
+                      <span class="orb-cell-title">
+                        {{ formatLabel(entry.cell.nameEn, entry.cell.nameRu, lang) }}
+                      </span>
+                      <span class="orb-cell-sub">
+                        {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }}
+                        <template v-if="entry.targetLine">
+                          · Цель: {{ entry.targetLine.slot === 'Prefix' ? 'П' : 'С' }} T{{ entry.targetLine.tier }}
+                        </template>
+                      </span>
+                    </span>
+                  </button>
+                  <div v-if="!forgemarkEntries.length" class="wing-empty">
+                    Клейма кузни доступны на редком предмете (PoE 2 1.0) с обычными нерасколотыми модами.
+                  </div>
+                </div>
+              </template>
+
+              <!-- TAB 4: ABYSSAL OMENS -->
+              <template v-else-if="activeBenchTab === 'bones'">
+                <div class="wing-header">
+                  <span>Предзнаменования Бездны</span>
+                  <span>ЛКМ: вкл/выкл</span>
+                </div>
+                <div class="wing-scroll-list">
+                  <div v-if="boneSideOmens.length" class="wing-section-lbl">Сторона осквернения</div>
+                  <div class="bones-omen-grid">
+                    <button
+                      v-for="om in boneSideOmens"
+                      :key="om.id"
+                      type="button"
+                      class="omen-btn"
+                      :class="{ active: activeOmens.has(om.id) }"
+                      :disabled="pendingUnveil !== null"
+                      @click="handleToggleOmen(om.id)"
+                    >
+                      <span class="omen-on-badge">ON</span>
+                      <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="24" kind="omen" />
+                      <span class="omen-info">
+                        <span class="omen-name">{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
+                        <span class="omen-sub">
+                          <span>{{ formatLabel(om.subEn, om.subRu, lang) }}</span>
+                          <strong>{{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}</strong>
+                        </span>
+                      </span>
+                    </button>
+                  </div>
+
+                  <template v-if="boneLichOmens.length">
+                    <div class="wing-section-lbl">Пул Лича (гарантия 1 из 3)</div>
+                    <div class="bones-omen-grid">
+                      <button
+                        v-for="om in boneLichOmens"
+                        :key="om.id"
+                        type="button"
+                        class="omen-btn"
+                        :class="{ active: activeOmens.has(om.id) }"
+                        :disabled="pendingUnveil !== null"
+                        @click="handleToggleOmen(om.id)"
+                      >
+                        <span class="omen-on-badge">ON</span>
+                        <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="24" kind="omen" />
+                        <span class="omen-info">
+                          <span class="omen-name">{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
+                          <span class="omen-sub">
+                            <span>{{ formatLabel(om.subEn, om.subRu, lang) }}</span>
+                            <strong>{{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}</strong>
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                  </template>
+
+                  <template v-if="boneEchoOmens.length">
+                    <div class="wing-section-lbl">Колодец душ</div>
+                    <button
+                      v-for="om in boneEchoOmens"
+                      :key="om.id"
+                      type="button"
+                      class="omen-btn"
+                      :class="{ active: activeOmens.has(om.id) }"
+                      :disabled="pendingUnveil !== null"
+                      @click="handleToggleOmen(om.id)"
+                    >
+                      <span class="omen-on-badge">ON</span>
+                      <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="24" kind="omen" />
+                      <span class="omen-info">
+                        <span class="omen-name">{{ formatLabel(om.nameEn, om.nameRu, lang) }}</span>
+                        <span class="omen-sub">
+                          <span>{{ formatLabel(om.subEn, om.subRu, lang) }}</span>
+                          <strong>{{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}</strong>
+                        </span>
+                      </span>
+                    </button>
+                  </template>
+                </div>
+              </template>
+
+              <!-- TAB 5: CATALYSTS (Right 6) -->
+              <template v-else>
+                <div class="wing-header">
+                  <span>Катализаторы (8–13)</span>
+                  <div v-if="availableCatalystQualities.length > 1" class="cat-tier-pills">
+                    <button
+                      v-for="q in availableCatalystQualities"
+                      :key="`cq-${q}`"
+                      type="button"
+                      class="mini-pill"
+                      :class="{ active: activeCatalystQuality === q }"
+                      @click="catalystQualityPref = q"
+                    >
+                      +{{ q }}%
+                    </button>
+                  </div>
+                </div>
+                <div class="wing-scroll-list">
+                  <button
+                    v-for="entry in catalystEntries.slice(7)"
+                    :key="entry.cell.key"
+                    type="button"
+                    class="orb-cell wide"
+                    :class="[
+                      cellHiddenClass(entry.cell),
+                      { armed: armedCell?.key === entry.cell.key },
+                    ]"
+                    @mouseenter="hoveredCell = entry.cell"
+                    @mouseleave="hoveredCell = null"
+                    @focus="hoveredCell = entry.cell"
+                    @blur="hoveredCell = null"
+                    @contextmenu="handleCellContextMenu(entry.cell, entry.matcher, $event)"
+                    @pointerdown="handleCellPointerDown(entry.cell, entry.matcher, $event)"
+                    @pointermove="handleCellPointerMove"
+                    @pointerup="handleCellPointerUp"
+                    @pointercancel="handleCellPointerCancel"
+                    @click="handleCellClick(entry.cell, entry.matcher, $event)"
+                  >
+                    <GameIcon
+                      :icon-file="entry.cell.iconFile"
+                      :alt="entry.opt.nameEn"
+                      :size="28"
+                      kind="currency"
+                    />
+                    <span class="orb-cell-meta">
+                      <span class="orb-cell-title">
+                        {{ formatLabel(entry.opt.shortNameEn, entry.opt.shortNameRu, lang) }}
+                        <span class="cat-tag">({{ formatLabel(entry.opt.tagEn, entry.opt.tagRu, lang) }})</span>
+                      </span>
+                      <span class="orb-cell-sub">
+                        {{ formatCompactCellPrice(entry.cell.costEx, activeSandboxDivRate) }}
+                        <template v-if="entry.cell.action?.preview?.target_quality">
+                          · +{{ entry.cell.action.preview.target_quality }}%
+                        </template>
+                      </span>
+                    </span>
+                  </button>
+                </div>
+              </template>
+            </div>
+          </div>
+
+          <!-- 2 PERMANENT OMEN TOGGLE ROWS -->
+          <div class="omens-section" aria-label="Омены — модификаторы следующего крафта">
+            <div class="omens-hdr">
+              <span>Предзнаменования — модификаторы следующего крафта</span>
+              <span>ЛКМ: вкл/выкл · снимаются только потраченные</span>
+            </div>
+            <div v-if="benchOmensRow1.length" class="omens-row">
+              <button
+                v-for="om in benchOmensRow1"
+                :key="om.id"
+                type="button"
+                class="omen-btn"
+                :class="{ active: activeOmens.has(om.id) }"
+                :disabled="pendingUnveil !== null"
+                :title="formatLabel(om.nameEn, om.nameRu, lang)"
+                @click="handleToggleOmen(om.id)"
+              >
+                <span class="omen-on-badge">ON</span>
+                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="24" kind="omen" />
+                <span class="omen-info">
+                  <span class="omen-name">{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
+                  <span class="omen-sub">
+                    <span>{{ formatLabel(om.subEn, om.subRu, lang) }}</span>
+                    <strong>{{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}</strong>
+                  </span>
+                </span>
+              </button>
+            </div>
+            <div v-if="benchOmensRow2.length" class="omens-row">
+              <button
+                v-for="om in benchOmensRow2"
+                :key="om.id"
+                type="button"
+                class="omen-btn"
+                :class="{ active: activeOmens.has(om.id) }"
+                :disabled="pendingUnveil !== null"
+                :title="formatLabel(om.nameEn, om.nameRu, lang)"
+                @click="handleToggleOmen(om.id)"
+              >
+                <span class="omen-on-badge">ON</span>
+                <GameIcon :icon-file="omenIconFile(om)" :alt="om.nameEn" :size="24" kind="omen" />
+                <span class="omen-info">
+                  <span class="omen-name">{{ formatLabel(om.shortEn, om.shortRu, lang) }}</span>
+                  <span class="omen-sub">
+                    <span>{{ formatLabel(om.subEn, om.subRu, lang) }}</span>
+                    <strong>{{ formatCompactCellPrice(omenPriceEx(om), activeSandboxDivRate) }}</strong>
+                  </span>
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <!-- FIXED LIVE IMPACT PREVIEW BAR -->
+          <div
+            class="preview-bar"
+            :class="{
+              'preview-illegal': activePreviewCell && !activePreviewCell.legal,
+              'preview-foresight': isLocked,
+            }"
+            aria-live="polite"
+          >
+            <template v-if="activePreviewCell">
+              <div class="preview-top">
+                <div class="preview-title-wrap">
+                  <GameIcon
+                    :icon-file="activePreviewCell.iconFile"
+                    :alt="activePreviewCell.nameEn"
+                    :size="24"
+                    :kind="iconKindForFile(activePreviewCell.iconFile, activePreviewAction?.action_id)"
+                  />
+                  <span class="preview-name">
+                    {{ formatLabel(activePreviewCell.nameEn, activePreviewCell.nameRu, lang) }}
+                  </span>
+                  <span v-if="activePreviewCell.activeAppliedOmens.length" class="preview-omen-tag">
+                    + {{ activePreviewCell.activeAppliedOmens.map((id) => getOmenDef(id)?.shortRu ?? id).join(' + ') }}
+                  </span>
+                </div>
+                <span class="preview-cost">
+                  {{
+                    activeSandboxDivRate > 0
+                      ? formatCost(activePreviewCell.costEx, activeSandboxDivRate)
+                      : `${activePreviewCell.costEx.toFixed(1)} Ex`
+                  }}
+                </span>
+              </div>
+
+              <div v-if="!activePreviewCell.legal" class="preview-desc illegal-txt">
+                {{ activePreviewCell.disabledReason || 'Действие недоступно для текущего состояния предмета.' }}
+              </div>
+              <div v-else class="preview-desc">
+                {{
+                  activePreviewAction?.effect_ru || activePreviewAction?.effect_en
+                    ? formatLabel(
+                        activePreviewAction.effect_en || activePreviewAction.effect_ru || '',
+                        activePreviewAction.effect_ru || activePreviewAction.effect_en || '',
+                        lang,
+                      )
+                    : 'Готово к применению на предмет.'
+                }}
+                <span
+                  v-if="activePreviewAction?.detail_ru || activePreviewAction?.detail_en"
+                  class="preview-detail-inline"
+                >
+                  —
+                  {{
+                    formatLabel(
+                      activePreviewAction.detail_en || activePreviewAction.detail_ru || '',
+                      activePreviewAction.detail_ru || activePreviewAction.detail_en || '',
+                      lang,
+                    )
+                  }}
+                </span>
+              </div>
+
+              <div v-if="activePreviewAction?.preview" class="preview-odds">
+                <span v-if="activePreviewAction.preview.min_mod_ilvl" class="odds-chip">
+                  Мин. тир: <strong>ilvl {{ activePreviewAction.preview.min_mod_ilvl }}+</strong>
+                </span>
+                <span v-if="activePreviewAction.preview.add_count_max > 0" class="odds-chip">
+                  Добавит:
+                  <strong>
+                    +{{
+                      activePreviewAction.preview.add_count_min ===
+                      activePreviewAction.preview.add_count_max
+                        ? activePreviewAction.preview.add_count_max
+                        : `${activePreviewAction.preview.add_count_min}–${activePreviewAction.preview.add_count_max}`
+                    }}
+                    {{
+                      activePreviewAction.preview.add_side === 'prefix'
+                        ? 'префикс'
+                        : activePreviewAction.preview.add_side === 'suffix'
+                          ? 'суффикс'
+                          : 'мод'
+                    }}
+                  </strong>
+                </span>
+                <span
+                  v-if="activePreviewAction.preview.target_affix_indices?.length"
+                  class="odds-chip"
+                >
+                  Целевых модов:
+                  <strong>{{ activePreviewAction.preview.target_affix_indices.length }}</strong>
+                </span>
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="preview-idle">
+                Наведите на любую сферу, эссенцию, клеймо или кость, чтобы увидеть точный эффект,
+                стоимость и подсветку затрагиваемых модов на карточке предмета.
+              </div>
+            </template>
+          </div>
+        </section>
+
+        <!-- RIGHT (~40%): PINNED AUTHENTIC POE 2 ITEM TOOLTIP CARD -->
+        <aside class="panel item-card-panel" aria-label="Карточка предмета Path of Exile 2">
+          <!-- Goal Achieved Banner -->
+          <div v-if="sandboxGoalAchieved" class="sim-goal-banner">
+            <div class="sim-goal-title">✓ ЦЕЛЬ ДОСТИГНУТА!</div>
+            <div class="sim-goal-sub">
+              Потрачено
+              <strong class="mono">
+                {{
+                  activeSandboxDivRate > 0
+                    ? formatCost(sandboxSpentEx, activeSandboxDivRate)
+                    : `${sandboxSpentEx.toFixed(1)} Ex`
+                }}
+              </strong>
+              за <strong class="mono">{{ sandboxStepCount }}</strong> шаг(ов)
+            </div>
+          </div>
+
+          <!-- PoE 2 3-slice Header -->
           <div class="poe-tooltip-header" :class="rarityHeaderClass(currentItem.rarity)">
             <div class="poe-tooltip-name">
               {{
@@ -1192,365 +4650,511 @@ onBeforeUnmount(() => {
               }}
             </div>
             <div class="poe-tooltip-base">
-              {{ rarityLabelRu(currentItem.rarity) }} · ilvl {{ selectedIlvl }}
+              {{ rarityLabelRu(currentItem.rarity) }} · iLvl {{ selectedIlvl }}
             </div>
           </div>
 
-          <div class="poe-tooltip-body">
-            <div class="sim-card-top">
-              <div class="sim-art-box">
-                <GameIcon
-                  :icon-file="sandboxBaseDto?.icon_file ?? null"
-                  :alt="sandboxBaseDto?.name_en ?? 'Base'"
-                  :size="46"
-                  kind="wand"
-                />
+          <div class="poe-body">
+            <!-- Properties -->
+            <div class="poe-props">
+              <div>
+                Префиксы: <span class="val">{{ sandboxPrefixCount }}/3</span> · Суффиксы:
+                <span class="val">{{ sandboxSuffixCount }}/3</span>
+                <template v-if="displayMaxSockets > 0">
+                  · Гнёзда: <span class="val">{{ displaySockets.length }}/{{ displayMaxSockets }}</span>
+                </template>
               </div>
-              <div class="sim-card-meta">
-                <div>
-                  Префиксы: <strong class="mono">{{ sandboxPrefixCount }}/3</strong> ·
-                  Суффиксы: <strong class="mono">{{ sandboxSuffixCount }}/3</strong>
-                </div>
-                <div class="row-wrap" style="gap: 4px; margin-top: 3px">
-                  <span v-if="sandboxQualityBadge" class="badge badge-quality">{{ sandboxQualityBadge }}</span>
-                  <span v-if="currentItem.corrupted" class="badge badge-danger">Осквернён</span>
-                  <span v-if="currentItem.mirrored" class="badge badge-warn">Отражён</span>
-                  <span v-if="currentItem.astrid_socketed" class="badge badge-ok">Астрид</span>
-                  <span v-if="pendingUnveil" class="badge badge-desecrated">Колодец открыт</span>
-                </div>
+              <div class="row-wrap" style="justify-content: center; gap: 5px; margin-top: 2px">
+                <span v-if="sandboxQualityBadge" class="badge badge-warn">{{ sandboxQualityBadge }}</span>
+                <span v-if="currentItem.astrid_socketed || displaySockets.includes('Astrid')" class="badge badge-ok">
+                  Руна Астрид (+1 сплав/крафт)
+                </span>
+                <span v-if="isLocked" class="badge badge-fractured">Предвидение Хинекоры</span>
+                <span v-if="pendingUnveil" class="badge badge-desecrated">Колодец душ открыт</span>
               </div>
             </div>
+
+            <!-- Implicit mods -->
+            <template v-if="sandboxBaseDto?.implicit_mods_ru?.length || sandboxBaseDto?.implicit_mods_en?.length">
+              <div class="poe-sep" :class="raritySepClass(currentItem.rarity)" />
+              <div class="poe-implicit-list">
+                <div
+                  v-for="(imp, ii) in (lang === 'en' ? sandboxBaseDto.implicit_mods_en : sandboxBaseDto.implicit_mods_ru)"
+                  :key="`imp-${ii}`"
+                >
+                  {{ imp }}
+                </div>
+              </div>
+            </template>
 
             <div class="poe-sep" :class="raritySepClass(currentItem.rarity)" />
 
-            <div v-if="!sandboxSortedAffixes.length" class="muted sim-empty-mods">
-              Нет аффиксов (чистая база). Выберите сферу справа.
-            </div>
-            <div v-else class="sim-affix-list">
+            <!-- PREFIXES -->
+            <div class="affix-group">
+              <div class="affix-group-hdr">
+                <span>Префиксы</span>
+                <span class="cnt">{{ sandboxPrefixCount }} / 3</span>
+              </div>
+
               <div
-                v-for="(line, li) in sandboxSortedAffixes"
-                :key="`sb-af-${li}-${line.mod_group}-${line.tier}`"
-                class="sim-affix-row"
-                :class="[affixLineClass(line), { 'sim-affix--goal': line.matches_goal }]"
+                v-for="line in sandboxPrefixLines"
+                :key="`p-${line.source_index}-${line.mod_group}-${line.tier}`"
+                class="mod-row"
+                :class="[
+                  affixLineClass(line),
+                  ...affixImpactClass(line),
+                  {
+                    fractured: line.provenance === 'Fractured',
+                    desecrated: line.provenance === 'Desecrated' || isPendingDesecrate(line.special),
+                    forgemark: isPendingForgemarkSpecial(line.special),
+                    'goal-hit': line.matches_goal,
+                  },
+                ]"
               >
-                <span class="sim-affix-slot" :class="line.slot === 'Prefix' ? 'slot-p' : 'slot-s'">
-                  {{ line.slot === 'Prefix' ? 'П' : 'С' }}
+                <span class="tier-chip" :class="line.tier >= 1 && line.tier <= 4 ? `t${line.tier}` : ''">
+                  {{ affixTierBadge(line) }}
                 </span>
-                <span class="sim-tier-pill mono">{{ affixTierBadge(line) }}</span>
-                <span class="sim-affix-text">
-                  {{ formatLabel(line.label_en, line.label_ru, lang) }}
-                  <span
-                    v-if="formatRollInfo(line.rolled_value, line.roll_min, line.roll_max)"
-                    class="sim-roll-val mono"
+
+                <div class="mod-text-col">
+                  <div class="mod-stat">
+                    {{ formatLabel(line.label_en, line.label_ru, lang) }}
+                    <span
+                      v-if="formatRollInfo(line.rolled_value, line.roll_min, line.roll_max)"
+                      class="num"
+                    >
+                      {{ formatRollInfo(line.rolled_value, line.roll_min, line.roll_max) }}
+                    </span>
+                  </div>
+                  <div class="mod-meta-line">
+                    <span class="mod-ilvl-pill">iLvl {{ line.ilvl_req }}</span>
+                    <span v-if="line.provenance === 'Fractured'" class="tag-frac">◆ Расколотый</span>
+                    <span v-else-if="isPendingForgemarkSpecial(line.special)" class="tag-fm">
+                      ⚒ {{ forgemarkKindLabel(line.special.PendingForgemark.kind, lang) }}
+                    </span>
+                    <span v-else-if="line.provenance === 'Desecrated'" class="tag-desec">Бездна</span>
+                    <span v-else-if="line.is_crafted" class="tag-craft">Крафт/Сплав</span>
+                    <span v-if="line.matches_goal" class="tag-goal">✓ Цель</span>
+                  </div>
+                </div>
+
+                <span
+                  v-if="affixImpactBadge(line)"
+                  class="impact-badge"
+                  :class="affixImpactBadge(line)!.cls"
+                >
+                  {{ affixImpactBadge(line)!.text }}
+                </span>
+
+                <div
+                  v-if="!manualEditDisabledReason && line.special === 'None'"
+                  class="mod-actions"
+                >
+                  <button
+                    type="button"
+                    class="mod-act-btn"
+                    title="Сменить тир мода"
+                    @click.stop="handleManualCycleTier(line)"
                   >
-                    {{ formatRollInfo(line.rolled_value, line.roll_min, line.roll_max) }}
-                  </span>
-                </span>
-                <span v-if="line.provenance === 'Fractured'" class="sim-flag-tag sim-flag-frac" title="Расколотый">
-                  Ф
-                </span>
-                <span v-else-if="line.is_crafted" class="sim-flag-tag sim-flag-craft" title="Крафтовый">
-                  К
-                </span>
-                <span v-if="line.matches_goal" class="sim-goal-check" title="Совпадает с целью">✓</span>
+                    T
+                  </button>
+                  <button
+                    type="button"
+                    class="mod-act-btn"
+                    :class="{ 'frac-on': line.provenance === 'Fractured' }"
+                    title="Переключить раскол (Fractured)"
+                    @click.stop="handleManualToggleFracture(line)"
+                  >
+                    ◆
+                  </button>
+                  <button
+                    type="button"
+                    class="mod-act-btn del"
+                    title="Удалить мод"
+                    @click.stop="handleManualRemoveMod(line)"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <!-- Open Prefix Slot -->
+              <button
+                v-if="sandboxPrefixCount < 3"
+                type="button"
+                class="open-slot"
+                :class="{
+                  'hl-add': activePreviewAddsPrefix,
+                  'locked-cap': Boolean(manualEditDisabledReason),
+                }"
+                :disabled="Boolean(manualEditDisabledReason)"
+                :title="manualEditDisabledReason || 'Добавить префикс вручную (2 клика)'"
+                @click="handleOpenModPicker('Prefix')"
+              >
+                <span>+ Добавить префикс</span>
+                <span class="open-slot-plus">+</span>
+              </button>
+
+              <!-- Inline 2-Click Mod Picker (Prefix) -->
+              <div v-if="modPickerSlot === 'Prefix'" class="mod-picker">
+                <div class="mod-picker-hdr">
+                  <span>Выберите префикс и тир</span>
+                  <button type="button" class="mod-picker-close" @click="modPickerSlot = null">×</button>
+                </div>
+                <input
+                  v-model="modPickerSearch"
+                  type="search"
+                  class="input mod-picker-search"
+                  placeholder="Поиск префикса (RU/EN)..."
+                />
+                <div class="mod-picker-list">
+                  <div v-for="fam in pickerCandidateFamilies" :key="fam.mod_group" class="mod-picker-row">
+                    <div class="mod-picker-fam">
+                      {{ formatLabel(fam.label_en, fam.label_ru, lang) }}
+                    </div>
+                    <div class="tier-btns">
+                      <button
+                        v-for="t in fam.tiers"
+                        :key="`pt-${fam.mod_group}-${t.tier}`"
+                        type="button"
+                        class="tier-pick-btn"
+                        :disabled="sandboxBusy || (t.ilvl_req > selectedIlvl && !t.is_essence_only)"
+                        :title="`T${t.tier} · ilvl ${t.ilvl_req}+ · ${t.roll_summary}`"
+                        @click="handleManualAddMod(fam, t.tier)"
+                      >
+                        T{{ t.tier }}
+                      </button>
+                    </div>
+                  </div>
+                  <div v-if="!pickerCandidateFamilies.length" class="wing-empty">
+                    Нет подходящих префиксов.
+                  </div>
+                </div>
               </div>
             </div>
-          </div>
-        </div>
 
-        <!-- Sandbox Controls -->
-        <div class="panel sim-controls-panel">
-          <div class="sim-base-row">
-            <label class="sim-field" style="flex: 1; min-width: 0">
-              <span class="sim-field-lbl">База</span>
-              <select
-                v-model.number="selectedBaseId"
-                class="select sim-select-full"
-                :disabled="sandboxBusy"
-                @change="handleBaseOrIlvlChange"
+            <!-- SUFFIXES -->
+            <div class="affix-group" style="margin-top: 6px">
+              <div class="affix-group-hdr">
+                <span>Суффиксы</span>
+                <span class="cnt">{{ sandboxSuffixCount }} / 3</span>
+              </div>
+
+              <div
+                v-for="line in sandboxSuffixLines"
+                :key="`s-${line.source_index}-${line.mod_group}-${line.tier}`"
+                class="mod-row"
+                :class="[
+                  affixLineClass(line),
+                  ...affixImpactClass(line),
+                  {
+                    fractured: line.provenance === 'Fractured',
+                    desecrated: line.provenance === 'Desecrated' || isPendingDesecrate(line.special),
+                    forgemark: isPendingForgemarkSpecial(line.special),
+                    'goal-hit': line.matches_goal,
+                  },
+                ]"
               >
-                <option v-for="b in catalog.bases" :key="b.base_id" :value="b.base_id">
-                  {{ formatLabel(b.name_en, b.name_ru, lang) }}
-                </option>
-              </select>
-            </label>
-            <label class="sim-field" style="width: 74px">
-              <span class="sim-field-lbl">ilvl</span>
-              <input
-                v-model.number="selectedIlvl"
-                type="number"
-                min="1"
-                max="100"
-                class="input mono"
-                style="width: 100%"
+                <span class="tier-chip" :class="line.tier >= 1 && line.tier <= 4 ? `t${line.tier}` : ''">
+                  {{ affixTierBadge(line) }}
+                </span>
+
+                <div class="mod-text-col">
+                  <div class="mod-stat">
+                    {{ formatLabel(line.label_en, line.label_ru, lang) }}
+                    <span
+                      v-if="formatRollInfo(line.rolled_value, line.roll_min, line.roll_max)"
+                      class="num"
+                    >
+                      {{ formatRollInfo(line.rolled_value, line.roll_min, line.roll_max) }}
+                    </span>
+                  </div>
+                  <div class="mod-meta-line">
+                    <span class="mod-ilvl-pill">iLvl {{ line.ilvl_req }}</span>
+                    <span v-if="line.provenance === 'Fractured'" class="tag-frac">◆ Расколотый</span>
+                    <span v-else-if="isPendingForgemarkSpecial(line.special)" class="tag-fm">
+                      ⚒ {{ forgemarkKindLabel(line.special.PendingForgemark.kind, lang) }}
+                    </span>
+                    <span v-else-if="line.provenance === 'Desecrated'" class="tag-desec">Бездна</span>
+                    <span v-else-if="line.is_crafted" class="tag-craft">Крафт/Сплав</span>
+                    <span v-if="line.matches_goal" class="tag-goal">✓ Цель</span>
+                  </div>
+                </div>
+
+                <span
+                  v-if="affixImpactBadge(line)"
+                  class="impact-badge"
+                  :class="affixImpactBadge(line)!.cls"
+                >
+                  {{ affixImpactBadge(line)!.text }}
+                </span>
+
+                <div
+                  v-if="!manualEditDisabledReason && line.special === 'None'"
+                  class="mod-actions"
+                >
+                  <button
+                    type="button"
+                    class="mod-act-btn"
+                    title="Сменить тир мода"
+                    @click.stop="handleManualCycleTier(line)"
+                  >
+                    T
+                  </button>
+                  <button
+                    type="button"
+                    class="mod-act-btn"
+                    :class="{ 'frac-on': line.provenance === 'Fractured' }"
+                    title="Переключить раскол (Fractured)"
+                    @click.stop="handleManualToggleFracture(line)"
+                  >
+                    ◆
+                  </button>
+                  <button
+                    type="button"
+                    class="mod-act-btn del"
+                    title="Удалить мод"
+                    @click.stop="handleManualRemoveMod(line)"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+
+              <!-- Open Suffix Slot -->
+              <button
+                v-if="sandboxSuffixCount < 3"
+                type="button"
+                class="open-slot"
+                :class="{
+                  'hl-add': activePreviewAddsSuffix,
+                  'locked-cap': Boolean(manualEditDisabledReason),
+                }"
+                :disabled="Boolean(manualEditDisabledReason)"
+                :title="manualEditDisabledReason || 'Добавить суффикс вручную (2 клика)'"
+                @click="handleOpenModPicker('Suffix')"
+              >
+                <span>+ Добавить суффикс</span>
+                <span class="open-slot-plus">+</span>
+              </button>
+
+              <!-- Inline 2-Click Mod Picker (Suffix) -->
+              <div v-if="modPickerSlot === 'Suffix'" class="mod-picker">
+                <div class="mod-picker-hdr">
+                  <span>Выберите суффикс и тир</span>
+                  <button type="button" class="mod-picker-close" @click="modPickerSlot = null">×</button>
+                </div>
+                <input
+                  v-model="modPickerSearch"
+                  type="search"
+                  class="input mod-picker-search"
+                  placeholder="Поиск суффикса (RU/EN)..."
+                />
+                <div class="mod-picker-list">
+                  <div v-for="fam in pickerCandidateFamilies" :key="fam.mod_group" class="mod-picker-row">
+                    <div class="mod-picker-fam">
+                      {{ formatLabel(fam.label_en, fam.label_ru, lang) }}
+                    </div>
+                    <div class="tier-btns">
+                      <button
+                        v-for="t in fam.tiers"
+                        :key="`st-${fam.mod_group}-${t.tier}`"
+                        type="button"
+                        class="tier-pick-btn"
+                        :disabled="sandboxBusy || (t.ilvl_req > selectedIlvl && !t.is_essence_only)"
+                        :title="`T${t.tier} · ilvl ${t.ilvl_req}+ · ${t.roll_summary}`"
+                        @click="handleManualAddMod(fam, t.tier)"
+                      >
+                        T{{ t.tier }}
+                      </button>
+                    </div>
+                  </div>
+                  <div v-if="!pickerCandidateFamilies.length" class="wing-empty">
+                    Нет подходящих суффиксов.
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Quick Action Strip for Pending Desecrate / Pending Forgemark -->
+            <div
+              v-if="(hasPendingDesecrate && !pendingUnveil && wellRevealEntry.cell.legal) || (hasPendingForgemark && varricBenchCell.cell.legal)"
+              class="card-quick-actions"
+            >
+              <button
+                v-if="hasPendingDesecrate && !pendingUnveil && wellRevealEntry.cell.legal && wellRevealEntry.cell.action"
+                type="button"
+                class="btn btn-sm card-quick-btn card-quick-btn--well"
                 :disabled="sandboxBusy"
-                @change="handleBaseOrIlvlChange"
-              />
-            </label>
-          </div>
-
-          <div class="sim-btn-grid">
-            <button
-              type="button"
-              class="btn btn-sm"
-              :disabled="sandboxBusy"
-              @click="handleResetWhiteBase"
-            >
-              ↺ Новая белая база
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm btn-ghost"
-              :disabled="!undoStack.length || sandboxBusy"
-              @click="handleUndoStep"
-            >
-              ↩ Шаг назад ({{ undoStack.length }})
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              style="grid-column: 1 / -1"
-              :disabled="!solveRequest || sandboxBusy"
-              :title="
-                solveRequest
-                  ? 'Загрузить стартовый предмет цели или чистую целевую базу и ilvl'
-                  : 'Сначала настройте цель на вкладке крафта'
-              "
-              @click="handleCopyGoalStart"
-            >
-              Скопировать цель
-            </button>
-          </div>
-
-          <!-- Live Totals -->
-          <div class="sim-totals-row">
-            <div class="sim-total-box">
-              <span class="k">Потрачено</span>
-              <span class="v mono">{{ formatCost(sandboxSpentEx, activeSandboxDivRate) }}</span>
-            </div>
-            <div class="sim-total-box">
-              <span class="k">Шагов</span>
-              <span class="v mono">{{ sandboxStepCount }}</span>
-            </div>
-          </div>
-        </div>
-
-        <!-- Compact Scrollable Craft Log -->
-        <div class="panel sim-log-panel">
-          <div class="sim-log-head">
-            <span>Журнал крафта</span>
-            <span class="muted mono">{{ sandboxLog.length }}</span>
-          </div>
-          <div v-if="!sandboxLog.length" class="muted sim-log-empty">
-            Действия появятся здесь после первого применения валюты.
-          </div>
-          <div v-else class="sim-log-list">
-            <div v-for="entry in sandboxLog" :key="entry.id" class="sim-log-row">
-              <span class="sim-log-idx mono">#{{ entry.step }}</span>
-              <span v-if="entry.icons.length" class="orb-icons-inline orb-icons-inline--sm">
-                <template v-for="(ic, ii) in entry.icons" :key="`log-${entry.id}-${ii}`">
-                  <span v-if="ii > 0" class="orb-icons-plus">+</span>
-                  <GameIcon
-                    :icon-file="ic"
-                    :alt="entry.actionId"
-                    :size="16"
-                    :kind="iconKindForFile(ic, entry.actionId)"
-                    :tooltip-title="simActionIconTip(entry.actionId, entry.icons, ii)?.title"
-                    :tooltip-body="simActionIconTip(entry.actionId, entry.icons, ii)?.body"
-                    :tooltip-price="simActionIconTip(entry.actionId, entry.icons, ii)?.price"
-                  />
+                @click="executeSandboxStep(wellRevealEntry.cell.action.action_id)"
+              >
+                ✦ {{ formatLabel(wellRevealEntry.cell.nameEn, wellRevealEntry.cell.nameRu, lang) }}
+                <template v-if="wellRevealEntry.cell.costEx > 0">
+                  ({{ formatCompactCellPrice(wellRevealEntry.cell.costEx, activeSandboxDivRate) }})
                 </template>
-              </span>
-              <span class="sim-log-text">{{ lang === 'en' ? entry.textEn : entry.textRu }}</span>
-              <span v-if="entry.costEx > 0" class="sim-log-cost mono">
-                {{ formatDivShort(entry.costEx, activeSandboxDivRate) }}
-              </span>
+              </button>
+              <button
+                v-if="hasPendingForgemark && varricBenchCell.cell.legal && varricBenchCell.cell.action"
+                type="button"
+                class="btn btn-sm card-quick-btn card-quick-btn--varric"
+                :disabled="sandboxBusy"
+                @click="executeSandboxStep(varricBenchCell.cell.action.action_id)"
+              >
+                ⚒ {{ formatLabel(varricBenchCell.cell.nameEn, varricBenchCell.cell.nameRu, lang) }}
+              </button>
             </div>
-          </div>
-        </div>
-      </aside>
 
-      <!-- Right column: Well of Souls + filter + categorized actions -->
-      <section class="sim-right-col">
-        <div v-if="sandboxError" class="alert alert-error row-between">
-          <span>{{ sandboxError }}</span>
-          <div class="row-wrap" style="gap: 6px">
-            <button
-              v-if="actionsStale && !sandboxLoading"
-              type="button"
-              class="btn btn-sm"
-              @click="refreshSandboxActions()"
-            >
-              Повторить
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm btn-ghost"
-              aria-label="Закрыть сообщение об ошибке"
-              @click="sandboxError = null"
-            >
-              ×
-            </button>
-          </div>
-        </div>
-
-        <!-- Interactive Well of Souls Panel -->
-        <div v-if="pendingUnveil" class="panel sim-well-panel">
-          <div class="row-between" style="margin-bottom: 10px; flex-wrap: wrap">
-            <div class="row-wrap">
-              <h3 class="sim-well-title">Колодец душ — выберите 1 из {{ pendingUnveil.choices.length }}</h3>
-              <span v-if="pendingUnveil.slot" class="badge" :class="pendingUnveil.slot === 'Prefix' ? 'badge-prefix' : 'badge-suffix'">
-                {{ pendingUnveil.slot === 'Prefix' ? 'Префикс' : 'Суффикс' }}
-              </span>
-              <span v-if="pendingUnveil.used_echo" class="badge badge-warn">Эхо использовано</span>
+            <!-- ATOMIC WELL OF SOULS COLLAPSED BANNER -->
+            <div v-if="pendingUnveil && wellPanelCollapsed" class="well-collapsed-banner">
+              <div class="well-collapsed-info">
+                <span class="well-title">Колодец душ свёрнут</span>
+                <span v-if="wellTxnCostEx > 0" class="well-cost-badge">
+                  Накоплено: {{ formatCompactCellPrice(wellTxnCostEx, activeSandboxDivRate) }}
+                </span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm card-quick-btn card-quick-btn--well"
+                @click="handleReopenUnveil"
+              >
+                ✦ Вернуться к Колодцу Душ
+              </button>
             </div>
-            <div class="row-wrap" style="gap: 6px">
+
+            <!-- ATOMIC WELL OF SOULS INLINE UNVEIL PANEL -->
+            <div v-if="pendingUnveil && !wellPanelCollapsed" class="well-of-souls">
+              <div class="well-hdr">
+                <span class="well-title">
+                  Колодец душ — выберите 1 из {{ pendingUnveil.choices.length }}
+                  <span v-if="wellTxnCostEx > 0" class="well-cost-badge">
+                    ({{ formatCompactCellPrice(wellTxnCostEx, activeSandboxDivRate) }})
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  class="mod-picker-close"
+                  :disabled="sandboxBusy"
+                  title="Свернуть Колодец душ (выбор и накопленные затраты сохранятся)"
+                  @click="handleDismissUnveil"
+                >
+                  ×
+                </button>
+              </div>
+              <button
+                v-for="(choice, idx) in pendingUnveil.choices"
+                :key="`uw-${idx}-${choice.mod_group}-${choice.tier}`"
+                type="button"
+                class="well-choice"
+                :class="{ 'well-choice--goal': choice.matches_goal }"
+                :disabled="sandboxBusy"
+                @click="handlePickUnveilChoice(idx)"
+              >
+                <span class="well-choice-main">
+                  <span class="tier-chip t1">T{{ choice.tier }}</span>
+                  <span>{{ formatLabel(choice.label_en, choice.label_ru, lang) }}</span>
+                  <span
+                    v-if="formatRollInfo(choice.rolled_value, choice.roll_min, choice.roll_max)"
+                    class="well-choice-roll"
+                  >
+                    {{ formatRollInfo(choice.rolled_value, choice.roll_min, choice.roll_max) }}
+                  </span>
+                </span>
+                <span v-if="choice.matches_goal" class="badge badge-ok">✓ Цель</span>
+              </button>
               <button
                 v-if="pendingUnveil.can_echo_reroll && !pendingUnveil.used_echo"
                 type="button"
-                class="btn btn-sm sim-echo-btn"
+                class="well-reroll-btn"
                 :disabled="sandboxBusy"
                 @click="handleEchoReroll"
               >
-                Предзнаменование эха Бездны (переролл)
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm btn-ghost"
-                :disabled="sandboxBusy"
-                title="Закрыть текущее предложение Колодца душ и разблокировать действия"
-                @click="handleDismissUnveil"
-              >
-                Закрыть предложение
+                ↻ Переролл: Эхо Бездны (0 Ex)
               </button>
             </div>
-          </div>
 
-          <div class="sim-unveil-grid">
-            <button
-              v-for="(choice, idx) in pendingUnveil.choices"
-              :key="`unveil-${idx}-${choice.mod_group}-${choice.tier}`"
-              type="button"
-              class="sim-unveil-card"
-              :class="{ 'sim-unveil-card--goal': choice.matches_goal }"
-              :disabled="sandboxBusy"
-              @click="handlePickUnveilChoice(idx)"
-            >
-              <div class="row-between" style="width: 100%">
-                <div class="row-wrap" style="gap: 5px">
-                  <span class="badge" :class="choice.slot === 'Prefix' ? 'badge-prefix' : 'badge-suffix'">
-                    {{ choice.slot === 'Prefix' ? 'П' : 'С' }}
-                  </span>
-                  <span class="sim-tier-pill mono">T{{ choice.tier }}</span>
-                  <span class="muted mono" style="font-size: 0.72rem">ilvl {{ choice.ilvl_req }}</span>
-                </div>
-                <span v-if="choice.matches_goal" class="badge badge-ok">✓ Цель</span>
-              </div>
-              <div class="sim-unveil-label">
-                {{ formatLabel(choice.label_en, choice.label_ru, lang) }}
-              </div>
-              <div
-                v-if="formatRollInfo(choice.rolled_value, choice.roll_min, choice.roll_max)"
-                class="sim-unveil-roll mono"
-              >
-                Ролл: {{ formatRollInfo(choice.rolled_value, choice.roll_min, choice.roll_max) }}
-              </div>
-            </button>
+            <!-- Corrupted / Mirrored Stamps -->
+            <div v-if="currentItem.corrupted" class="corrupted-stamp">ОСКВЕРНЕНО</div>
+            <div v-if="currentItem.mirrored" class="mirrored-stamp">ОТРАЖЕНО</div>
           </div>
-        </div>
+        </aside>
+      </div>
 
-        <!-- Action Filter Bar -->
-        <div class="panel sim-filter-bar">
-          <input
-            v-model="actionSearch"
-            type="text"
-            class="input sim-search-input"
-            placeholder="Поиск сферы, предзнаменования, сущности..."
-          />
-          <label class="sim-check-lbl">
-            <input v-model="onlyLegalActions" type="checkbox" />
-            <span>Только доступные сейчас</span>
-          </label>
-          <span v-if="sandboxLoading || sandboxStepping" class="pill syncing">
-            <span class="sync-dot" />
-            <span>{{ sandboxStepping ? 'Применение...' : 'Обновление...' }}</span>
+      <!-- BOTTOM: HORIZONTAL UNIFIED HISTORY TIMELINE -->
+      <section class="panel history-panel" aria-label="История крафта с откатом">
+        <div class="history-hdr">
+          <span>
+            <strong>ИСТОРИЯ КРАФТА</strong> · нажмите любой шаг для мгновенного отката
+            (Ctrl+Z / Ctrl+Y)
           </span>
+          <span>{{ history.length }} снимок(ов)</span>
         </div>
-
-        <!-- Categorized Action Grid -->
-        <div class="sim-actions-scroll">
-          <div v-if="actionsStale && !sandboxLoading" class="panel muted" style="text-align: center">
-            Список действий не обновлён из-за ошибки загрузки. Нажмите «Повторить» для обновления.
-          </div>
-          <div v-else-if="!filteredActionGroups.length && !sandboxLoading" class="panel muted" style="text-align: center">
-            Нет действий по текущему фильтру. Отключите «Только доступные сейчас», чтобы увидеть причины блокировки.
-          </div>
-
-          <div
-            v-for="group in filteredActionGroups"
-            :key="group.category"
-            class="panel sim-cat-panel"
-          >
-            <div class="sim-cat-header">
-              <h4>{{ group.category }}</h4>
-              <span class="muted mono">{{ group.actions.length }}</span>
-            </div>
-            <div class="sim-action-grid">
-              <button
-                v-for="act in group.actions"
-                :key="act.action_id"
-                type="button"
-                class="sim-action-btn"
-                :class="{ 'sim-action-btn--disabled': !act.legal || sandboxBusy || actionsStale || pendingUnveil !== null }"
-                :disabled="!act.legal || sandboxBusy || actionsStale || pendingUnveil !== null"
-                :title="actionTooltip(act)"
-                @click="executeSandboxStep(act.action_id)"
-              >
-                <span class="orb-icons-inline sim-action-icons">
-                  <template v-if="act.icon_files.length">
-                    <template v-for="(ic, ii) in act.icon_files" :key="`${act.action_id}-ic-${ii}`">
-                      <span v-if="ii > 0" class="orb-icons-plus">+</span>
-                      <GameIcon
-                        :icon-file="ic"
-                        :alt="act.name_en"
-                        :size="act.icon_files.length > 1 ? 22 : 26"
-                        :kind="iconKindForFile(ic, act.action_id)"
-                        :tooltip-title="simActionIconTip(act.action_id, act.icon_files, ii)?.title"
-                        :tooltip-body="simActionIconTip(act.action_id, act.icon_files, ii)?.body"
-                        :tooltip-price="simActionIconTip(act.action_id, act.icon_files, ii)?.price"
-                      />
-                    </template>
-                  </template>
-                  <GameIcon
-                    v-else
-                    :icon-file="null"
-                    :alt="act.name_en"
-                    :size="26"
-                    :kind="iconKindForFile(null, act.action_id)"
-                    :tooltip-title="simActionIconTip(act.action_id, [], 0)?.title"
-                    :tooltip-body="simActionIconTip(act.action_id, [], 0)?.body"
-                    :tooltip-price="simActionIconTip(act.action_id, [], 0)?.price"
-                  />
+        <div ref="historyStripRef" class="history-strip">
+          <template v-for="(entry, idx) in history" :key="entry.id">
+            <span v-if="idx > 0" class="hist-arrow" aria-hidden="true">→</span>
+            <button
+              type="button"
+              class="hist-chip"
+              :class="{
+                current: idx === historyIndex,
+                future: idx > historyIndex,
+              }"
+              :disabled="pendingUnveil !== null || sandboxBusy"
+              @click="restoreHistoryIndex(idx)"
+            >
+              <GameIcon
+                v-if="entry.icons.length"
+                :icon-file="entry.icons[entry.icons.length - 1]"
+                :alt="entry.actionLabelEn"
+                :size="22"
+                :kind="iconKindForFile(entry.icons[entry.icons.length - 1], entry.actionId)"
+              />
+              <span class="hist-body">
+                <span class="hist-top">
+                  <span class="hist-title">{{ formatLabel(entry.actionLabelEn, entry.actionLabelRu, lang) }}</span>
+                  <span class="hist-step-num">#{{ entry.step }}</span>
                 </span>
-                <span class="sim-action-info">
-                  <span class="sim-action-name">{{ formatLabel(act.name_en, act.name_ru, lang) }}</span>
-                  <span v-if="actionEffectText(act)" class="sim-action-effect">{{ actionEffectText(act) }}</span>
-                  <span class="sim-action-cost mono">
-                    {{ act.cost_ex > 0 ? formatDivShort(act.cost_ex, activeSandboxDivRate) : '0 Ex' }}
-                  </span>
-                  <span v-if="!act.legal && act.disabled_reason" class="sim-action-reason">
-                    {{ act.disabled_reason }}
-                  </span>
+                <span class="hist-diff" :class="entry.diffTone">
+                  {{ lang === 'en' ? entry.diffSummaryEn : entry.diffSummaryRu }}
                 </span>
-              </button>
-            </div>
-          </div>
+                <span v-if="entry.stepCostEx > 0" class="hist-cost">
+                  +{{ formatCompactCellPrice(entry.stepCostEx, activeSandboxDivRate) }}
+                </span>
+              </span>
+            </button>
+          </template>
         </div>
       </section>
+
+      <!-- Floating Ghost Icon (Armed Cursor or Active Drag) -->
+      <Teleport to="body">
+        <div
+          v-if="armedCell || dragState?.dragging"
+          class="drag-ghost visible"
+          :style="{ left: `${pointerPos.x}px`, top: `${pointerPos.y}px` }"
+          aria-hidden="true"
+        >
+          <GameIcon
+            :icon-file="dragState?.dragging ? dragState.cell.iconFile : armedCell?.iconFile"
+            alt=""
+            :size="36"
+            kind="currency"
+          />
+        </div>
+
+        <div v-if="toasts.length" class="toast-stack" aria-live="polite">
+          <div
+            v-for="t in toasts"
+            :key="t.id"
+            class="toast"
+            :class="{ err: t.err }"
+          >
+            {{ t.text }}
+          </div>
+        </div>
+      </Teleport>
     </div>
 
     <!-- =================================================================== -->
-    <!-- MODE 2: STRATEGY AUTO-TESTER                                        -->
+    <!-- MODE 2: STRATEGY AUTO-TESTER (100% INTACT)                          -->
     <!-- =================================================================== -->
     <div v-else class="sim-strategy-wrap">
       <!-- Top Control Bar -->
@@ -1562,7 +5166,9 @@ onBeforeUnmount(() => {
               :key="opt.kind"
               type="button"
               class="sim-pill-btn"
-              :class="{ active: activeStrategyKind === opt.kind || opt.aliases.includes(activeStrategyKind) }"
+              :class="{
+                active: activeStrategyKind === opt.kind || opt.aliases.includes(activeStrategyKind),
+              }"
               :title="opt.aliasText ? `${opt.label} (${opt.aliasText})` : opt.label"
               :disabled="strategyLoading"
               @click="emit('update:strategyKind', opt.kind)"
@@ -1671,7 +5277,6 @@ onBeforeUnmount(() => {
 
       <!-- SINGLE-RUN PLAYBACK PANEL -->
       <div v-else-if="simResult && singleTrace" class="sim-single-wrap">
-        <!-- Playback controls + summary header -->
         <div class="panel sim-play-bar">
           <div class="row-between" style="flex-wrap: wrap; gap: 8px">
             <div class="row-wrap" style="gap: 6px">
@@ -1786,10 +5391,7 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="row-wrap" style="gap: 6px">
-              <span
-                class="badge"
-                :class="singleTrace.goal_achieved ? 'badge-ok' : 'badge-danger'"
-              >
+              <span class="badge" :class="singleTrace.goal_achieved ? 'badge-ok' : 'badge-danger'">
                 {{
                   singleTrace.goal_achieved
                     ? '✓ Цель достигнута'
@@ -1802,7 +5404,14 @@ onBeforeUnmount(() => {
                 Итого: <strong class="mono">{{ formatCost(singleTrace.total_cost_ex, strategyDivRate) }}</strong>
               </span>
               <span class="pill">
-                Теория: <strong class="mono">{{ simResult.theoretical_expected_ex == null ? '—' : formatCost(simResult.theoretical_expected_ex, strategyDivRate) }}</strong>
+                Теория:
+                <strong class="mono">
+                  {{
+                    simResult.theoretical_expected_ex == null
+                      ? '—'
+                      : formatCost(simResult.theoretical_expected_ex, strategyDivRate)
+                  }}
+                </strong>
               </span>
               <span
                 class="badge"
@@ -1819,7 +5428,8 @@ onBeforeUnmount(() => {
                     : 'Полный бюджет графа'
                 "
               >
-                Граф: <strong class="mono">{{ simResult.graph_states_used }} / {{ simResult.graph_max_states }}</strong>
+                Граф:
+                <strong class="mono">{{ simResult.graph_states_used }} / {{ simResult.graph_max_states }}</strong>
               </span>
               <button
                 type="button"
@@ -1875,9 +5485,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Two-column playback details -->
         <div class="sim-single-grid">
-          <!-- Left: live evolving Item Card + current Action Card -->
           <div class="sim-single-left">
             <div
               v-if="currentTraceStep"
@@ -1904,8 +5512,10 @@ onBeforeUnmount(() => {
                   </div>
                   <div class="sim-card-meta">
                     <div>
-                      Префиксы: <strong class="mono">{{ countBySlot(currentTraceStep.affix_lines, 'Prefix') }}/3</strong> ·
-                      Суффиксы: <strong class="mono">{{ countBySlot(currentTraceStep.affix_lines, 'Suffix') }}/3</strong>
+                      Префиксы:
+                      <strong class="mono">{{ countBySlot(currentTraceStep.affix_lines, 'Prefix') }}/3</strong> ·
+                      Суффиксы:
+                      <strong class="mono">{{ countBySlot(currentTraceStep.affix_lines, 'Suffix') }}/3</strong>
                     </div>
                     <div class="row-wrap" style="gap: 4px; margin-top: 3px">
                       <span v-if="currentTraceStep.is_goal" class="badge badge-ok">✓ Цель</span>
@@ -1943,7 +5553,6 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- Current Action Hero Card -->
             <div v-if="currentTraceStep" class="panel sim-step-card">
               <div class="row-between" style="margin-bottom: 6px">
                 <span class="muted mono">Шаг #{{ currentTraceStep.step_index }}</span>
@@ -1993,7 +5602,6 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- Right: Currency Spent + Step Timeline -->
           <div class="sim-single-right">
             <div class="panel sim-currency-panel">
               <div class="sim-cat-header">
@@ -2025,8 +5633,12 @@ onBeforeUnmount(() => {
                           <span>{{ formatLabel(c.name_en, c.name_ru, lang) }}</span>
                         </span>
                       </td>
-                      <td class="mono" style="text-align: right">{{ c.qty.toFixed(c.qty % 1 === 0 ? 0 : 1) }}</td>
-                      <td class="mono" style="text-align: right">{{ formatCost(c.cost_ex, strategyDivRate) }}</td>
+                      <td class="mono" style="text-align: right">
+                        {{ c.qty.toFixed(c.qty % 1 === 0 ? 0 : 1) }}
+                      </td>
+                      <td class="mono" style="text-align: right">
+                        {{ formatCost(c.cost_ex, strategyDivRate) }}
+                      </td>
                     </tr>
                   </tbody>
                 </table>
@@ -2082,7 +5694,6 @@ onBeforeUnmount(() => {
 
       <!-- BATCH STRESS-TEST PANEL -->
       <div v-else-if="simResult && batchSummary" class="sim-batch-scroll">
-        <!-- Side-by-side comparison -->
         <div class="sim-batch-top-grid">
           <div class="panel">
             <div class="panel-header">
@@ -2096,21 +5707,40 @@ onBeforeUnmount(() => {
                     : 'Полный граф решателя'
                 "
               >
-                Граф: <strong class="mono">{{ simResult.graph_states_used }} / {{ simResult.graph_max_states }}</strong>
+                Граф:
+                <strong class="mono">{{ simResult.graph_states_used }} / {{ simResult.graph_max_states }}</strong>
               </span>
             </div>
             <div class="mc-cells">
               <div class="mc-cell">
                 <div class="k">E[cost] (Ожидание)</div>
-                <div class="v mono">{{ simResult.theoretical_expected_ex == null ? '—' : formatCost(simResult.theoretical_expected_ex, strategyDivRate) }}</div>
+                <div class="v mono">
+                  {{
+                    simResult.theoretical_expected_ex == null
+                      ? '—'
+                      : formatCost(simResult.theoretical_expected_ex, strategyDivRate)
+                  }}
+                </div>
               </div>
               <div class="mc-cell">
                 <div class="k">Медиана P50</div>
-                <div class="v mono">{{ simResult.theoretical_p50_ex == null ? '—' : formatCost(simResult.theoretical_p50_ex, strategyDivRate) }}</div>
+                <div class="v mono">
+                  {{
+                    simResult.theoretical_p50_ex == null
+                      ? '—'
+                      : formatCost(simResult.theoretical_p50_ex, strategyDivRate)
+                  }}
+                </div>
               </div>
               <div class="mc-cell">
                 <div class="k">P90 (Хвост)</div>
-                <div class="v mono">{{ simResult.theoretical_p90_ex == null ? '—' : formatCost(simResult.theoretical_p90_ex, strategyDivRate) }}</div>
+                <div class="v mono">
+                  {{
+                    simResult.theoretical_p90_ex == null
+                      ? '—'
+                      : formatCost(simResult.theoretical_p90_ex, strategyDivRate)
+                  }}
+                </div>
               </div>
             </div>
             <div v-if="simResult.graph_truncated" class="alert alert-warn" style="margin-top: 10px">
@@ -2159,23 +5789,33 @@ onBeforeUnmount(() => {
             <div v-if="batchSummary.total_runs" class="mc-cells">
               <div class="mc-cell">
                 <div class="k">Среднее</div>
-                <div class="v mono">{{ batchSummary.completed_runs ? formatCost(batchSummary.mean_ex, strategyDivRate) : '—' }}</div>
+                <div class="v mono">
+                  {{ batchSummary.completed_runs ? formatCost(batchSummary.mean_ex, strategyDivRate) : '—' }}
+                </div>
               </div>
               <div class="mc-cell">
                 <div class="k">Медиана P50</div>
-                <div class="v mono">{{ batchSummary.p50_ex == null ? '—' : formatCost(batchSummary.p50_ex, strategyDivRate) }}</div>
+                <div class="v mono">
+                  {{ batchSummary.p50_ex == null ? '—' : formatCost(batchSummary.p50_ex, strategyDivRate) }}
+                </div>
               </div>
               <div class="mc-cell">
                 <div class="k">P90</div>
-                <div class="v mono">{{ batchSummary.p90_ex == null ? '—' : formatCost(batchSummary.p90_ex, strategyDivRate) }}</div>
+                <div class="v mono">
+                  {{ batchSummary.p90_ex == null ? '—' : formatCost(batchSummary.p90_ex, strategyDivRate) }}
+                </div>
               </div>
               <div class="mc-cell">
                 <div class="k">Мин</div>
-                <div class="v mono">{{ batchSummary.completed_runs ? formatCost(batchSummary.min_ex, strategyDivRate) : '—' }}</div>
+                <div class="v mono">
+                  {{ batchSummary.completed_runs ? formatCost(batchSummary.min_ex, strategyDivRate) : '—' }}
+                </div>
               </div>
               <div class="mc-cell">
                 <div class="k">Макс</div>
-                <div class="v mono">{{ batchSummary.completed_runs ? formatCost(batchSummary.max_ex, strategyDivRate) : '—' }}</div>
+                <div class="v mono">
+                  {{ batchSummary.completed_runs ? formatCost(batchSummary.max_ex, strategyDivRate) : '—' }}
+                </div>
               </div>
               <div class="mc-cell">
                 <div class="k">Ср. шагов</div>
@@ -2187,9 +5827,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="mc-cell">
                 <div class="k">Успешных</div>
-                <div class="v mono">
-                  {{ batchSummary.completed_runs }} / {{ batchSummary.total_runs }}
-                </div>
+                <div class="v mono">{{ batchSummary.completed_runs }} / {{ batchSummary.total_runs }}</div>
               </div>
             </div>
             <div v-if="batchSummary.censored_runs > 0" class="alert alert-warn" style="margin-top: 10px">
@@ -2200,7 +5838,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Bottom grid: Average currency spent + Luckiest craft card -->
         <div v-if="batchSummary.total_runs" class="sim-batch-bottom-grid">
           <div class="panel">
             <div class="panel-header">
@@ -2274,7 +5911,8 @@ onBeforeUnmount(() => {
                       <strong class="mono">{{ countBySlot(batchSummary.luckiest_final_affixes, 'Suffix') }}/3</strong>
                     </div>
                     <div v-if="batchSummary.luckiest_cost_ex !== null" class="muted">
-                      Итоговая цена: <strong class="mono">{{ formatCost(batchSummary.luckiest_cost_ex, strategyDivRate) }}</strong>
+                      Итоговая цена:
+                      <strong class="mono">{{ formatCost(batchSummary.luckiest_cost_ex, strategyDivRate) }}</strong>
                     </div>
                   </div>
                 </div>
@@ -2316,12 +5954,21 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .sim-root {
+  --bg-slot: #0e0c0a;
+  --border-bronze-dim: #2f2518;
+  --text-amber: #e2a23f;
+  --text-emerald: #4fd18b;
+  --radius-sm: 2px;
+  --radius-md: 3px;
+  --cell-size: 56px;
+  --fp-cell: 38px;
   height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   overflow: hidden;
+  font-variant-numeric: tabular-nums;
 }
 
 .sim-mode-bar {
@@ -2330,8 +5977,8 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 9px 12px;
+  gap: 8px;
+  padding: 6px 10px;
 }
 
 .sim-mode-tabs {
@@ -2343,20 +5990,21 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 14px;
+  padding: 5px 12px;
   border: 1px solid #483825;
+  border-radius: var(--radius-sm);
   background: linear-gradient(180deg, #1b1612, #120f0c);
   color: var(--text-muted);
   font-family: var(--font-display);
-  font-size: 0.88rem;
+  font-size: 0.84rem;
   letter-spacing: 0.03em;
   cursor: pointer;
   transition: all 0.14s ease;
 }
 
 .sim-inline-icon {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
   flex-shrink: 0;
   color: var(--text-gold);
 }
@@ -2370,88 +6018,2246 @@ onBeforeUnmount(() => {
   border-color: var(--border-bright);
   background: linear-gradient(180deg, #342718, #1c150e);
   color: var(--text-gold);
-  box-shadow: 0 0 12px rgba(200, 164, 100, 0.22);
+  box-shadow: 0 0 10px rgba(200, 164, 100, 0.2);
 }
 
-/* Mode 1: Manual Sandbox */
-.sim-sandbox-body {
+/* ========================================================================= */
+/* MODE 1: POE 2 CRAFTING BENCH SHELL                                        */
+/* ========================================================================= */
+.bench-shell {
   flex: 1;
   min-height: 0;
   display: flex;
-  gap: 12px;
-  overflow: hidden;
-}
-
-.sim-left-col {
-  width: 360px;
-  flex-shrink: 0;
-  min-height: 0;
-  display: flex;
   flex-direction: column;
-  gap: 10px;
+  justify-content: flex-start;
+  gap: 8px;
   overflow-y: auto;
   padding-right: 2px;
 }
 
-.sim-right-col {
+.bench-topbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  background: var(--bg-stone);
+  border: 1px solid var(--border-bronze);
+  border-radius: var(--radius-md);
+}
+
+.bench-topbar-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ctrl-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--bg-slot);
+  border: 1px solid var(--border-bronze-dim);
+  border-radius: var(--radius-sm);
+  padding: 2px 7px;
+  height: 30px;
+}
+
+.ctrl-label {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.ctrl-select,
+.ctrl-num {
+  background: transparent;
+  border: none;
+  color: var(--text-main);
+  font-size: 12px;
+  font-weight: 600;
+  outline: none;
+}
+
+.ctrl-select {
+  cursor: pointer;
+  max-width: 210px;
+}
+
+.ctrl-select option {
+  background: #1a1612;
+  color: var(--text-main);
+}
+
+.ctrl-num {
+  width: 44px;
+  text-align: center;
+}
+
+.rarity-badge {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-bronze);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--bg-slot);
+}
+
+.rarity-badge--sm {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+
+.rarity-badge.normal {
+  color: #d4cdc2;
+  border-color: #5a5248;
+}
+
+.rarity-badge.magic {
+  color: var(--text-magic);
+  border-color: #3f5599;
+  background: rgba(121, 152, 248, 0.08);
+}
+
+.rarity-badge.rare {
+  color: var(--text-rare);
+  border-color: var(--border-gold);
+  background: rgba(240, 208, 124, 0.08);
+}
+
+.rarity-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.unavail-toggle {
+  display: inline-flex;
+  height: 30px;
+  background: var(--bg-slot);
+  border: 1px solid var(--border-bronze-dim);
+  border-radius: var(--radius-sm);
+  padding: 2px;
+}
+
+.unavail-toggle button {
+  background: transparent;
+  border: none;
+  padding: 0 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+  border-radius: 2px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.unavail-toggle button.active {
+  background: #231c14;
+  color: var(--border-bright);
+  box-shadow: inset 0 0 0 1px var(--border-gold);
+}
+
+.bench-btn {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-bronze);
+  background: var(--bg-panel);
+  color: var(--text-main);
+  font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.bench-btn:hover:not(:disabled) {
+  border-color: var(--border-gold);
+  background: var(--bg-elevated);
+  color: var(--border-bright);
+}
+
+.bench-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.bench-btn--danger:hover:not(:disabled) {
+  border-color: var(--text-crimson);
+  color: #f4a4a1;
+}
+
+/* Cost KPI Pill + Popover */
+.cost-wrap {
+  position: relative;
+}
+
+.cost-pill {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-gold);
+  background: #1c160f;
+  color: var(--border-bright);
+  font-size: 12px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cost-pill:hover {
+  border-color: var(--border-bright);
+  background: #241c13;
+}
+
+.cost-pill .ex-val {
+  color: var(--text-muted);
+  font-weight: 600;
+  font-size: 11px;
+}
+
+.cost-step-cnt {
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.cost-popover {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  width: 330px;
+  background: #171310;
+  border: 1px solid var(--border-gold);
+  border-radius: var(--radius-md);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.78);
+  padding: 10px 12px;
+  z-index: 90;
+}
+
+.cost-pop-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--border-bronze-dim);
+}
+
+.cost-pop-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  color: var(--border-bright);
+}
+
+.cost-pop-rate {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.cost-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cost-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  padding: 3px 6px;
+  background: var(--bg-slot);
+  border-radius: 2px;
+}
+
+.cost-row-name {
   flex: 1;
   min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
   overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.sim-actions-scroll {
+.cost-row-qty {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.cost-row-sum {
+  color: var(--border-bright);
+  font-weight: 700;
+  min-width: 62px;
+  text-align: right;
+}
+
+.bench-alert {
+  flex-shrink: 0;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+/* Main 2-Column Workspace */
+.bench-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.48fr) minmax(355px, 0.92fr);
+  gap: 10px;
+  align-items: start;
+}
+
+/* Left/Center Bench Panel */
+.bench-panel {
+  display: flex;
+  flex-direction: column;
+  padding: 9px 11px 10px;
+  gap: 8px;
+  border-radius: var(--radius-md);
+}
+
+.bench-tabs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--border-bronze-dim);
+  padding-bottom: 7px;
+  flex-wrap: wrap;
+}
+
+.bench-tabs {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.tab-btn {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  transition: all 110ms;
+}
+
+.tab-btn:hover {
+  color: var(--text-main);
+  background: rgba(184, 148, 86, 0.08);
+}
+
+.tab-btn.active {
+  color: var(--border-bright);
+  background: #231c14;
+  border-color: var(--border-gold);
+}
+
+.tab-count {
+  font-size: 10px;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background: rgba(143, 113, 65, 0.18);
+  color: var(--border-bright);
+}
+
+.tab-btn:not(.active) .tab-count {
+  background: rgba(166, 153, 132, 0.1);
+  color: var(--text-muted);
+}
+
+.bench-search-wrap {
+  display: flex;
+  align-items: center;
+  background: var(--bg-slot);
+  border: 1px solid var(--border-bronze);
+  border-radius: var(--radius-sm);
+  padding: 0 8px;
+  height: 28px;
+  min-width: 195px;
+}
+
+.bench-search-wrap input {
+  background: transparent;
+  border: none;
+  outline: none;
+  font-size: 11.5px;
+  width: 100%;
+  color: var(--text-main);
+}
+
+/* Active Omens & Lock Strip */
+.active-omens-strip {
+  min-height: 32px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 9px;
+  background: rgba(10, 9, 8, 0.68);
+  border: 1px solid var(--border-bronze-dim);
+  border-radius: var(--radius-sm);
+}
+
+.active-omens-empty {
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.lock-banner {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 2px;
+  background: #282012;
+  border: 1px solid var(--border-bright);
+  color: var(--border-bright);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.lock-preview-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 2px;
+  border: 1px solid var(--border-gold);
+  background: #1b160f;
+  color: var(--text-main);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lock-preview-pill:hover:not(:disabled) {
+  border-color: var(--border-bright);
+  color: var(--border-bright);
+}
+
+.lock-preview-pill:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.lock-free-tag {
+  color: var(--text-emerald);
+  font-weight: 700;
+}
+
+.lock-cost-tag {
+  color: var(--border-bright);
+  font-weight: 700;
+}
+
+.lock-reset-pill {
+  padding: 2px 7px;
+  border-radius: 2px;
+  border: 1px solid #7d2c2a;
+  background: #1e1110;
+  color: #f4a4a1;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.lock-reset-pill:hover:not(:disabled) {
+  border-color: var(--text-crimson);
+}
+
+.active-omen-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px 2px 4px;
+  border-radius: 2px;
+  background: #221b12;
+  border: 1px solid var(--border-gold);
+  color: var(--border-bright);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.active-omen-chip button {
+  background: transparent;
+  border: none;
+  color: var(--border-bright);
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.lock-chooser-card,
+.lock-foresight-card {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-bright);
+  background: #1a150c;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lock-chooser-hdr,
+.lock-foresight-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--border-bright);
+  font-weight: 700;
+}
+
+.lock-chooser-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.lock-foresight-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.lock-foresight-title {
+  font-family: var(--font-display);
+  color: var(--border-bright);
+}
+
+.lock-foresight-diff {
+  font-size: 12px;
+  color: #fff2d1;
+}
+
+.lock-foresight-mods {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.lock-mod-pill {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 2px;
+  background: #120f0c;
+  border: 1px solid var(--border-bronze-dim);
+  color: var(--text-magic);
+}
+
+.lock-mod-pill.is-goal {
+  border-color: var(--text-emerald);
+  color: var(--text-emerald);
+}
+
+/* Three-Part Symmetric Stage */
+.bench-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 176px minmax(0, 1fr);
+  gap: 10px;
+  align-items: stretch;
+  min-height: 306px;
+}
+
+.wing {
+  background: rgba(10, 9, 8, 0.56);
+  border: 1px solid var(--border-bronze-dim);
+  border-radius: var(--radius-md);
+  padding: 8px 9px;
+  min-height: 300px;
+  max-height: 356px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.wing-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  padding-bottom: 4px;
+  border-bottom: 1px solid rgba(90, 70, 44, 0.45);
+}
+
+.wing-scroll-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 5px;
   padding-right: 2px;
 }
 
-@media (max-width: 980px) {
-  .sim-sandbox-body {
-    flex-direction: column;
-    overflow-y: auto;
-  }
+.wing-empty {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  padding: 10px 4px;
+  text-align: center;
+}
 
-  .sim-left-col {
-    width: 100%;
-    overflow-y: visible;
-  }
+.wing-section-lbl {
+  font-size: 10px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
 
-  .sim-right-col {
-    overflow: visible;
+.wing-divider {
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--border-bronze), transparent);
+  margin: 2px 0;
+  flex-shrink: 0;
+}
+
+/* 5x3 Tiered Matrix */
+.matrix-grid {
+  display: grid;
+  grid-template-columns: 72px repeat(3, var(--cell-size));
+  gap: 5px;
+  align-items: center;
+  justify-content: center;
+  margin: auto 0;
+}
+
+.matrix-col-hdr {
+  text-align: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+}
+
+.matrix-col-hdr.t2 {
+  color: #c7d4e6;
+}
+
+.matrix-col-hdr.t3 {
+  color: var(--border-bright);
+}
+
+.matrix-row-lbl {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-main);
+  text-align: right;
+  padding-right: 4px;
+  line-height: 1.15;
+}
+
+.matrix-row-lbl small {
+  display: block;
+  font-size: 9.5px;
+  color: var(--text-dim);
+  font-weight: 400;
+}
+
+/* Right Wing Grids (zero orphan wrap!) */
+.orb-grid.mod-five {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(42px, var(--cell-size)));
+  gap: 5px;
+  justify-content: center;
+}
+
+.orb-grid.mod-five .orb-cell {
+  width: 100%;
+  height: var(--cell-size);
+}
+
+.orb-grid.enh-four {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(44px, var(--cell-size)));
+  gap: 6px;
+  justify-content: center;
+}
+
+.orb-grid.enh-four .orb-cell {
+  width: 100%;
+  height: var(--cell-size);
+}
+
+/* Orb Cell Button */
+.orb-cell {
+  position: relative;
+  width: var(--cell-size);
+  height: var(--cell-size);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-bronze);
+  background: var(--bg-slot);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  cursor: pointer;
+  user-select: none;
+  touch-action: none;
+  transition: border-color 110ms, background 110ms, opacity 110ms, filter 110ms;
+}
+
+.orb-cell.wide {
+  width: 100%;
+  height: auto;
+  min-height: 44px;
+  flex-direction: row;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 5px 8px;
+  flex-shrink: 0;
+}
+
+.orb-cell-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+}
+
+.orb-cell-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-main);
+  line-height: 1.18;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.orb-cell-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.cat-tag {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.orb-cell:hover:not(.disabled) {
+  border-color: var(--border-bright);
+  background: #1f1912;
+  box-shadow: inset 0 0 0 1px rgba(216, 184, 115, 0.35);
+}
+
+.orb-cell.armed {
+  border-color: var(--border-bright);
+  background: #292012;
+  box-shadow: 0 0 0 1px var(--border-bright);
+}
+
+.orb-cell.tier-2 {
+  border-color: #637388;
+  background: #121418;
+}
+
+.orb-cell.tier-3 {
+  border-color: var(--border-gold);
+  background: #1a150e;
+}
+
+.orb-cell.alloy-cell {
+  border-color: #4f6b7a;
+  background: #10161a;
+}
+
+.orb-cell.varric-ready,
+.orb-cell.well-ready {
+  border-color: var(--text-emerald);
+  background: #112219;
+}
+
+.orb-cell.lock-orb {
+  border-color: var(--border-gold);
+  background: #1c160d;
+}
+
+.orb-cell.lock-orb.active-lock {
+  border-color: var(--border-bright);
+  background: #282012;
+  box-shadow: inset 0 0 0 1px var(--border-bright);
+}
+
+.orb-tier-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  font-family: var(--font-display);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 1px 3px;
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.orb-tier-badge.t1 {
+  background: #14110e;
+  color: var(--text-dim);
+}
+
+.orb-tier-badge.t2 {
+  background: #1d2633;
+  color: #c7d6ec;
+  border: 1px solid #536682;
+}
+
+.orb-tier-badge.t3 {
+  background: #2e220f;
+  color: var(--border-bright);
+  border: 1px solid var(--border-gold);
+}
+
+.orb-price-tag {
+  position: absolute;
+  bottom: 1px;
+  left: 2px;
+  right: 2px;
+  text-align: center;
+  font-size: 9px;
+  font-weight: 700;
+  color: #d9c7a3;
+  background: rgba(10, 9, 8, 0.82);
+  border-radius: 2px;
+  line-height: 1.2;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.orb-cell.disabled {
+  opacity: 0.28;
+  filter: grayscale(0.85);
+  cursor: not-allowed;
+  border-color: #2b241c;
+}
+
+.orb-cell.disabled:hover {
+  opacity: 0.48;
+  border-color: #5c3a37;
+}
+
+.orb-cell.hidden-compact {
+  display: none;
+}
+
+.orb-cell.frozen-placeholder {
+  opacity: 0.14;
+  filter: grayscale(1);
+  pointer-events: none;
+  border-style: dashed;
+}
+
+.orb-cell.dragging-src {
+  opacity: 0.35;
+  border-style: dashed;
+}
+
+.inline-omen-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.inline-omen-btn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-bronze-dim);
+  background: var(--bg-slot);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.inline-omen-btn.active {
+  border-color: var(--border-bright);
+  background: #241c11;
+  color: var(--border-bright);
+}
+
+.inline-omen-px {
+  margin-left: auto;
+  font-size: 9.5px;
+  color: #d9c7a3;
+}
+
+.cat-tier-pills {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.mini-pill {
+  padding: 1px 6px;
+  border-radius: 2px;
+  border: 1px solid var(--border-bronze-dim);
+  background: var(--bg-slot);
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mini-pill.active {
+  border-color: var(--border-bright);
+  background: #241c11;
+  color: var(--border-bright);
+}
+
+.bones-omen-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 5px;
+}
+
+/* CENTER PEDESTAL */
+.pedestal-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+.pedestal {
+  position: relative;
+  width: 168px;
+  height: 260px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-gold);
+  background-color: #0d0b09;
+  background-image:
+    linear-gradient(rgba(74, 57, 36, 0.09) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(74, 57, 36, 0.09) 1px, transparent 1px);
+  background-size: 16px 16px;
+  box-shadow:
+    inset 0 0 0 3px #0a0908,
+    inset 0 0 0 4px var(--border-bronze);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 130ms, box-shadow 140ms;
+}
+
+.pedestal.drop-armed {
+  cursor: crosshair;
+}
+
+.pedestal::before,
+.pedestal::after {
+  content: '';
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: var(--border-bronze);
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+.pedestal::before {
+  top: 9px;
+}
+
+.pedestal::after {
+  bottom: 9px;
+}
+
+.pedestal.rarity-magic {
+  border-color: #465d9c;
+}
+
+.pedestal.rarity-rare {
+  border-color: var(--border-gold);
+}
+
+.pedestal.corrupted {
+  border-color: #7d2c2a;
+  box-shadow:
+    inset 0 0 0 3px #0a0908,
+    inset 0 0 0 4px #6b2624;
+}
+
+.pedestal.drop-active {
+  border-color: var(--border-bright);
+  box-shadow:
+    inset 0 0 0 3px #0a0908,
+    inset 0 0 0 5px var(--border-bright);
+}
+
+.pedestal.drop-active.drop-destructive {
+  border-color: var(--text-crimson);
+  box-shadow:
+    inset 0 0 0 3px #0a0908,
+    inset 0 0 0 5px var(--text-crimson);
+}
+
+.pedestal.drop-active.drop-additive {
+  border-color: var(--text-emerald);
+  box-shadow:
+    inset 0 0 0 3px #0a0908,
+    inset 0 0 0 5px var(--text-emerald);
+}
+
+.pedestal-badge-top {
+  position: absolute;
+  top: 12px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  pointer-events: none;
+}
+
+.pedestal-badge-bot {
+  position: absolute;
+  bottom: 11px;
+  font-size: 10px;
+  color: var(--text-muted);
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ped-q-tag {
+  color: var(--border-bright);
+  font-weight: 700;
+}
+
+.item-grid-footprint {
+  position: relative;
+  display: grid;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 2px;
+  background: #090807;
+  border: 1px solid var(--border-gold);
+  transition: opacity 140ms ease, transform 140ms ease, border-color 140ms ease;
+}
+
+.item-grid-footprint.fading {
+  opacity: 0;
+  transform: scale(0.97);
+}
+
+.footprint-cell {
+  width: var(--fp-cell);
+  height: var(--fp-cell);
+  border: 1px solid rgba(143, 113, 65, 0.42);
+  background: #171310;
+  border-radius: 1px;
+}
+
+.item-footprint-art {
+  position: absolute;
+  inset: 4px;
+  width: calc(100% - 8px);
+  height: calc(100% - 8px);
+  object-fit: contain;
+  pointer-events: none;
+  filter: drop-shadow(0 0 8px rgba(228, 197, 128, 0.2)) brightness(1.12) contrast(1.05);
+}
+
+.socket-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.socket-pip {
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 800;
+  box-shadow: 0 0 6px rgba(0, 0, 0, 0.9);
+  pointer-events: auto;
+}
+
+.socket-pip--empty {
+  background: radial-gradient(circle at 35% 35%, #2f2a24, #090807 75%);
+  border: 2px solid #c9a76a;
+}
+
+.socket-pip--astrid {
+  background: radial-gradient(circle at 35% 35%, #5ee69c, #17492f 78%);
+  border: 2px solid #e4c580;
+  color: #09160e;
+}
+
+.socket-pip--occupied {
+  background: radial-gradient(circle at 35% 35%, #7998f8, #1a2440 78%);
+  border: 2px solid #a8c0ff;
+}
+
+.socket-pip--unknown {
+  background: #23201c;
+  border: 2px dashed #796d5c;
+  color: #a69984;
+}
+
+.pedestal-flash {
+  position: absolute;
+  inset: 0;
+  border-radius: 3px;
+  pointer-events: none;
+  opacity: 0;
+}
+
+.pedestal-flash.run-gold {
+  animation: pFlashGold 380ms ease-out;
+}
+
+.pedestal-flash.run-crimson {
+  animation: pFlashRed 380ms ease-out;
+}
+
+.pedestal-flash.run-emerald {
+  animation: pFlashGreen 380ms ease-out;
+}
+
+@keyframes pFlashGold {
+  0% {
+    opacity: 0.7;
+    box-shadow: inset 0 0 36px rgba(228, 197, 128, 0.85);
+  }
+  100% {
+    opacity: 0;
   }
 }
 
+@keyframes pFlashRed {
+  0% {
+    opacity: 0.75;
+    box-shadow: inset 0 0 36px rgba(224, 97, 93, 0.9);
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes pFlashGreen {
+  0% {
+    opacity: 0.7;
+    box-shadow: inset 0 0 36px rgba(79, 209, 139, 0.85);
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.pedestal-caption {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  text-align: center;
+  line-height: 1.25;
+}
+
+.pedestal-caption strong {
+  color: var(--border-bright);
+}
+
+/* PERMANENT OMEN TOGGLE ROWS */
+.omens-section {
+  background: rgba(10, 9, 8, 0.6);
+  border: 1px solid var(--border-bronze-dim);
+  border-radius: var(--radius-md);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.omens-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+.omens-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 5px;
+}
+
+.omen-btn {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-bronze-dim);
+  background: var(--bg-slot);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 110ms, background 110ms;
+  min-height: 38px;
+}
+
+.omen-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.omen-name {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-main);
+  line-height: 1.15;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.omen-sub {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.omen-sub span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.omen-sub strong {
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: #d9c7a3;
+}
+
+.omen-btn:hover:not(:disabled) {
+  border-color: var(--border-gold);
+  background: var(--bg-panel);
+}
+
+.omen-btn.active {
+  border-color: var(--border-bright);
+  background: #241c11;
+  box-shadow: inset 0 0 0 1px rgba(216, 184, 115, 0.45);
+}
+
+.omen-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.omen-on-badge {
+  position: absolute;
+  top: 2px;
+  right: 3px;
+  font-size: 8.5px;
+  font-weight: 800;
+  padding: 1px 3px;
+  border-radius: 2px;
+  background: var(--border-bright);
+  color: #141009;
+  display: none;
+}
+
+.omen-btn.active .omen-on-badge {
+  display: inline-block;
+}
+
+/* FIXED LIVE IMPACT PREVIEW BAR */
+.preview-bar {
+  min-height: 82px;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-bronze);
+  background: var(--bg-slot);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+}
+
+.preview-bar.preview-foresight {
+  border-color: var(--border-bright);
+  background: #1c160d;
+}
+
+.preview-bar.preview-illegal {
+  border-color: #7c3532;
+  background: #19100f;
+}
+
+.preview-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.preview-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.preview-name {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  color: var(--border-bright);
+  font-weight: 700;
+}
+
+.preview-omen-tag {
+  font-size: 11px;
+  color: #e4c580;
+  background: #221b12;
+  border: 1px solid var(--border-gold);
+  padding: 1px 6px;
+  border-radius: 2px;
+}
+
+.preview-cost {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-rare);
+  background: rgba(10, 9, 8, 0.78);
+  border: 1px solid var(--border-bronze);
+  padding: 2px 7px;
+  border-radius: 2px;
+}
+
+.preview-desc {
+  font-size: 12px;
+  color: var(--text-main);
+}
+
+.preview-desc.illegal-txt {
+  color: #f28e8a;
+  font-weight: 600;
+}
+
+.preview-detail-inline {
+  color: var(--text-muted);
+}
+
+.preview-idle {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.preview-odds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.odds-chip {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 2px;
+  background: rgba(10, 9, 8, 0.8);
+  border: 1px solid var(--border-bronze-dim);
+  color: var(--text-muted);
+}
+
+.odds-chip strong {
+  color: var(--text-main);
+}
+
+/* RIGHT: PINNED POE 2 ITEM TOOLTIP CARD */
+.item-card-panel {
+  position: sticky;
+  top: 0;
+  padding: 0;
+  overflow: hidden;
+  background: #0c0b0a;
+  border: 1px solid var(--border-bronze);
+  border-radius: var(--radius-md);
+}
+
+.poe-body {
+  padding: 8px 12px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.poe-props {
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.poe-props .val {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.poe-implicit-list {
+  text-align: center;
+  font-size: 12px;
+  color: #9bb3ff;
+  padding: 2px 0;
+}
+
+.affix-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.affix-group-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+  padding: 2px 2px 0;
+}
+
+.affix-group-hdr .cnt {
+  color: var(--border-bright);
+  font-weight: 700;
+}
+
+.mod-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(74, 57, 36, 0.45);
+  background: #14110e;
+  transition: border-color 110ms, background 110ms, opacity 110ms;
+}
+
+.mod-row:hover {
+  border-color: var(--border-bronze);
+  background: #1c1712;
+}
+
+.mod-row.fractured {
+  border-color: rgba(200, 155, 94, 0.72);
+  background: #1f1910;
+}
+
+.mod-row.desecrated {
+  border-color: rgba(79, 209, 139, 0.6);
+  background: #101f17;
+}
+
+.mod-row.forgemark {
+  border-color: rgba(228, 197, 128, 0.75);
+  background: #221a0f;
+}
+
+.mod-row.goal-hit {
+  box-shadow: inset 2px 0 0 var(--text-emerald);
+}
+
+/* Impact Highlights */
+.mod-row.hl-annul {
+  border-color: var(--text-crimson) !important;
+  background: rgba(217, 83, 79, 0.16) !important;
+}
+
+.mod-row.hl-chaos {
+  border-color: var(--text-amber) !important;
+  background: rgba(226, 162, 63, 0.15) !important;
+}
+
+.mod-row.hl-whittle {
+  border-color: #f0ae4a !important;
+  background: rgba(240, 174, 74, 0.22) !important;
+  box-shadow: inset 2px 0 0 #f0ae4a;
+}
+
+.mod-row.hl-fracture {
+  border-color: var(--border-bright) !important;
+  background: rgba(216, 184, 115, 0.16) !important;
+}
+
+.mod-row.hl-divine {
+  border-color: var(--text-magic) !important;
+  background: rgba(121, 152, 248, 0.15) !important;
+}
+
+.mod-row.hl-reveal {
+  border-color: var(--text-emerald) !important;
+  background: rgba(79, 209, 139, 0.16) !important;
+}
+
+.mod-row.hl-shielded {
+  opacity: 0.54;
+}
+
+.impact-badge {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 2px;
+}
+
+.impact-badge.annul {
+  background: var(--text-crimson);
+  color: #160909;
+}
+
+.impact-badge.chaos {
+  background: var(--text-amber);
+  color: #1a1104;
+}
+
+.impact-badge.fracture {
+  background: var(--border-bright);
+  color: #1a1306;
+}
+
+.impact-badge.divine {
+  background: var(--text-magic);
+  color: #0a1026;
+}
+
+.impact-badge.reveal {
+  background: var(--text-emerald);
+  color: #081810;
+}
+
+.tier-chip {
+  flex-shrink: 0;
+  font-family: var(--font-display);
+  font-size: 10.5px;
+  font-weight: 700;
+  min-width: 24px;
+  text-align: center;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background: #14110e;
+  border: 1px solid var(--border-bronze);
+  color: var(--text-muted);
+}
+
+.tier-chip.t1 {
+  color: var(--border-bright);
+  border-color: var(--border-gold);
+  background: rgba(228, 197, 128, 0.14);
+}
+
+.tier-chip.t2 {
+  color: #b9d2ff;
+  border-color: #4f6ca8;
+}
+
+.mod-text-col {
+  flex: 1;
+  min-width: 0;
+}
+
+.mod-stat {
+  font-size: 12px;
+  color: #93b0ff;
+  line-height: 1.25;
+}
+
+.mod-row.fractured .mod-stat {
+  color: var(--text-fractured);
+}
+
+.mod-row.desecrated .mod-stat {
+  color: var(--text-desecrated);
+}
+
+.mod-row.forgemark .mod-stat {
+  color: var(--border-bright);
+}
+
+.mod-stat .num {
+  color: #e8f0ff;
+  font-weight: 700;
+  margin-left: 4px;
+}
+
+.mod-meta-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 10px;
+  color: var(--text-dim);
+  margin-top: 1px;
+}
+
+.mod-ilvl-pill {
+  padding: 0 4px;
+  border-radius: 2px;
+  background: rgba(10, 9, 8, 0.65);
+}
+
+.mod-row.hl-whittle .mod-ilvl-pill {
+  background: #ffbc42;
+  color: #171005;
+  font-weight: 800;
+}
+
+.tag-frac {
+  color: var(--text-fractured);
+  font-weight: 600;
+}
+
+.tag-fm {
+  color: var(--border-bright);
+  font-weight: 700;
+}
+
+.tag-desec {
+  color: var(--text-desecrated);
+  font-weight: 600;
+}
+
+.tag-craft {
+  color: #63d4f2;
+  font-weight: 600;
+}
+
+.tag-goal {
+  color: var(--text-emerald);
+  font-weight: 700;
+}
+
+.mod-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  opacity: 0;
+  transition: opacity 110ms;
+}
+
+.mod-row:hover .mod-actions,
+.mod-row:focus-within .mod-actions {
+  opacity: 1;
+}
+
+.mod-act-btn {
+  width: 21px;
+  height: 21px;
+  border-radius: 2px;
+  border: 1px solid var(--border-bronze-dim);
+  background: #14110e;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mod-act-btn:hover {
+  border-color: var(--border-gold);
+  color: var(--border-bright);
+}
+
+.mod-act-btn.del:hover {
+  border-color: var(--text-crimson);
+  color: var(--text-crimson);
+}
+
+.mod-act-btn.frac-on {
+  border-color: var(--text-fractured);
+  color: var(--text-fractured);
+}
+
+/* Open Slot & Inline Mod Picker */
+.open-slot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed rgba(90, 70, 44, 0.55);
+  background: rgba(16, 14, 12, 0.48);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 110ms, background 110ms, color 110ms;
+}
+
+.open-slot:hover:not(:disabled) {
+  border-color: var(--border-gold);
+  color: var(--border-bright);
+  background: rgba(34, 27, 19, 0.65);
+}
+
+.open-slot.hl-add {
+  border-style: solid;
+  border-color: var(--text-emerald) !important;
+  background: rgba(87, 214, 141, 0.14) !important;
+  color: #9bf2be !important;
+}
+
+.open-slot.locked-cap {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.open-slot-plus {
+  font-weight: 700;
+  color: var(--text-emerald);
+}
+
+.mod-picker {
+  margin-top: 4px;
+  padding: 7px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-gold);
+  background: #14110e;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.mod-picker-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--border-bright);
+}
+
+.mod-picker-close {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.mod-picker-search {
+  width: 100%;
+  padding: 4px 7px;
+  font-size: 11.5px;
+}
+
+.mod-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.mod-picker-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  padding: 4px 6px;
+  border-radius: 2px;
+  background: var(--bg-slot);
+  border: 1px solid var(--border-bronze-dim);
+}
+
+.mod-picker-fam {
+  font-size: 11px;
+  color: var(--text-main);
+  flex: 1 1 130px;
+  min-width: 0;
+}
+
+.tier-btns {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 3px;
+  max-width: 100%;
+}
+
+.tier-pick-btn {
+  padding: 2px 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  border-radius: 2px;
+  border: 1px solid var(--border-bronze);
+  background: #1d1814;
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+.tier-pick-btn:hover:not(:disabled) {
+  border-color: var(--border-bright);
+  background: #332717;
+  color: var(--border-bright);
+}
+
+.tier-pick-btn:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+/* Quick Action Strip for Pending Desecrate / Forgemark */
+.card-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.card-quick-btn {
+  flex: 1;
+  font-size: 11.5px;
+  border-radius: var(--radius-sm);
+}
+
+.card-quick-btn--well {
+  border-color: var(--text-desecrated);
+  background: #12261c;
+  color: #a9f5cb;
+}
+
+.card-quick-btn--varric {
+  border-color: var(--border-bright);
+  background: #241c10;
+  color: var(--border-bright);
+}
+
+/* Well of Souls Inline Panel */
+.well-collapsed-banner {
+  margin-top: 6px;
+  padding: 7px 8px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--text-desecrated);
+  background: rgba(15, 29, 22, 0.85);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.well-collapsed-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.well-cost-badge {
+  font-family: var(--font-ui, inherit);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--border-bright);
+}
+
+.well-of-souls {
+  margin-top: 6px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--text-desecrated);
+  background: #0f1d16;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.well-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.well-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  color: var(--text-desecrated);
+  font-weight: 700;
+}
+
+.well-choice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 2px;
+  border: 1px solid rgba(79, 209, 139, 0.45);
+  background: rgba(10, 16, 13, 0.88);
+  color: #b7f7d3;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.well-choice:hover:not(:disabled) {
+  border-color: var(--text-desecrated);
+  background: rgba(34, 84, 56, 0.55);
+  color: #fff;
+}
+
+.well-choice--goal {
+  border-color: #5ee69c;
+}
+
+.well-choice-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.well-choice-roll {
+  color: var(--border-bright);
+  font-size: 11px;
+}
+
+.well-reroll-btn {
+  align-self: flex-end;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 2px;
+  border: 1px solid var(--border-gold);
+  background: rgba(45, 35, 20, 0.88);
+  color: var(--border-bright);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.corrupted-stamp,
+.mirrored-stamp {
+  text-align: center;
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  padding: 4px 0 1px;
+}
+
+.corrupted-stamp {
+  color: var(--text-crimson);
+}
+
+.mirrored-stamp {
+  color: var(--text-magic);
+}
+
+/* BOTTOM HORIZONTAL HISTORY STRIP */
+.history-panel {
+  flex-shrink: 0;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border-radius: var(--radius-md);
+}
+
+.history-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.history-hdr strong {
+  color: var(--border-bright);
+  font-family: var(--font-display);
+  letter-spacing: 0.04em;
+}
+
+.history-strip {
+  display: flex;
+  align-items: stretch;
+  gap: 5px;
+  overflow-x: auto;
+  padding-bottom: 3px;
+}
+
+.hist-arrow {
+  align-self: center;
+  color: var(--text-dim);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+.hist-chip {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-bronze-dim);
+  background: var(--bg-slot);
+  cursor: pointer;
+  text-align: left;
+  min-width: 128px;
+  max-width: 220px;
+}
+
+.hist-chip:hover:not(:disabled) {
+  border-color: var(--border-gold);
+  background: var(--bg-panel);
+}
+
+.hist-chip.current {
+  border-color: var(--border-bright);
+  background: #221b11;
+}
+
+.hist-chip.future {
+  opacity: 0.42;
+  border-style: dashed;
+}
+
+.hist-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.hist-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+
+.hist-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hist-step-num {
+  color: var(--text-dim);
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.hist-diff {
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.hist-diff.good {
+  color: var(--text-emerald);
+}
+
+.hist-diff.warn {
+  color: var(--text-amber);
+}
+
+.hist-diff.bad {
+  color: #eb8985;
+}
+
+.hist-cost {
+  font-size: 9.5px;
+  color: var(--border-gold);
+}
+
+/* Floating Drag/Armed Ghost & Toast Stack */
+.drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 46px;
+  height: 46px;
+  pointer-events: none;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  background: rgba(16, 13, 10, 0.92);
+  border: 1px solid var(--border-bright);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.75);
+  transform: translate(-50%, -50%);
+}
+
+.toast-stack {
+  position: fixed;
+  bottom: 18px;
+  right: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 9500;
+  pointer-events: none;
+}
+
+.toast {
+  padding: 6px 11px;
+  border-radius: 2px;
+  border: 1px solid var(--border-gold);
+  background: #181410;
+  color: var(--border-bright);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.72);
+}
+
+.toast.err {
+  border-color: var(--text-crimson);
+  color: #ffb3b0;
+}
+
+/* Goal Banner */
 .sim-goal-banner {
-  padding: 10px 12px;
-  border: 1px solid #4fd18b;
+  padding: 8px 10px;
+  border-bottom: 1px solid #4fd18b;
   background: linear-gradient(180deg, rgba(45, 130, 88, 0.34), rgba(16, 48, 32, 0.72));
-  box-shadow: 0 0 18px rgba(79, 209, 139, 0.24);
   text-align: center;
 }
 
 .sim-goal-title {
   font-family: var(--font-display);
-  font-size: 1rem;
+  font-size: 0.95rem;
   font-weight: 700;
   color: #a9f5cb;
   letter-spacing: 0.06em;
 }
 
 .sim-goal-sub {
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   color: #d8f8e6;
   margin-top: 2px;
 }
 
-/* Item Card */
+/* Responsive Breakpoints (1366x768, 1920x1080, 2560x1440) */
+@media (max-width: 1460px), (max-height: 820px) {
+  .sim-root {
+    --cell-size: 48px;
+    --fp-cell: 34px;
+  }
+
+  .bench-workspace {
+    grid-template-columns: minmax(0, 1.44fr) minmax(330px, 0.92fr);
+    gap: 8px;
+  }
+
+  .bench-stage {
+    grid-template-columns: minmax(0, 1fr) 158px minmax(0, 1fr);
+    gap: 7px;
+    min-height: 266px;
+  }
+
+  .wing {
+    min-height: 260px;
+    max-height: 318px;
+    padding: 7px;
+    gap: 5px;
+  }
+
+  .matrix-grid {
+    grid-template-columns: 62px repeat(3, var(--cell-size));
+    gap: 4px;
+  }
+
+  .pedestal {
+    width: 152px;
+    height: 234px;
+  }
+
+  .preview-bar {
+    min-height: 70px;
+    padding: 6px 9px;
+  }
+}
+
+@media (max-width: 1120px) {
+  .bench-workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .item-card-panel {
+    position: static;
+  }
+}
+
+@media (max-width: 780px) {
+  .bench-stage {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ========================================================================= */
+/* MODE 2: STRATEGY AUTO-TESTER STYLES (100% PRESERVED)                      */
+/* ========================================================================= */
 .sim-item-card {
   width: 100%;
   flex-shrink: 0;
@@ -2545,6 +8351,10 @@ onBeforeUnmount(() => {
   color: #c58af9;
 }
 
+.sim-affix--forgemark {
+  color: var(--border-bright);
+}
+
 .sim-affix-slot {
   font-size: 0.68rem;
   font-weight: 700;
@@ -2584,247 +8394,10 @@ onBeforeUnmount(() => {
   opacity: 0.92;
 }
 
-.sim-flag-tag {
-  font-size: 0.68rem;
-  font-weight: 700;
-  padding: 0 4px;
-  border-radius: 2px;
-  flex-shrink: 0;
-}
-
-.sim-flag-frac {
-  color: #e4b56a;
-  background: rgba(200, 155, 94, 0.2);
-}
-
-.sim-flag-craft {
-  color: #63d4f2;
-  background: rgba(99, 212, 242, 0.16);
-}
-
 .sim-goal-check {
   color: #5ee69c;
   font-weight: 700;
   flex-shrink: 0;
-}
-
-/* Controls & Log */
-.sim-controls-panel {
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.sim-base-row {
-  display: flex;
-  gap: 8px;
-  align-items: flex-end;
-}
-
-.sim-field {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.sim-field-lbl {
-  font-size: 0.72rem;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-}
-
-.sim-select-full {
-  width: 100%;
-  min-width: 0;
-}
-
-.sim-btn-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-}
-
-.sim-totals-row {
-  display: grid;
-  grid-template-columns: 1.4fr 0.7fr;
-  gap: 6px;
-}
-
-.sim-total-box {
-  background: var(--bg-input);
-  border: 1px solid #3c2f1f;
-  padding: 5px 8px;
-  display: flex;
-  flex-direction: column;
-}
-
-.sim-total-box .k {
-  font-size: 0.7rem;
-  color: var(--text-muted);
-}
-
-.sim-total-box .v {
-  font-size: 0.84rem;
-  font-weight: 700;
-  color: var(--text-gold);
-}
-
-.sim-log-panel {
-  padding: 8px 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-height: 120px;
-  max-height: 220px;
-}
-
-.sim-log-head {
-  display: flex;
-  justify-content: space-between;
-  font-size: 0.76rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-muted);
-  border-bottom: 1px solid rgba(90, 70, 44, 0.35);
-  padding-bottom: 4px;
-}
-
-.sim-log-empty {
-  font-size: 0.78rem;
-  padding: 8px 0;
-}
-
-.sim-log-list {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.sim-log-row {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 0.77rem;
-  padding: 3px 4px;
-  background: rgba(15, 13, 11, 0.65);
-  border-bottom: 1px solid rgba(90, 70, 44, 0.18);
-}
-
-.sim-log-idx {
-  color: var(--text-dim);
-  flex-shrink: 0;
-}
-
-.sim-log-text {
-  flex: 1;
-  min-width: 0;
-  color: var(--text-main);
-}
-
-.sim-log-cost {
-  color: var(--text-gold);
-  flex-shrink: 0;
-  font-size: 0.74rem;
-}
-
-/* Well of Souls Panel */
-.sim-well-panel {
-  flex-shrink: 0;
-  border-color: #3a9464;
-  background: linear-gradient(180deg, rgba(18, 40, 29, 0.92), rgba(12, 22, 17, 0.96));
-  box-shadow: 0 0 22px rgba(79, 209, 139, 0.2);
-}
-
-.sim-well-title {
-  color: #79eba9;
-  font-size: 0.94rem;
-  text-transform: uppercase;
-}
-
-.sim-echo-btn {
-  border-color: #4fd18b;
-  background: linear-gradient(180deg, #1b4a33, #112d20);
-  color: #b7f8d3;
-}
-
-.sim-unveil-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
-@media (max-width: 780px) {
-  .sim-unveil-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-.sim-unveil-card {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 10px;
-  background: rgba(12, 15, 13, 0.88);
-  border: 1px solid #3e6b51;
-  text-align: left;
-  cursor: pointer;
-  transition: all 0.14s ease;
-}
-
-.sim-unveil-card:hover:not(:disabled) {
-  border-color: #6ee2a1;
-  background: rgba(24, 52, 37, 0.82);
-  box-shadow: 0 0 12px rgba(79, 209, 139, 0.25);
-}
-
-.sim-unveil-card--goal {
-  border-color: #5ee69c;
-  background: rgba(34, 86, 56, 0.35);
-}
-
-.sim-unveil-label {
-  font-size: 0.85rem;
-  color: #d6f7e4;
-  font-weight: 600;
-}
-
-.sim-unveil-roll {
-  font-size: 0.78rem;
-  color: var(--text-gold);
-}
-
-/* Filter Bar & Action Grid */
-.sim-filter-bar {
-  flex-shrink: 0;
-  padding: 8px 12px;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px;
-}
-
-.sim-search-input {
-  flex: 1;
-  min-width: 180px;
-}
-
-.sim-check-lbl {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 0.82rem;
-  color: var(--text-main);
-  cursor: pointer;
-}
-
-.sim-cat-panel {
-  padding: 10px 12px;
 }
 
 .sim-cat-header {
@@ -2841,77 +8414,6 @@ onBeforeUnmount(() => {
   text-transform: uppercase;
 }
 
-.sim-action-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 7px;
-}
-
-.sim-action-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 9px;
-  background: linear-gradient(180deg, #1d1813, #13100d);
-  border: 1px solid #4c3b25;
-  text-align: left;
-  cursor: pointer;
-  transition: all 0.13s ease;
-  min-width: 0;
-}
-
-.sim-action-btn:hover:not(:disabled) {
-  border-color: var(--border-bright);
-  background: linear-gradient(180deg, #2d2318, #1a1510);
-  box-shadow: 0 0 10px rgba(200, 164, 100, 0.2);
-}
-
-.sim-action-btn--disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-.sim-action-icons {
-  flex-shrink: 0;
-}
-
-.sim-action-info {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  gap: 1px;
-}
-
-.sim-action-name {
-  font-size: 0.81rem;
-  font-weight: 600;
-  color: var(--text-main);
-  line-height: 1.2;
-}
-
-.sim-action-effect {
-  font-size: 0.72rem;
-  color: #a9d9ea;
-  line-height: 1.25;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  word-break: break-word;
-}
-
-.sim-action-cost {
-  font-size: 0.74rem;
-  color: var(--text-gold);
-}
-
-.sim-action-reason {
-  font-size: 0.7rem;
-  color: #e2a29f;
-  line-height: 1.2;
-}
-
-/* Mode 2: Strategy Auto-Tester */
 .sim-strategy-wrap {
   flex: 1;
   min-height: 0;
@@ -2996,7 +8498,6 @@ onBeforeUnmount(() => {
   text-align: center;
 }
 
-/* Single-Run Playback */
 .sim-single-wrap {
   flex: 1;
   min-height: 0;
@@ -3178,7 +8679,6 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 
-/* Batch Stress-Test */
 .sim-batch-scroll {
   flex: 1;
   min-height: 0;
@@ -3199,7 +8699,6 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(300px, 0.95fr);
   gap: 12px;
-  align-items: start;
 }
 
 @media (max-width: 980px) {
@@ -3207,10 +8706,5 @@ onBeforeUnmount(() => {
   .sim-batch-bottom-grid {
     grid-template-columns: 1fr;
   }
-}
-.badge-quality {
-  border-color: rgba(136, 170, 255, 0.48);
-  background: rgba(136, 170, 255, 0.14);
-  color: #9ec0ff;
 }
 </style>

@@ -781,6 +781,9 @@ export interface WandCatalogDto {
   item_class_name_en?: string;
   item_class_name_ru?: string;
   trade_category?: string;
+  slot_cols?: number;
+  slot_rows?: number;
+  max_augment_sockets?: number;
   bases: WandBaseDto[];
   families: WandModFamilyDto[];
   currencies: CatalogCurrencyDto[];
@@ -813,7 +816,10 @@ export type LichTarget = 'None' | 'Ulaman' | 'Amanamu' | 'Kurgal';
 export type AffixSpecial =
   | 'None'
   | { PendingDesecrate: { bone: BoneTier; lich: LichTarget } }
-  | 'MarkOfAbyssalLord';
+  | 'MarkOfAbyssalLord'
+  | { PendingForgemark: { kind: 0 | 1 | 2 } };
+
+export type SandboxSocketSlot = 'Empty' | 'Astrid' | 'Occupied' | 'Unknown';
 
 export interface CurrentAffixInput {
   mod_group: number;
@@ -843,6 +849,7 @@ export interface CurrentItemInput {
   astrid_socketed?: boolean;
   has_open_augment_socket?: boolean;
   can_add_augment_socket?: boolean;
+  augment_socket_slots?: SandboxSocketSlot[];
   lock_seed?: string | number | null;
   /** Client-only unresolved import blockers for Constructor (stripped before API solve calls). */
   unidentified?: boolean;
@@ -1648,6 +1655,38 @@ export interface SimActionsRequest {
   white_base_price_ex?: number | null;
 }
 
+export interface SimActionPreviewDto {
+  base_family: string;
+  tier?: number;
+  omen_ids?: string[];
+  currency_id?: string;
+  is_alloy?: boolean;
+  target_mod_group?: string;
+  catalyst_kind?: CatalystKind;
+  target_quality?: number;
+  extra_units?: number;
+  side?: 'prefix' | 'suffix' | 'either';
+  lich?: 'ulaman' | 'amanamu' | 'kurgal';
+  needs_artificer?: boolean;
+  inner_action_id?: string;
+  target_affix_indices?: number[];
+  target_kind?:
+    | 'remove'
+    | 'fracture'
+    | 'reroll'
+    | 'whittle'
+    | 'reveal'
+    | 'divine'
+    | 'corrupt'
+    | 'socket'
+    | 'upgrade';
+  add_side?: 'prefix' | 'suffix' | 'either';
+  add_count_min: number;
+  add_count_max: number;
+  min_mod_ilvl?: number;
+  pool_count?: number;
+}
+
 export interface SimActionDto {
   action_id: string;
   category_ru: string;
@@ -1661,9 +1700,11 @@ export interface SimActionDto {
   effect_en?: string;
   detail_ru?: string;
   detail_en?: string;
+  preview?: SimActionPreviewDto;
 }
 
 export interface SimAffixLine {
+  source_index: number;
   mod_group: number;
   slot: AffixSlot;
   tier: number;
@@ -1745,6 +1786,13 @@ export interface SimStepRequest {
   unveil_choice_index?: number | null;
 }
 
+export interface SimLockPreviewDto {
+  action_id: string;
+  item: CurrentItemInput;
+  affix_lines: SimAffixLine[];
+  goal_achieved: boolean;
+}
+
 export interface SimStepResponse {
   next_item: CurrentItemInput;
   affix_lines: SimAffixLine[];
@@ -1756,6 +1804,7 @@ export interface SimStepResponse {
   pending_unveil: SimPendingUnveil | null;
   seed_used: string;
   divine_to_exalted: number;
+  lock_previews?: SimLockPreviewDto[];
 }
 
 export type SimStrategyMode = 'SingleTrace' | 'Adaptive' | { Batch: { runs: number } };
